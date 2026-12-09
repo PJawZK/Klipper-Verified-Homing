@@ -4,11 +4,10 @@ _Updated 2026-12-09_
 
 ## 🚀 Next quest
 
-- Review Phase 0 foundation and validate EpicWolf CI; then perform read-only Klipper source feasibility analysis per docs/CODEX.md.
+- Review Phase 1 findings and the sanitized Artsy delta. Confirm the search envelope and prove provisional-state isolation, cleanup and invalidation before approving motion implementation.
 
 ## Context
 
-- development branch foundation; no runtime code or hardware tests.
-- EpicWolf pinned import; Codex manual lifecycle, automatic hooks unverified.
-- Legacy Artsy actual source and current upstream pins still needed.
-- Requirements and safety gates are in docs/.
+- Phase 0 CI passed on development at `a8fb8fc`. Phase 1 compared clean legacy `87ac69363` and upstream `f7e0207c`; see docs/PHASE_1_FEASIBILITY.md.
+- Codex uses the manual EpicWolf lifecycle pending native hook validation. See docs/CODEX_HOOK_COMPATIBILITY.md.
+- Hardware acceptance remains owner-controlled. The Artsy dirty source and actual contact geometry are outstanding.
