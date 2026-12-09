@@ -4,9 +4,9 @@ _Updated 2026-12-09_
 
 ## 🚀 Next quest
 
-- Prove bounded live cancellation and reset-aware counter provenance, review exact Artsy deployment and rollback, and obtain owner approval before any hardware test.
+- Prove bounded live UART restore and mask/readback outcomes, reset-aware provenance and live stop confirmation. Review Artsy's exact installation before seeking hardware approval.
 
 ## Context
 
-- Phase 2E adds transport fixtures, ordered seek/commit guards and diagnostic status. Live admission remains disabled.
-- See docs/PHASE_2E_READINESS.md for the staged single-endpoint proposal and acceptance checklist.
+- Phase 2F runs one observational seek in the isolated host and retains file-output admission.
+- See docs/PHASE_2F_CANDIDATE.md for forks, inventory, rollback and the staged procedure.

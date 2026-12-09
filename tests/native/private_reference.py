@@ -140,6 +140,9 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
     toolhead.wait_moves()
     unrelated = "yx"[axis]
 
+    if scenario in ("observe", "observe-epoch"):
+        check_observation(printer, toolhead, gcode, axis_name, axis, scenario, fixture)
+        return
     if scenario == "active-sd":
         def check_sd(command):
             assert sd.is_active() and sd.is_cmd_from_sd()
@@ -293,3 +296,34 @@ def finish(printer, gcode):
     expect_error(printer, "shutdown", lambda: gcode.run_script_from_command("G1 X10"))
     logging.info("KVH_NATIVE_PASS")
     printer.request_exit("exit")
+
+
+def check_observation(printer, toolhead, gcode, axis_name, axis, scenario, fixture):
+    import json
+    from offline.observe_endpoint import register_observation
+
+    origin = toolhead.get_position()
+    low, high = fixture.rail.get_range()
+    register_observation(printer, {axis_name: (low, high, (high-low) / 2)})
+    output = []
+    gcode.register_output_handler(output.append)
+    motor = fixture.steppers[0]
+    command = lambda: gcode.run_script_from_command(f"KVH_OBSERVE_ENDPOINT AXIS={axis_name}")
+    if scenario == "observe-epoch":
+        epoch = motor.get_counter_provenance()
+        with patch.object(motor, "get_counter_provenance", side_effect=[
+                epoch, (epoch[0] + 1, epoch[1])]):
+            expect_error(printer, "provenance changed", command)
+        assert not any('"reference_accepted"' in entry for entry in output)
+    else:
+        command()
+        report, = [json.loads(entry.removeprefix("// ")) for entry in output
+                   if '"reference_accepted"' in entry]
+        assert report["axis"] == axis_name and not report["reference_accepted"]
+        assert report["trigger"] == report["halt"] and report["cleanup"] == "host_completed"
+        assert report["driver_readback"] == "unavailable"
+    assert toolhead.get_position() == origin
+    assert axis_name not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
+    expect_error(printer, "blocks motion", lambda: toolhead.move(origin, 5))
+    gcode.run_script_from_command("M112")
+    finish(printer, gcode)
