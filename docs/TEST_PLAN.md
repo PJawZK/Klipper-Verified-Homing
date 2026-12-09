@@ -1,0 +1,9 @@
+# Test plan
+
+Phase 0: exact vendored file verification; bootstrap, guard and Node tests; review Codex workflow and license boundaries.
+
+Phase 1: pinned legacy/current source interface map; identify safe state transitions and cleanup, bounded searches and failure paths; no motion implementation.
+
+Future software gates: both directions; positive/negative configured direction; nonzero limits; trigger vs halt; coordinate resets; retract accounting; CoreXY motor conversion; correct/short/long travel and tolerance boundaries; no trigger; early trigger; stuck trigger; missed-step limitations; communication failure; retry exhaustion; unsafe recovery; disabled mode; incompatible API; driver restore on every exit. Mock tests plus integration against pinned Klipper versions. Record exact commands and outputs.
+
+Hardware gates: owner approves each separately. Confirm mechanics, current/speed and emergency stop, safe starting pose; single endpoint, opposite endpoint, displacement reporting, rejection, bounded recovery, then G28 integration. Do not intentionally collide with vulnerable hardware. No claim of hardware validation from mocks.
