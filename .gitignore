@@ -1,0 +1,8 @@
+# OS / editor junk
+.DS_Store
+Thumbs.db
+
+# Node
+node_modules/
+
+# Wolf runtime state is ignored inside .wolf/.gitignore; nothing else to hide here.
