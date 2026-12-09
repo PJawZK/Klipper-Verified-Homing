@@ -18,3 +18,7 @@ Follow SHARDS.md for handoff and bug records. Do not fabricate token usage or co
 
 ## First task after foundation approval
 Read-only source feasibility investigation. Pin upstream and legacy 87ac69363, request sanitized actual Artsy modifications if missing. Map HomingMove, StepperPosition, CoreXY and TMC virtual-endstop lifecycle, trigger/stop bookkeeping, coordinate resets, state invalidation, bounds and homing_override. Determine whether standalone extra can safely implement both directions without changing core. Document API differences, unknowns, proposed minimum settings and test strategy with file/line references. Draft PR only; no production motion code, deployment, fork changes or merge.
+
+## Review records
+
+See [Phase 0 and Codex hook compatibility](CODEX_HOOK_COMPATIBILITY.md) and the [pinned Phase 1 feasibility findings](PHASE_1_FEASIBILITY.md). Continue with the explicit lifecycle and use a generated launcher token when the host supplies no stable routing key, as documented in [OpenWolf's session protocol](../.wolf/OPENWOLF.md).
