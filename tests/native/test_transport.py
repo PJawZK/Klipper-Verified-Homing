@@ -99,6 +99,12 @@ class TransportTests(unittest.TestCase):
         transport.reactor.async_complete.assert_not_called()
         transport._notify_ack(2, {"#receive_time": 13.})
         transport.reactor.async_complete.assert_called_once_with(newer, {"#receive_time": 13.})
+        transport.reactor.completion.return_value.wait.side_effect = None
+        transport.reactor.completion.return_value.wait.return_value = {"#receive_time": 13.}
+        with self.assertRaisesRegex(TimeoutError, "deadline"):
+            transport.raw_send_wait_ack(b"x", 0, 0, None, deadline=12.)
+        self.assertFalse(transport.pending_notifications)
+
 
     @unittest.skipUnless(hasattr(serialhdl.SerialRetryCommand, "get_response_once"), "pre-deadline pin")
     def test_failed_bounded_query_unregisters_handler(self):

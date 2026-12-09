@@ -63,14 +63,14 @@ jobs:
             private: true
             readiness: true
           - target: legacy bounded transport
-            commit: 28347657da78888b12191e8556a5fbb06d57c8f0
+            commit: 440b7b100e0d21c4e30df7fa03ec35bbae7e2683
             repository: PJawZK/klipper_jz
             cleanup: true
             private: true
             readiness: true
             observation: true
           - target: upstream bounded transport
-            commit: 7b28ec8a6fbcabe8651607ad0e20292d4a5a8338
+            commit: afd8a405b5ae5fe7fdf2708ab25f8151cd774ddc
             repository: PJawZK/klipper_jz
             cleanup: true
             private: true

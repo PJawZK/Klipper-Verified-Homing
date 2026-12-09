@@ -29,7 +29,7 @@ No firmware source or protocol dictionary changes are introduced by these drafts
 
 | Target | Exact commit | Changes |
 | --- | --- | --- |
-| [Legacy host #9](https://github.com/PJawZK/klipper_jz/pull/9) | `28347657da78888b12191e8556a5fbb06d57c8f0` | 3 files, +82/−18 |
-| [Upstream host #10](https://github.com/PJawZK/klipper_jz/pull/10) | `7b28ec8a6fbcabe8651607ad0e20292d4a5a8338` | 3 files, +82/−18 |
+| [Legacy host #9](https://github.com/PJawZK/klipper_jz/pull/9) | `440b7b100e0d21c4e30df7fa03ec35bbae7e2683` | 3 files, +83/−18 |
+| [Upstream host #10](https://github.com/PJawZK/klipper_jz/pull/10) | `afd8a405b5ae5fe7fdf2708ab25f8151cd774ddc` | 3 files, +83/−18 |
 
 The [CI matrix](../.github/workflows/epicwolf.yml) retains earlier pins and adds bounded-transport variants for both hosts.
