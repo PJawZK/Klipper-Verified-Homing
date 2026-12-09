@@ -70,13 +70,14 @@ def _check_delta(delta, axis, direction, tolerance, budget):
 
 
 def verify_axis(simulator, kinematics, rail, axis, step_distances,
-                tolerance, search_budgets, *, release_range, max_overrun):
+                tolerance, search_budgets, *, release_range, max_overrun, capture=_capture):
     """Exercise one axis with an offline simulator that owns all staged state.
 
     Invalidate, accept and reject must explicitly confirm their transitions.
     Cancel and restore are safe after partial arming. Shutdown is the simulator's
     fallback when cleanup or invalidation cannot be confirmed.
-    Budgets are fixture inputs and include travel through halt.
+    Budgets are fixture inputs and include travel through halt. A native
+    capture may replace the simulated lifecycle when it owns cleanup itself.
     """
     if axis not in (0, 1):
         raise VerificationError("Only CoreXY X and Y are supported")
@@ -100,7 +101,7 @@ def verify_axis(simulator, kinematics, rail, axis, step_distances,
                 or step_distances.keys() != {"stepper_x", "stepper_y"}):
             raise VerificationError("Unsupported rail or verification limits")
 
-        first = _capture(simulator, axis, direction, info.speed, first_budget)
+        first = capture(simulator, axis, direction, info.speed, first_budget)
         first_tail = _check_capture(kinematics, step_distances, first, axis, direction,
                                     tolerance, first_budget, max_overrun)
         release = simulator.release_and_settle(axis, -direction, max_release)
@@ -108,7 +109,7 @@ def verify_axis(simulator, kinematics, rail, axis, step_distances,
                                  -direction, tolerance, release_range)
         if -direction * (first_tail[axis] + backoff[axis]) <= 0:
             raise VerificationError("Release did not clear the first trigger position")
-        second = _capture(simulator, axis, -direction, info.speed, second_budget)
+        second = capture(simulator, axis, -direction, info.speed, second_budget)
         second_tail = _check_capture(kinematics, step_distances, second, axis, -direction,
                                      tolerance, second_budget, max_overrun)
         if release.end != second.start or release.counter_epoch != second.counter_epoch:

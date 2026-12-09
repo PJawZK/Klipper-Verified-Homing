@@ -13,3 +13,5 @@ Phase 2 offline: run `python3 -B -m unittest discover -s tests -v`. The standard
 Phase 2B: the CI matrix runs the offline and source-method suites on both public pins and boots native Klippy in MCU file-output mode. See [native host results](PHASE_2B_NATIVE_HOST.md) for reproduction and the scope of injected trigger and failure inputs. Private Artsy callbacks remain optional.
 
 Phase 2C: on each pristine and patched pin, run the native CoreXY file-output fixture with normal G28 X/Y regression checks. On patched Klippy run both the recoverable fault and restoration-failure modes. See [Phase 2C findings](PHASE_2C_MINIMAL_SUPPORT.md) for reproduction and the remaining native isolation gate.
+
+Phase 2D: the two private-reference matrix jobs each run fifteen native scenarios in fresh Klippy processes. Together they cover both configured axis directions, checked release and fault handling, provisional visibility, and print admission. See [Phase 2D evidence](PHASE_2D_PRIVATE_REFERENCE.md) for reproduction and limitations.
