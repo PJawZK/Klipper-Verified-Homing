@@ -40,6 +40,16 @@ jobs:
             commit: 871ebf09b61fae14adc045e29c926477c478de83
             repository: PJawZK/klipper_jz
             cleanup: true
+          - target: legacy private reference
+            commit: d17466e28cde379d15bfe416623c79eb4292da1e
+            repository: PJawZK/klipper_jz
+            cleanup: true
+            private: true
+          - target: upstream private reference
+            commit: 6caac24a469fea46ec64e0c9d19f1c0230c2e1df
+            repository: PJawZK/klipper_jz
+            cleanup: true
+            private: true
     name: Klipper host (${{ matrix.target }})
     steps:
       - uses: actions/checkout@v4
@@ -76,3 +86,13 @@ jobs:
         run: |
           timeout 60 python -B tests/native/run_host.py klipper-pin "$RUNNER_TEMP/kvh-mcu/klipper.dict" --expect-cleanup
           timeout 60 python -B tests/native/run_host.py klipper-pin "$RUNNER_TEMP/kvh-mcu/klipper.dict" --expect-cleanup --fail-restore
+      - name: Native private-reference verification
+        if: ${{ matrix.private }}
+        run: |
+          for test in "X success" "Y success" "X travel" "Y travel" \
+                      "X normal-overrun" "Y normal-overrun" "X callback" "X m112" \
+                      "X arm" "X comm" "X overrun" "X release" "X abort" "X commit" "X active-sd"; do
+            read -r axis scenario <<< "$test"
+            printf '%s %s\n' "$axis" "$scenario"
+            timeout 30 python -B tests/native/run_host.py klipper-pin "$RUNNER_TEMP/kvh-mcu/klipper.dict" --verify "$axis" "$scenario"
+          done

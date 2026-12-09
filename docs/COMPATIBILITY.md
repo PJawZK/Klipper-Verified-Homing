@@ -11,3 +11,5 @@ Phase 1B verified the supplied Artsy motion and TMC files against the clean lega
 [Phase 2B native host results](PHASE_2B_NATIVE_HOST.md) verify the two public pins in MCU file-output mode, with an optional legacy Artsy callback fixture. Both pins publish provisional coordinates under the existing toolhead path and can skip driver cleanup after partial setup. A standalone live command remains gated.
 
 [Phase 2C](PHASE_2C_MINIMAL_SUPPORT.md) tests separate experimental homing-cleanup patches based on each public pin. The normal host G28 paths pass in file-output mode. Provisional-coordinate isolation remains a live integration blocker, including on patched legacy Artsy-compatible host interfaces.
+
+[Phase 2D](PHASE_2D_PRIVATE_REFERENCE.md) demonstrates the full scoped sequence on both experimental pins in Klippy file-output mode. Physical transport, safety bounds and deployment remain separate gates.

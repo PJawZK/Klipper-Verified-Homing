@@ -1,0 +1,281 @@
+"""Exercise the experimental reference only in the file-output host fixture."""
+
+import logging
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+sys.path.insert(1, str(Path(__file__).resolve().parents[2]))
+from offline.verified_homing import Capture, Release, VerificationError, verify_axis
+from run_host import expect_error
+
+
+class NativeFixture:
+    def __init__(self, toolhead, axis, scenario):
+        self.toolhead = toolhead
+        self.axis = axis
+        self.scenario = scenario
+        self.rail = toolhead.get_kinematics().rails[axis]
+        self.endstop, _ = self.rail.get_endstops()[0]
+        self.steppers = self.endstop.get_steppers()
+        self.ref = None
+        self.seek_count = 0
+
+    def invalidate(self, axis):
+        lo, hi = self.rail.get_range()
+        # The synthetic fixture starts in its configured contact envelope.
+        # These bounds are not a physical search authorization.
+        if self.scenario == "normal-overrun":
+            lo, hi = lo - 0.15, hi + 0.15
+        self.ref = self.toolhead.begin_homing_reference(axis, (lo, hi))
+        return True
+
+    def counters(self):
+        self.toolhead.flush_step_generation()
+        return {s.get_name(): s.get_mcu_position() for s in self.steppers}
+
+    def release_and_settle(self, axis, direction, budget):
+        distance = direction * (budget + 1 if self.scenario == "release" else 2)
+        before = self.counters()
+        self.toolhead.release_homing_reference(self.ref, distance, budget)
+        self.toolhead.wait_moves()
+        return Release(before, self.counters(), 0)
+
+    def accept(self, axis, position):
+        self.toolhead.finish_homing_reference(self.ref, position)
+        self.ref = None
+        return True
+
+    def reject(self, axis):
+        if self.ref is not None:
+            if self.ref.closing and self.toolhead.printer.is_shutdown():
+                status = self.toolhead.get_status(self.toolhead.printer.get_reactor().monotonic())
+                return "xy"[axis] not in status["homed_axes"]
+            self.toolhead.finish_homing_reference(self.ref)
+            self.ref = None
+        return True
+
+    def shutdown(self):
+        self.toolhead.printer.invoke_shutdown("Verified reference fixture failed")
+
+
+def native_capture(fixture, axis, direction, speed, budget):
+    from extras.homing import HomingMove
+
+    fixture.seek_count += 1
+    toolhead = fixture.toolhead
+    pos = toolhead.get_position(homing_ref=fixture.ref)
+    target = fixture.rail.get_range()[direction > 0]
+    if fixture.scenario == "travel" and fixture.seek_count == 2:
+        target -= direction * 2
+    overrun = 0.0
+    if fixture.scenario == "overrun":
+        overrun = 0.5
+    elif fixture.scenario == "normal-overrun" and fixture.seek_count == 2:
+        overrun = 0.125
+        target += direction * overrun
+    distance = direction * (target - pos[axis])
+    if not 0 < distance <= budget:
+        raise VerificationError("Fixture target outside leg budget")
+    pos[axis] = target
+    move = HomingMove(toolhead.printer, fixture.rail.get_endstops(), homing_ref=fixture.ref)
+    with ExitStack() as stack:
+        if overrun:
+            for motor in fixture.steppers:
+                sign = -1 if axis == 1 and motor.get_name() == "stepper_y" else 1
+                steps = round(direction * sign * overrun / motor.get_step_dist())
+                stack.enter_context(patch.object(
+                    motor, "get_past_mcu_position",
+                    side_effect=lambda time, stepper=motor, offset=steps:
+                        stepper.get_mcu_position() - offset))
+        move.homing_move(pos, speed, probe_pos=True)
+    by_name = {sp.stepper_name: sp for sp in move.stepper_positions}
+    return Capture(*({name: getattr(sp, field) for name, sp in by_name.items()}
+                     for field in ("start_pos", "trig_pos", "halt_pos")), 0)
+
+
+def check_private_reference(printer, axis_name, scenario):
+    axis_name = axis_name.lower()
+    axis = "xy".index(axis_name)
+    toolhead = printer.lookup_object("toolhead")
+    gcode = printer.lookup_object("gcode")
+    sd = printer.lookup_object("virtual_sdcard")
+    kin = toolhead.get_kinematics()
+    now = printer.get_reactor().monotonic
+    assert toolhead.mcu.is_fileoutput()
+    assert toolhead._homing_reference is None
+    with patch.object(toolhead.mcu, "is_fileoutput", return_value=False):
+        expect_error(printer, "Unsupported private homing reference",
+                     lambda: toolhead.begin_homing_reference(axis, (-50, 250)))
+    with patch.dict(printer.get_start_args(), {"apiserver": "unused-fixture-socket"}):
+        expect_error(printer, "Unsupported private homing reference",
+                     lambda: toolhead.begin_homing_reference(axis, (-50, 250)))
+    gcode.run_script_from_command("G28 X\nG28 Y")
+    assert toolhead.get_status(now())["homed_axes"] == "xy"
+    fixture = NativeFixture(toolhead, axis, scenario)
+    gcode.run_script_from_command("SET_TMC_CURRENT STEPPER=stepper_x CURRENT=0.7")
+    gcode.run_script_from_command("SET_TMC_CURRENT STEPPER=stepper_y CURRENT=0.75")
+    drivers = [printer.lookup_object(f"tmc2209 stepper_{letter}") for letter in "xy"]
+
+    def currents():
+        native_status = [driver.get_status(now()) for driver in drivers]
+        return [(item["run_current"], item["hold_current"]) for item in native_status]
+
+    initial_currents = currents()
+    lo, hi = fixture.rail.get_range()
+    origin = toolhead.get_position()
+    origin[axis] = (lo + hi) / 2
+    toolhead.move(origin, 10)
+    toolhead.wait_moves()
+    unrelated = "yx"[axis]
+
+    if scenario == "active-sd":
+        def check_sd(command):
+            assert sd.is_active() and sd.is_cmd_from_sd()
+            expect_error(printer, "print pending", lambda: fixture.invalidate(axis))
+            assert toolhead._homing_reference is None
+            gcode.run_script_from_command("M112")
+            finish(printer, gcode)
+        gcode.register_command("CHECK_SD_ACTIVE", check_sd)
+        Path(sd.sdcard_dirname, "print.gcode").write_text("CHECK_SD_ACTIVE\n")
+        gcode.run_script_from_command("SDCARD_PRINT_FILE FILENAME=print.gcode")
+        return
+
+    gcode.run_script_from_command("M23 print.gcode")
+    expect_error(printer, "print pending", lambda: fixture.invalidate(axis))
+    sd.do_resume()
+    assert sd.is_active() and not sd.is_cmd_from_sd()
+    expect_error(printer, "print pending", lambda: fixture.invalidate(axis))
+    # Clear the scheduled fixture before letting the reactor run it.
+    sd.reactor.unregister_timer(sd.work_timer)
+    sd.work_timer = None
+    sd.do_cancel()
+
+    status = lambda: toolhead.get_status(now())
+    motion_report = printer.lookup_object("motion_report")
+    live_position = lambda: list(motion_report.get_status(now())["live_position"])
+    disclosures = []
+    observed = []
+    macro = printer.lookup_object("gcode_macro OBSERVE_X")
+    force = printer.lookup_object("force_move")
+    def publish():
+        disclosures.append(status())
+        expect_error(printer, "blocks motion", lambda: toolhead.move(origin, 5))
+
+    printer.register_event_handler("toolhead:set_position", publish)
+
+    def observe(move):
+        observed.append(status())
+        assert status()["homed_axes"] == unrelated
+        assert list(status()["position"]) == origin
+        assert toolhead.get_position() == origin
+        assert live_position() == origin
+        assert macro.template.render().strip() == f"CHECK_NATIVE_STATUS AXES={unrelated}"
+        from extras.homing import HomingMove
+        conflicting = HomingMove(printer, fixture.rail.get_endstops())
+        for operation in (
+            lambda: conflicting.homing_move(origin, 5, probe_pos=True),
+            lambda: toolhead.move(origin, 5),
+            lambda: toolhead.set_position(origin),
+            lambda: force.manual_move(fixture.steppers[0], 1, 5),
+            sd.do_resume,
+            lambda: gcode.run_script_from_command("G1 X12"),
+            lambda: gcode.run_script_from_command("SET_KINEMATIC_POSITION X12"),
+            lambda: gcode.run_script_from_command("SDCARD_PRINT_FILE FILENAME=print.gcode"),
+        ):
+            expect_error(printer, "blocks motion", operation)
+        assert not sd.is_active()
+        expect_error(printer, "busy", lambda: toolhead.finish_homing_reference(
+            fixture.ref, fixture.rail.get_range()[0]))
+        if scenario == "callback":
+            raise RuntimeError("fixture callback failed")
+        if scenario == "m112":
+            gcode.run_script_from_command("M112")
+
+    printer.register_event_handler("homing:homing_move_begin", observe)
+    printer.register_event_handler("homing:homing_move_end", observe)
+    if scenario == "commit":
+        def fail_commit():
+            raise RuntimeError("fixture commit callback failed")
+        printer.register_event_handler("toolhead:set_position", fail_commit)
+
+    def lost_wait(end_time):
+        stop(end_time)
+        raise printer.command_error("fixture lost trigger response")
+
+    def lost_arm(*args, **kwargs):
+        arm(*args, **kwargs)
+        raise printer.command_error("fixture lost arm acknowledgement")
+
+    def fail_restore(pos, axes):
+        if tuple(pos) == tuple(origin):
+            raise RuntimeError("fixture abort reset failed")
+        return set_position(pos, axes)
+
+    with_context = {
+        "comm": lambda: patch.object(fixture.endstop, "home_wait", side_effect=lost_wait),
+        "arm": lambda: patch.object(fixture.endstop, "home_start", side_effect=lost_arm),
+        "abort": lambda: patch.object(toolhead, "_set_position", side_effect=fail_restore),
+    }
+    stop = fixture.endstop.home_wait
+    arm = fixture.endstop.home_start
+    set_position = toolhead._set_position
+    if scenario == "abort":
+        fixture.scenario = "travel"
+
+    distances = {s.get_name(): s.get_step_dist() for s in fixture.steppers}
+    enable = printer.lookup_object("stepper_enable")
+    def enabled():
+        return {name: enable.lookup_enable(name).is_motor_enabled() for name in distances}
+    initial_enable = enabled()
+    with with_context.get(scenario, nullcontext)():
+        if scenario in ("success", "normal-overrun"):
+            measured = verify_axis(fixture, kin, fixture.rail, axis, distances, 0.05,
+                                   (hi-lo, hi-lo), release_range=(1, 3),
+                                   max_overrun=0.25, capture=native_capture)
+            assert abs(measured - (hi-lo)) < 0.02
+            assert len(observed) == 4 and len(disclosures) == 1
+            assert status()["homed_axes"] == "xy"
+            expected = lo if axis else hi
+            if scenario == "normal-overrun":
+                expected += (1 if axis else -1) * (2 - 0.125)
+            assert abs(status()["position"][axis] - expected) < 0.02
+            assert toolhead._homing_reference is None
+            assert live_position() == toolhead.get_position()
+            toolhead.move(origin, 5)
+            assert currents() == initial_currents
+        else:
+            expected = {
+                "travel": "outside tolerance", "comm": "lost trigger", "arm": "lost arm",
+                "overrun": "overrun", "release": "Release outside private homing budget",
+                "callback": "callback failed", "commit": "fixture commit callback failed",
+                "abort": "abort reset failed", "m112": "blocks motion",
+            }[scenario]
+            try:
+                verify_axis(fixture, kin, fixture.rail, axis, distances, 0.05,
+                            (hi-lo, hi-lo), release_range=(1, 3),
+                            max_overrun=0.25, capture=native_capture)
+            except Exception as error:
+                assert expected in str(error), repr(error)
+            else:
+                raise AssertionError(f"{scenario} unexpectedly accepted")
+            assert status()["homed_axes"] == unrelated
+            assert len(disclosures) == int(scenario == "commit")
+            assert list(status()["position"]) == origin
+            assert live_position() == origin
+            assert printer.is_shutdown() == (scenario in ("commit", "abort", "m112"))
+            if not printer.is_shutdown():
+                assert enabled() == initial_enable
+                expect_error(printer, "blocks motion", lambda: toolhead.move(origin, 5))
+                expect_error(printer, "blocks motion", sd.do_resume)
+    if not printer.is_shutdown():
+        gcode.run_script_from_command("M112")
+    finish(printer, gcode)
+
+
+def finish(printer, gcode):
+    assert printer.is_shutdown()
+    expect_error(printer, "shutdown", lambda: gcode.run_script_from_command("G1 X10"))
+    logging.info("KVH_NATIVE_PASS")
+    printer.request_exit("exit")

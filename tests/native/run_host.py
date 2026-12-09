@@ -39,7 +39,7 @@ def check_host(printer, bdsensor, expect_cleanup, fail_restore):
     printer.register_event_handler("toolhead:set_position", lambda: snapshots.append(
         (toolhead.get_status(now())["homed_axes"], toolhead.get_position()[0])))
     gcode.register_command("CHECK_NATIVE_STATUS", lambda cmd: macro_axes.append(cmd.get("AXES")))
-    modern = hasattr(kin, "clear_homing_state")
+    modern = hasattr(toolhead, "extra_axes")
     position = toolhead.get_position()
     position[:3] = [-10, 100, 10]
     toolhead.set_position(position, homing_axes="xyz" if modern else (0, 1, 2))
@@ -194,14 +194,18 @@ def check_host(printer, bdsensor, expect_cleanup, fail_restore):
     before_events = list(events)
     failure = "fixture unavailable UART restoration" if fail_restore else "fixture partial UART setup"
     with patch.object(helper.mcu_tmc, "set_register", side_effect=fail_partial):
-        expect_error(printer, failure, lambda: home(90))
+        error = expect_error(printer, failure, lambda: home(90))
     assert events == before_events
     if not expect_cleanup:
         assert len(calls) == 2 and dict(helper.fields.registers) != baseline
     elif fail_restore:
         assert printer.is_shutdown() and len(calls) >= 4
+        original = error.__context__
+        assert "fixture partial UART setup" in str(original), repr(original)
     else:
         assert len(calls) >= 4
+        assert_driver_restored()
+        check_two_endstops(printer, toolhead, rail, kin.rails[1])
         assert_driver_restored()
         gcode.run_script_from_command("G28 X")
         assert "x" in status() and abs(toolhead.get_position()[0] + 34) < 0.02
@@ -214,6 +218,35 @@ def check_host(printer, bdsensor, expect_cleanup, fail_restore):
     expect_error(printer, "shutdown", lambda: gcode.run_script_from_command("G1 X90"))
     logging.info("KVH_NATIVE_PASS")
     printer.request_exit("exit")
+
+
+def check_two_endstops(printer, toolhead, first, second):
+    from extras.homing import HomingMove
+
+    endstops = first.get_endstops() + second.get_endstops()
+    one, two = (endstop for endstop, _ in endstops)
+    arm_second = two.home_start
+    cancel_one, cancel_two = one.home_cancel, two.home_cancel
+    cancelled = []
+
+    def lost_second_ack(*args, **kwargs):
+        arm_second(*args, **kwargs)
+        raise printer.command_error("fixture lost second arm acknowledgement")
+
+    def cancel(endstop, action):
+        cancelled.append(endstop)
+        action()
+
+    with (patch.object(two, "home_start", side_effect=lost_second_ack),
+          patch.object(one, "home_cancel", side_effect=lambda: cancel(one, cancel_one)),
+          patch.object(two, "home_cancel", side_effect=lambda: cancel(two, cancel_two))):
+        move = HomingMove(printer, endstops)
+        position = toolhead.get_position()
+        position[0] -= 1
+        expect_error(printer, "lost second arm acknowledgement",
+                     lambda: move.homing_move(position, 5, probe_pos=True))
+    assert cancelled == [two, one]
+    assert all(endstop._home_state == "idle" for endstop in (one, two))
 
 
 def attach_bdsensor_callbacks(printer, source):
@@ -250,6 +283,7 @@ def expect_error(printer, message, operation):
         operation()
     except printer.command_error as error:
         assert message.lower() in str(error).lower(), str(error)
+        return error
     else:
         raise AssertionError(f"Expected command error containing {message}")
 
@@ -261,6 +295,7 @@ def main():
     parser.add_argument("--bdsensor", type=Path, help="trusted private legacy source file")
     parser.add_argument("--expect-cleanup", action="store_true")
     parser.add_argument("--fail-restore", action="store_true")
+    parser.add_argument("--verify", nargs=2, metavar=("AXIS", "SCENARIO"))
     args = parser.parse_args()
     if args.fail_restore and not args.expect_cleanup:
         parser.error("--fail-restore requires --expect-cleanup")
@@ -272,13 +307,25 @@ def main():
     def read_fixture(printer):
         read_config(printer)
         gcode = printer.lookup_object("gcode")
-        gcode.register_command("CHECK_NATIVE_HOST", lambda command: check_host(printer, args.bdsensor, args.expect_cleanup, args.fail_restore))
+        if args.verify:
+            from private_reference import check_private_reference
+            axis, scenario = args.verify
+            gcode.register_command("CHECK_NATIVE_HOST",
+                                   lambda command: check_private_reference(printer, axis, scenario))
+        else:
+            gcode.register_command("CHECK_NATIVE_HOST",
+                                   lambda command: check_host(printer, args.bdsensor,
+                                                              args.expect_cleanup, args.fail_restore))
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         commands = root / "test.gcode"
         commands.write_text("CHECK_NATIVE_HOST\n")
-        sys.argv = ["klippy.py", str(Path(__file__).with_name("corexy.cfg")),
+        (root / "print.gcode").write_text("G4 P0\n")
+        config = root / "corexy.cfg"
+        config.write_text(Path(__file__).with_name("corexy.cfg").read_text()
+                          .replace("__FIXTURE_SD__", directory))
+        sys.argv = ["klippy.py", str(config),
                     "-i", str(commands), "-o", str(root / "mcu.bin"),
                     "-d", str(args.dictionary.resolve()), "-l", str(root / "host.log")]
         with patch.object(klippy.Printer, "_read_config", read_fixture):

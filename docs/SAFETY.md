@@ -10,3 +10,5 @@ Generic core must not embed these dimensions. Hardware test only under owner sup
 Phase 2B confirms that stock position events expose a provisional homed frame and that partial driver setup can skip the end event. A bounded inward release after expected stopping overrun needs a private checked frame and an independently justified allowance. Keep live execution gated until the transaction, failure interlock and physical envelope are approved. See [native host results](PHASE_2B_NATIVE_HOST.md).
 
 Phase 2C narrows the experimental fork patches to targeted endstop and driver cleanup. Host restoration under file-output testing leaves hardware confirmation outstanding. Native checked private coordinates and guards for conflicting motion remain required. See [Phase 2C findings](PHASE_2C_MINIMAL_SUPPORT.md).
+
+Phase 2D permits a private reference only in a native MCU file-output process without an API socket. It does not derive physical motion bounds from a configured span. Physical validation and any change to the admission restriction require separate owner approval. See [the Phase 2D gate](PHASE_2D_PRIVATE_REFERENCE.md#next-acceptance-gate).

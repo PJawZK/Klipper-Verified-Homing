@@ -8,3 +8,4 @@
 - Artsy's supplied motion files match legacy Klipper. The Z probe filters move events, but rail-begin and motor-off have broader effects. See docs/ARTSY_COMPATIBILITY.md.
 - Native Klippy publishes forced position and homed state synchronously. An inward checked release can follow a recorded overrun, but partial arming can skip stop and partial TMC setup can skip restore. See docs/PHASE_2B_NATIVE_HOST.md.
 - Interrupted endstop arming and partial TMC preparation can be fixed independently of verified homing. Native fork regressions and scope are in docs/PHASE_2C_MINIMAL_SUPPORT.md.
+- A checked CoreXY bound passed per authorized move separates native motion accounting from homed-axis trust. Protect toolhead and motion_report status separately because motion_report reads the queue. See docs/PHASE_2D_PRIVATE_REFERENCE.md.

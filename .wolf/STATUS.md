@@ -4,10 +4,10 @@ _Updated 2026-12-09_
 
 ## 🚀 Next quest
 
-- Prove a minimal native private-coordinate and single-axis admission scope, including active/queued print conflict, ForceMove and atomic commit/abort. See docs/PHASE_2C_MINIMAL_SUPPORT.md.
+- Review the scoped native proof and establish live transport, provenance and diagnostic admission guarantees. Independently confirm Artsy's physical search and release envelope before an owner-approved staged test.
 
 ## Context
 
-- Both pinned cleanup patches preserve normal file-output G28 tests and shut down on injected unconfirmed restoration. The fork drafts remain separate and unmerged.
-- Provisional state isolation and a complete native verification sequence remain gated. The independent extension contains the offline model and native regression fixture.
-- Confirm physical contacts, safe corridor and release envelope before any owner-authorized hardware test.
+- Both pinned experimental hosts ran complete native X/Y verified travel in file-output mode, with bounds, provisional visibility and conflict rejection covered.
+- Phase 2C cleanup remains in separate draft branches. Multi-MCU lifecycle and real hardware acknowledgement are outstanding.
+- The extension keeps its offline validator and native fixture. See docs/PHASE_2D_PRIVATE_REFERENCE.md.
