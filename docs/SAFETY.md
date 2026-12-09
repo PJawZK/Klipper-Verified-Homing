@@ -8,3 +8,5 @@ CoreXY, TMC2209, customized legacy Klipper base 87ac69363. X mechanical minimum 
 Generic core must not embed these dimensions. Hardware test only under owner supervision with emergency stop available and confirmed Z clearance, staged from safe positions. No agent may actuate the printer. Existing homing remains untouched until explicit acceptance.
 
 Phase 2B confirms that stock position events expose a provisional homed frame and that partial driver setup can skip the end event. A bounded inward release after expected stopping overrun needs a private checked frame and an independently justified allowance. Keep live execution gated until the transaction, failure interlock and physical envelope are approved. See [native host results](PHASE_2B_NATIVE_HOST.md).
+
+Phase 2C narrows the experimental fork patches to targeted endstop and driver cleanup. Host restoration under file-output testing leaves hardware confirmation outstanding. Native checked private coordinates and guards for conflicting motion remain required. See [Phase 2C findings](PHASE_2C_MINIMAL_SUPPORT.md).

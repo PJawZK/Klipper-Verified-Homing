@@ -11,3 +11,5 @@ Hardware gates: owner approves each separately. Confirm mechanics, current/speed
 Phase 2 offline: run `python3 -B -m unittest discover -s tests -v`. The standard suite covers the simulated sequence. Set `KVH_SOURCE_ROOTS` to trusted pinned Klipper `klippy` source directories for the isolated source-method checks described in [Artsy compatibility](ARTSY_COMPATIBILITY.md). Native event, cleanup, print interlock and hardware behavior still require their own gates.
 
 Phase 2B: the CI matrix runs the offline and source-method suites on both public pins and boots native Klippy in MCU file-output mode. See [native host results](PHASE_2B_NATIVE_HOST.md) for reproduction and the scope of injected trigger and failure inputs. Private Artsy callbacks remain optional.
+
+Phase 2C: on each pristine and patched pin, run the native CoreXY file-output fixture with normal G28 X/Y regression checks. On patched Klippy run both the recoverable fault and restoration-failure modes. See [Phase 2C findings](PHASE_2C_MINIMAL_SUPPORT.md) for reproduction and the remaining native isolation gate.
