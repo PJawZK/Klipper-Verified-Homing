@@ -43,6 +43,9 @@ class TransportTests(unittest.TestCase):
                 self.dispatch.stop()
         for sync in self.syncs:
             sync.stop.assert_called_once()
+        if hasattr(self.dispatch, "stop_results"):
+            self.assertEqual(self.dispatch.stop_results[0][2], "disconnect")
+            self.assertEqual(len(self.dispatch.stop_results), 3)
 
     def test_cancel_attempts_stop_even_when_disable_ack_is_lost(self):
         stop = mcu.MCU_endstop.__new__(mcu.MCU_endstop)
@@ -50,6 +53,7 @@ class TransportTests(unittest.TestCase):
         stop._oid = 1
         stop._mcu = Mock()
         stop._mcu.is_fileoutput.return_value = False
+        stop._mcu.get_printer().get_reactor().monotonic.return_value = 10.
         stop._home_cmd = Mock()
         stop._home_cmd.send_wait_ack.side_effect = TimeoutError("lost disable ack")
         stop._dispatch = self.dispatch
@@ -74,6 +78,43 @@ class TransportTests(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "closed"):
             transport.raw_send_wait_ack(b"x", 0, 0, None)
         self.assertEqual(transport.ffi_lib.serialqueue_send.call_count, 2)
+
+    @unittest.skipUnless(hasattr(serialhdl.SerialReader, "_notify_ack"), "pre-deadline pin")
+    def test_deadline_retires_notification_and_late_ack_is_ignored(self):
+        transport = serialhdl.SerialReader.__new__(serialhdl.SerialReader)
+        transport.can_wait_acks = True
+        transport.last_notify_id = 0
+        transport.pending_notifications = {}
+        transport.serialqueue = object()
+        transport.ffi_lib = Mock()
+        transport.reactor = Mock()
+        transport._error = Mock(side_effect=TimeoutError("deadline"))
+        transport.reactor.completion.return_value.wait.side_effect = lambda until, expired: expired
+        with self.assertRaisesRegex(TimeoutError, "deadline"):
+            transport.raw_send_wait_ack(b"x", 0, 0, None, deadline=12.)
+        self.assertFalse(transport.pending_notifications)
+        newer = Mock()
+        transport.pending_notifications[2] = newer
+        transport._notify_ack(1, {})
+        transport.reactor.async_complete.assert_not_called()
+        transport._notify_ack(2, {"#receive_time": 13.})
+        transport.reactor.async_complete.assert_called_once_with(newer, {"#receive_time": 13.})
+        transport.reactor.completion.return_value.wait.side_effect = None
+        transport.reactor.completion.return_value.wait.return_value = {"#receive_time": 13.}
+        with self.assertRaisesRegex(TimeoutError, "deadline"):
+            transport.raw_send_wait_ack(b"x", 0, 0, None, deadline=12.)
+        self.assertFalse(transport.pending_notifications)
+
+
+    @unittest.skipUnless(hasattr(serialhdl.SerialRetryCommand, "get_response_once"), "pre-deadline pin")
+    def test_failed_bounded_query_unregisters_handler(self):
+        transport = Mock()
+        query = serialhdl.SerialRetryCommand(transport, "trsync_state", 2)
+        transport.raw_send_wait_ack.side_effect = TimeoutError("query deadline")
+        with self.assertRaisesRegex(TimeoutError, "query deadline"):
+            query.get_response_once(b"x", None, 12.)
+        transport.raw_send_wait_ack.assert_called_once_with(b"x", 0, 0, None, 12.)
+        transport.register_response.assert_called_with(None, "trsync_state", 2)
 
     def test_uart_ifcnt_is_acknowledgement_and_missing_increment_fails(self):
         driver = tmc_uart.MCU_TMC_uart.__new__(tmc_uart.MCU_TMC_uart)

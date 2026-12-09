@@ -15,3 +15,5 @@ Phase 1B verified the supplied Artsy motion and TMC files against the clean lega
 [Phase 2D](PHASE_2D_PRIVATE_REFERENCE.md) demonstrates the full scoped sequence on both experimental pins in Klippy file-output mode. Physical transport, safety bounds and deployment remain separate gates.
 
 [Phase 2E](PHASE_2E_READINESS.md) extends hardware-free lifecycle and readiness coverage. Live transport deadlines, capture-epoch propagation and Artsy's deployed host identity remain open.
+
+[Phase 2F](PHASE_2F_CANDIDATE.md) adds an isolated endpoint observer and a host inventory procedure. Live admission remains gated on UART restoration, deployed identity and transport/provenance evidence.
