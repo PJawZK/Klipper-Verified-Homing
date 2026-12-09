@@ -4,10 +4,10 @@ _Updated 2026-12-09_
 
 ## 🚀 Next quest
 
-- Review Phase 1 findings and the sanitized Artsy delta. Confirm the search envelope and prove provisional-state isolation, cleanup and invalidation before approving motion implementation.
+- Review the Artsy compatibility report and prove native provisional-state isolation, cleanup and invalidation on both pins. Confirm the contact geometry and safe motion envelope before approving hardware work.
 
 ## Context
 
-- Phase 0 CI passed on development at `a8fb8fc`. Phase 1 compared clean legacy `87ac69363` and upstream `f7e0207c`; see docs/PHASE_1_FEASIBILITY.md.
-- Codex uses the manual EpicWolf lifecycle pending native hook validation. See docs/CODEX_HOOK_COMPATIBILITY.md.
-- Hardware acceptance remains owner-controlled. The Artsy dirty source and actual contact geometry are outstanding.
+- Phase 0 passed. Phase 1 compared current and legacy Klipper. Phase 1B matched the supplied Artsy motion files to legacy and reviewed BDsensor and the macros.
+- Phase 2 exercises simulated homing and selected host methods only. See docs/ARTSY_COMPATIBILITY.md and docs/TEST_PLAN.md.
+- Codex continues the manual EpicWolf lifecycle. Hardware acceptance remains owner-controlled.
