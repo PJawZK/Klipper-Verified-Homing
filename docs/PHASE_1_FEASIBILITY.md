@@ -67,3 +67,7 @@ Phase 1 used only source reads at the two pins. No Klipper runtime, G-code, prin
 [cgcode]: https://github.com/Klipper3d/klipper/blob/f7e0207c4e82c1961476874aad070b1dfc76667e/klippy/gcode.py#L200-L242
 [lgcode]: https://github.com/Klipper3d/klipper/blob/87ac69363aecd51c282999f8bf0f5c3513f58ed2/klippy/gcode.py#L188-L232
 [ctmcguide]: https://github.com/Klipper3d/klipper/blob/f7e0207c4e82c1961476874aad070b1dfc76667e/docs/TMC_Drivers.md#L352-L415
+
+## Phase 1B and Phase 2 follow-up
+
+The [Artsy review](ARTSY_COMPATIBILITY.md) compares the supplied legacy files, verifies the fixture configuration and documents BDsensor, macro and invalidation behavior. The [offline model](../offline/verified_homing.py) exercises the proposed flow without a Klipper adapter. Live implementation remains gated on isolation and fault cleanup.

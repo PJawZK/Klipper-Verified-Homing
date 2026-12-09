@@ -1,7 +1,9 @@
 # Compatibility
 
-Target A: Artsy's customized Klipper v0.12.0-302-g87ac69363-dirty-20240922_161642-Artsy (owner-reported); actual local files not yet supplied for this project. Target B: current upstream Klipper at the Phase 1 pin. Runtime behavior remains untested on both targets.
+Target A: Artsy's customized Klipper v0.12.0-302-g87ac69363-dirty-20240922_161642-Artsy (owner-reported); selected local files reviewed in Phase 1B. Target B: current upstream Klipper at the Phase 1 pin. Runtime behavior remains untested on both targets.
 
 Compare host Python interfaces, MCU position tracking, driver lifecycle, kinematic bounds, homed-state APIs and macro integration. Record exact refs and test evidence. Unsupported versions must fail safely. Moonraker integration is optional and later; no fork modifications needed initially.
 
-The [Phase 1 source review](PHASE_1_FEASIBILITY.md) pins and compares the upstream and clean legacy interfaces. Runtime and Artsy's dirty build remain unverified. Review the sanitized Artsy delta, provisional homed-state isolation and recovery before implementation.
+The [Phase 1 source review](PHASE_1_FEASIBILITY.md) pins and compares the upstream and clean legacy interfaces. Runtime and Artsy's dirty build remain unverified. Review provisional homed-state isolation and recovery before live implementation.
+
+Phase 1B verified the supplied Artsy motion and TMC files against the clean legacy pin. The BDsensor extension and Artsy macros require separate native compatibility checks, and the archive does not establish full installed-source identity. See [Artsy compatibility and the offline proof](ARTSY_COMPATIBILITY.md).
