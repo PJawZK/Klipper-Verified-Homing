@@ -1,13 +1,14 @@
-# STATUS — <project name>
+# STATUS — Klipper Verified Homing
 
-_Updated <YYYY-MM-DD>_
+_Updated 2026-12-09_
 
 ## 🚀 Next quest
 
-- (the single next objective, with files + acceptance criteria — the ⚠️ emoji
-  header is load-bearing, session-start.js anchors on `/^## 🚀/`)
+- Review Phase 0 foundation and validate EpicWolf CI; then perform read-only Klipper source feasibility analysis per docs/CODEX.md.
 
 ## Context
 
-- (2–6 lines a fresh session needs: branch state, environment quirks,
-  attached hardware/servers, where the deep docs live)
+- development branch foundation; no runtime code or hardware tests.
+- EpicWolf pinned import; Codex manual lifecycle, automatic hooks unverified.
+- Legacy Artsy actual source and current upstream pins still needed.
+- Requirements and safety gates are in docs/.
