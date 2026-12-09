@@ -1,0 +1,273 @@
+"""Run native Klippy against an MCU command file, with zero device transport."""
+
+import argparse
+from contextlib import ExitStack
+import importlib.util
+import logging
+from pathlib import Path
+import sys
+import tempfile
+from unittest.mock import Mock, patch
+
+
+def check_host(printer, bdsensor):
+    from extras.homing import HomingMove
+    from extras.tmc import TMCVirtualPinHelper
+
+    toolhead = printer.lookup_object("toolhead")
+    gcode = printer.lookup_object("gcode")
+    kin = toolhead.get_kinematics()
+    now = printer.get_reactor().monotonic
+    rail = kin.rails[0]
+    endstop, _ = rail.get_endstops()[0]
+    assert endstop.get_mcu().is_fileoutput()
+    assert {s.get_name() for s in endstop.get_steppers()} == {"stepper_x", "stepper_y"}
+    x_info, y_info = (r.get_homing_info() for r in kin.rails[:2])
+    assert rail.get_range() == (-34.0, 249.5) and x_info.speed == 75
+    assert not x_info.positive_dir and y_info.positive_dir
+    probe = attach_bdsensor_callbacks(printer, bdsensor) if bdsensor else None
+
+    # Read the native objects through both a synchronous callback and a macro.
+    snapshots = []
+    macro_axes = []
+    printer.register_event_handler("toolhead:set_position", lambda: snapshots.append(
+        (toolhead.get_status(now())["homed_axes"], toolhead.get_position()[0])))
+    gcode.register_command("CHECK_NATIVE_STATUS", lambda cmd: macro_axes.append(cmd.get("AXES")))
+    modern = hasattr(kin, "clear_homing_state")
+    position = toolhead.get_position()
+    position[:3] = [-10, 100, 10]
+    toolhead.set_position(position, homing_axes="xyz" if modern else (0, 1, 2))
+    assert snapshots[-1] == ("xyz", -10)
+    gcode.run_script_from_command("OBSERVE_X")
+    assert macro_axes == ["xyz"]
+
+    helpers = [cb.__self__ for cb in printer.event_handlers["homing:homing_move_begin"]
+               if isinstance(getattr(cb, "__self__", None), TMCVirtualPinHelper)]
+    helper, = [item for item in helpers if item.mcu_endstop is endstop]
+    assert len(helpers) == 2
+    gcode.run_script_from_command("SET_TMC_CURRENT STEPPER=stepper_x CURRENT=0.7")
+    gcode.run_script_from_command("SET_TMC_CURRENT STEPPER=stepper_y CURRENT=0.75")
+    drivers = [printer.lookup_object(f"tmc2209 stepper_{axis}") for axis in "xy"]
+
+    def currents():
+        status = [driver.get_status(now()) for driver in drivers]
+        return [(item["run_current"], item["hold_current"]) for item in status]
+
+    baseline = dict(helper.fields.registers)
+    runtime_currents = currents()
+    assert all(0.65 < current < 0.8 for pair in runtime_currents for current in pair)
+    events = []
+    printer.register_event_handler("homing:homing_move_begin", lambda move: events.append("begin"))
+    printer.register_event_handler("homing:homing_move_end", lambda move: events.append("end"))
+
+    def home(target, probe=True):
+        move = HomingMove(printer, rail.get_endstops())
+        pos = toolhead.get_position()
+        pos[0] = target
+        pos = move.homing_move(pos, x_info.speed, probe_pos=probe)
+        captured = {sp.stepper_name: sp for sp in move.stepper_positions}
+        assert captured.keys() == {"stepper_x", "stepper_y"}
+        return pos, captured
+
+    def assert_driver_restored():
+        # A previously absent zero-valued register may be cached after a home.
+        current_registers = helper.fields.registers
+        assert all(current_registers.get(key, 0) == baseline.get(key, 0)
+                   for key in current_registers.keys() | baseline.keys())
+        assert currents() == runtime_currents
+
+    with (patch.object(endstop, "home_start", wraps=endstop.home_start) as start,
+          patch.object(endstop, "home_wait", wraps=endstop.home_wait) as wait):
+        left, first = home(-34)
+        right, second = home(249.5)
+        assert start.call_count == wait.call_count == 2
+    assert abs(left[0] + 34) < 0.02 and abs(right[0] - 249.5) < 0.02, (left, right)
+    assert events == ["begin", "end", "begin", "end"]
+    if probe is not None:
+        assert not probe.mock_calls and probe.homing == 0
+        printer.send_event("homing:home_rails_begin", None, [rail])
+        assert probe.homing == 1 and not probe.mock_calls
+    delta = {name: (second[name].trig_pos - first[name].trig_pos) * sp.stepper.get_step_dist()
+             for name, sp in first.items()}
+    delta["stepper_z"] = 0
+    x, y, _ = kin.calc_position(delta)
+    assert abs(x - 283.5) < 0.02 and abs(y) < 0.02, (x, y)
+    assert_driver_restored()
+
+    # Real file-output arm and stop, then synthesize a lost trigger response.
+    wait = endstop.home_wait
+
+    def lost_response(end_time):
+        wait(end_time)
+        raise printer.command_error("fixture communication timeout")
+
+    with patch.object(endstop, "home_wait", side_effect=lost_response):
+        expect_error(printer, "fixture communication timeout", lambda: home(200))
+    assert events[-2:] == ["begin", "end"]
+    assert_driver_restored()
+
+    enable = printer.lookup_object("stepper_enable")
+    status = lambda: toolhead.get_status(now())["homed_axes"]
+    motor_state = {s.get_name(): enable.lookup_enable(s.get_name()).is_motor_enabled()
+                   for s in kin.get_steppers()}
+    assert motor_state["stepper_x"] and motor_state["stepper_y"]
+    if modern:
+        kin.clear_homing_state("x")
+        assert status() == "yz"
+    else:
+        kin._motor_off(toolhead.get_last_move_time())
+        assert status() == ""
+    assert motor_state == {name: enable.lookup_enable(name).is_motor_enabled()
+                           for name in motor_state}
+
+    current = toolhead.get_position()
+    current[0] -= 1
+    expect_error(printer, "Must home axis first", lambda: toolhead.move(current, 5))
+    # Enabled ForceMove can relabel and revalidate a cleared X axis.
+    gcode.run_script_from_command(
+        "SET_KINEMATIC_POSITION X=100 SET_HOMED=X" if modern
+        else "SET_KINEMATIC_POSITION X=100")
+    assert "x" in status()
+    gcode.run_script_from_command("OBSERVE_X")
+    assert "x" in macro_axes[-1]
+
+    # Supply a two-step trigger/halt difference while leaving native position
+    # accounting, endstop transport, and checked release motion in place.
+    with patch_history(endstop):
+        _, overrun = home(249.5, probe=False)
+    assert all(sp.halt_pos - sp.trig_pos == 2 for sp in overrun.values())
+    halted = toolhead.get_position()
+    assert abs(halted[0] - 249.525) < 0.001, halted
+    assert snapshots[-1][1] == halted[0]
+    target = halted.copy()
+    target[0] += 1
+    expect_error(printer, "Move out of range", lambda: toolhead.move(target, 5))
+    target[0] = 247.5
+    toolhead.move(target, 5)
+    toolhead.wait_moves()
+    assert toolhead.get_position()[0] == 247.5
+
+    # Lose the host acknowledgement after a real file-output arm. The stock
+    # move never enters its wait/cancel path. Clean up this known fixture state
+    # explicitly before injecting the separate driver preparation fault.
+    arm = endstop.home_start
+    active = []
+    printer.register_event_handler("homing:homing_move_begin", active.append)
+
+    def interrupted_arm(*args, **kwargs):
+        arm(*args, **kwargs)
+        raise printer.command_error("fixture lost arm acknowledgement")
+
+    with (patch.object(endstop, "home_start", side_effect=interrupted_arm),
+          patch.object(endstop, "home_wait", wraps=endstop.home_wait) as stop):
+        expect_error(printer, "fixture lost arm acknowledgement", lambda: home(190))
+        stop.assert_not_called()
+    assert events[-1] == "begin"
+    endstop.home_wait(toolhead.get_last_move_time())
+    helper.handle_homing_move_end(active.pop())
+    assert_driver_restored()
+
+    # Inject one failed transport write after the native helper has started
+    # mutating state. HomingMove does not reach its end event on this path.
+    send = helper.mcu_tmc.set_register
+    calls = []
+
+    def fail_partial(name, value, *args, **kwargs):
+        calls.append(name)
+        if len(calls) == 2:
+            raise printer.command_error("fixture partial UART setup")
+        return send(name, value, *args, **kwargs)
+
+    before_events = list(events)
+    with patch.object(helper.mcu_tmc, "set_register", side_effect=fail_partial):
+        expect_error(printer, "fixture partial UART setup", lambda: home(90))
+    assert events == before_events and len(calls) == 2
+    assert dict(helper.fields.registers) != baseline
+
+    # Native emergency stop is still registered after all preceding transitions.
+    gcode.run_script_from_command("M112")
+    assert printer.is_shutdown()
+    expect_error(printer, "shutdown", lambda: gcode.run_script_from_command("G1 X90"))
+    logging.info("KVH_NATIVE_PASS")
+    printer.request_exit("exit")
+
+
+def attach_bdsensor_callbacks(printer, source):
+    spec = importlib.util.spec_from_file_location("extras.BDsensor", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    probe = Mock()
+    probe.homing = 0
+    wrapper = module.BDPrinterProbe.__new__(module.BDPrinterProbe)
+    wrapper.mcu_probe = probe
+    wrapper.multi_probe_pending = False
+    for event, handler in (
+        ("homing:homing_move_begin", wrapper._handle_homing_move_begin),
+        ("homing:homing_move_end", wrapper._handle_homing_move_end),
+        ("homing:home_rails_begin", wrapper._handle_home_rails_begin),
+        ("homing:home_rails_end", wrapper._handle_home_rails_end),
+        ("gcode:command_error", wrapper._handle_command_error),
+    ):
+        printer.register_event_handler(event, handler)
+    return probe
+
+
+def patch_history(endstop):
+    stack = ExitStack()
+    for stepper in endstop.get_steppers():
+        stack.enter_context(patch.object(
+            stepper, "get_past_mcu_position",
+            side_effect=lambda time, motor=stepper: motor.get_mcu_position() - 2))
+    return stack
+
+
+def expect_error(printer, message, operation):
+    try:
+        operation()
+    except printer.command_error as error:
+        assert message.lower() in str(error).lower(), str(error)
+    else:
+        raise AssertionError(f"Expected command error containing {message}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("klipper", type=Path)
+    parser.add_argument("dictionary", type=Path)
+    parser.add_argument("--bdsensor", type=Path, help="trusted private legacy source file")
+    args = parser.parse_args()
+    sys.path.insert(0, str(args.klipper.resolve() / "klippy"))
+    import klippy
+
+    read_config = klippy.Printer._read_config
+
+    def read_fixture(printer):
+        read_config(printer)
+        gcode = printer.lookup_object("gcode")
+        gcode.register_command("CHECK_NATIVE_HOST", lambda command: check_host(printer, args.bdsensor))
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        commands = root / "test.gcode"
+        commands.write_text("CHECK_NATIVE_HOST\n")
+        sys.argv = ["klippy.py", str(Path(__file__).with_name("corexy.cfg")),
+                    "-i", str(commands), "-o", str(root / "mcu.bin"),
+                    "-d", str(args.dictionary.resolve()), "-l", str(root / "host.log")]
+        with patch.object(klippy.Printer, "_read_config", read_fixture):
+            try:
+                klippy.main()
+            except SystemExit as error:
+                # Klippy debug-input exits -1 on shutdown. Require both the
+                # native exit code and the assertion sentinel after M112.
+                if error.code != -1:
+                    raise
+            else:
+                raise RuntimeError("Klippy did not report the expected shutdown exit")
+        log = (root / "host.log").read_text()
+        if "KVH_NATIVE_PASS" not in log:
+            raise RuntimeError(log)
+        print(f"Native host checks passed ({args.klipper.name})")
+
+
+if __name__ == "__main__":
+    main()

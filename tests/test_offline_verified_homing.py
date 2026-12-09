@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call
 
-from offline.verified_homing import Capture, VerificationError, verify_axis, xy_displacement
+from offline.verified_homing import Capture, Release, VerificationError, verify_axis, xy_displacement
 
 
 DISTANCES = {"stepper_x": 0.01, "stepper_y": 0.01}
@@ -49,15 +49,20 @@ class OfflineTests(unittest.TestCase):
     def setUp(self):
         self.kinematics = CoreXY()
         self.sim = Mock(spec=["invalidate", "arm_endstop", "seek", "cancel_endstop",
-                              "restore_driver", "release_and_settle", "accept", "reject"])
+                              "restore_driver", "release_and_settle", "accept",
+                              "reject", "shutdown"])
+        self.sim.invalidate.return_value = self.sim.reject.return_value = True
+        self.sim.accept.return_value = True
 
     def run_axis(self, axis=0, positive=False, limits=(-34.0, 249.5), observed=None):
         low, high = limits
         if observed is None:
             observed = captures(axis, positive, high - low)
         self.sim.seek.side_effect = observed
+        first, second = captures(axis, positive, high - low)
+        self.sim.release_and_settle.return_value = Release(first.halt, second.start, 1)
         return verify_axis(self.sim, self.kinematics, rail(low, high, positive), axis,
-                           DISTANCES, 0.25, (12, 290))
+                           DISTANCES, 0.25, (12, 290), release_range=(1, 4), max_overrun=0.25)
 
     def test_corexy_uses_individual_step_distances(self):
         distances = {"stepper_x": 0.02, "stepper_y": 0.01}
@@ -72,7 +77,7 @@ class OfflineTests(unittest.TestCase):
                 first = 1 if positive else -1
                 self.assertEqual(self.sim.mock_calls, [
                     call.invalidate(axis), call.arm_endstop(axis), call.seek(axis, first, 75, 12),
-                    call.cancel_endstop(), call.restore_driver(), call.release_and_settle(axis, -first),
+                    call.cancel_endstop(), call.restore_driver(), call.release_and_settle(axis, -first, 4),
                     call.arm_endstop(axis), call.seek(axis, -first, 75, 290),
                     call.cancel_endstop(), call.restore_driver(), call.accept(axis, limits[0 if positive else 1]),
                 ])
@@ -99,6 +104,7 @@ class OfflineTests(unittest.TestCase):
             (None, second),
             (first, None),
             (first, replace(second, counter_epoch=2)),
+            (replace(first, counter_epoch=None), second),
             (replace(first, trigger={"stepper_x": 0}), second),
             (replace(first, trigger=samples(0, 1)), second),
             (first, replace(second, halt=samples(284, 0))),
@@ -126,26 +132,82 @@ class OfflineTests(unittest.TestCase):
 
     def test_cancel_failure_attempts_restore_and_prevents_second_search(self):
         self.sim.cancel_endstop.side_effect = RuntimeError("cancel")
-        with self.assertRaisesRegex(RuntimeError, "cancel"):
+        with self.assertRaisesRegex(VerificationError, "cancellation"):
             self.run_axis()
         self.sim.restore_driver.assert_called_once()
         self.sim.seek.assert_called_once()
+        self.sim.shutdown.assert_called_once()
         self.sim.reject.assert_called_once_with(0)
         self.sim.accept.assert_not_called()
 
     def test_restore_failure_after_second_search_prevents_acceptance(self):
         self.sim.restore_driver.side_effect = [None, RuntimeError("restore")]
-        with self.assertRaisesRegex(RuntimeError, "restore"):
+        with self.assertRaisesRegex(VerificationError, "restore"):
             self.run_axis()
         self.assertEqual(self.sim.cancel_endstop.call_count, 2)
         self.sim.reject.assert_called_once_with(0)
         self.sim.accept.assert_not_called()
 
-    def test_final_halt_beyond_limit_rejected_even_with_matching_triggers(self):
+    def test_normal_overrun_is_released_before_acceptance(self):
         first, second = captures(0, False, 283.5)
-        with self.assertRaisesRegex(VerificationError, "Final halt"):
-            self.run_axis(observed=(first, replace(second, halt=samples(283.51, 0))))
+        second = replace(second, halt=samples(283.6, 0))
+        self.sim.release_and_settle.side_effect = [
+            Release(first.halt, second.start, 1),
+            Release(second.halt, samples(281.6, 0), 1),
+        ]
+        self.assertAlmostEqual(self.run_axis(observed=(first, second)), 283.5)
+        self.sim.accept.assert_called_once_with(0, 247.6)
+
+    def test_excess_overrun_vetoes_release(self):
+        first, second = captures(0, False, 283.5)
+        with self.assertRaisesRegex(VerificationError, "overrun"):
+            self.run_axis(observed=(first, replace(second, halt=samples(284, 0))))
+        self.sim.release_and_settle.assert_called_once()
         self.sim.accept.assert_not_called()
+
+    def test_release_checks_both_boundaries_and_motion(self):
+        first, second = captures(0, False, 283.5)
+        cases = [
+            Release(samples(0, 0), second.start, 1),
+            Release(first.halt, samples(0.1, 0), 1),
+            Release(first.halt, samples(0.5, 0), 1),
+            Release(first.halt, samples(5, 0), 1),
+            Release(first.halt, samples(2, 1), 1),
+            Release(first.halt, second.start, 2),
+            Release(first.halt, samples(2.1, 0), 1),
+        ]
+        for release in cases:
+            with self.subTest(release=release):
+                self.sim.reset_mock()
+                self.sim.release_and_settle.side_effect = [release]
+                with self.assertRaises(VerificationError):
+                    self.run_axis()
+                self.sim.reject.assert_called_once_with(0)
+                self.sim.accept.assert_not_called()
+
+    def test_partial_invalidation_and_acceptance_route_to_rejection(self):
+        for method in (self.sim.invalidate, self.sim.accept):
+            with self.subTest(method=method):
+                method.side_effect = RuntimeError("partial transition")
+                with self.assertRaisesRegex(RuntimeError, "partial transition"):
+                    self.run_axis()
+                self.sim.reject.assert_called_once_with(0)
+                method.side_effect = None
+                self.sim.reset_mock()
+
+    def test_unconfirmed_acceptance_invalidates_again(self):
+        self.sim.accept.return_value = False
+        with self.assertRaisesRegex(VerificationError, "Acceptance unconfirmed"):
+            self.run_axis()
+        self.sim.reject.assert_called_once_with(0)
+
+    def test_unconfirmed_rejection_requests_shutdown(self):
+        self.sim.invalidate.return_value = False
+        self.sim.reject.return_value = False
+        with self.assertRaisesRegex(VerificationError, "Rejection unconfirmed"):
+            self.run_axis()
+        self.sim.shutdown.assert_called_once_with()
+        self.sim.seek.assert_not_called()
 
 
 def source_members(filename, class_name, names=None):
@@ -193,9 +255,12 @@ class KlipperSourceTests(unittest.TestCase):
                             sample_map[name] = position
                     measured.append(Capture(*samples_by_kind, 1))
                 sim = Mock()
+                sim.invalidate.return_value = sim.reject.return_value = True
+                sim.accept.return_value = True
+                sim.release_and_settle.return_value = Release(first.halt, second.start, 1)
                 sim.seek.side_effect = measured
                 self.assertAlmostEqual(verify_axis(sim, kin, rail(-34, 249.5, False), 0,
-                                                    DISTANCES, 0.25, (12, 290)), 283.5)
+                                                    DISTANCES, 0.25, (12, 290), release_range=(1, 4), max_overrun=0.25), 283.5)
                 sim.accept.assert_called_once_with(0, 249.5)
 
     def test_invalidation_methods_clear_expected_axes_without_position_changes(self):

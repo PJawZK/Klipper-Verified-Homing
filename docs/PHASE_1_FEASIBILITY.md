@@ -71,3 +71,5 @@ Phase 1 used only source reads at the two pins. No Klipper runtime, G-code, prin
 ## Phase 1B and Phase 2 follow-up
 
 The [Artsy review](ARTSY_COMPATIBILITY.md) compares the supplied legacy files, verifies the fixture configuration and documents BDsensor, macro and invalidation behavior. The [offline model](../offline/verified_homing.py) exercises the proposed flow without a Klipper adapter. Live implementation remains gated on isolation and fault cleanup.
+
+[Phase 2B](PHASE_2B_NATIVE_HOST.md) reproduces provisional coordinate visibility and missing cleanup on both pins with native Klippy. It records the smallest proposed private homing transaction and the evidence still required for a live command.
