@@ -13,3 +13,5 @@ Phase 1B verified the supplied Artsy motion and TMC files against the clean lega
 [Phase 2C](PHASE_2C_MINIMAL_SUPPORT.md) tests separate experimental homing-cleanup patches based on each public pin. The normal host G28 paths pass in file-output mode. Provisional-coordinate isolation remains a live integration blocker, including on patched legacy Artsy-compatible host interfaces.
 
 [Phase 2D](PHASE_2D_PRIVATE_REFERENCE.md) demonstrates the full scoped sequence on both experimental pins in Klippy file-output mode. Physical transport, safety bounds and deployment remain separate gates.
+
+[Phase 2E](PHASE_2E_READINESS.md) extends hardware-free lifecycle and readiness coverage. Live transport deadlines, capture-epoch propagation and Artsy's deployed host identity remain open.

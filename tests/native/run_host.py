@@ -296,6 +296,7 @@ def main():
     parser.add_argument("--expect-cleanup", action="store_true")
     parser.add_argument("--fail-restore", action="store_true")
     parser.add_argument("--verify", nargs=2, metavar=("AXIS", "SCENARIO"))
+    parser.add_argument("--readiness", action="store_true")
     args = parser.parse_args()
     if args.fail_restore and not args.expect_cleanup:
         parser.error("--fail-restore requires --expect-cleanup")
@@ -311,7 +312,7 @@ def main():
             from private_reference import check_private_reference
             axis, scenario = args.verify
             gcode.register_command("CHECK_NATIVE_HOST",
-                                   lambda command: check_private_reference(printer, axis, scenario))
+                                   lambda command: check_private_reference(printer, axis, scenario, args.readiness))
         else:
             gcode.register_command("CHECK_NATIVE_HOST",
                                    lambda command: check_host(printer, args.bdsensor,
