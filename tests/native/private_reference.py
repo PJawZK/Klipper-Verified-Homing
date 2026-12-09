@@ -12,10 +12,11 @@ from run_host import expect_error
 
 
 class NativeFixture:
-    def __init__(self, toolhead, axis, scenario):
+    def __init__(self, toolhead, axis, scenario, readiness):
         self.toolhead = toolhead
         self.axis = axis
         self.scenario = scenario
+        self.readiness = readiness
         self.rail = toolhead.get_kinematics().rails[axis]
         self.endstop, _ = self.rail.get_endstops()[0]
         self.steppers = self.endstop.get_steppers()
@@ -29,6 +30,12 @@ class NativeFixture:
         if self.scenario == "normal-overrun":
             lo, hi = lo - 0.15, hi + 0.15
         self.ref = self.toolhead.begin_homing_reference(axis, (lo, hi))
+        if self.readiness:
+            printer = self.toolhead.printer
+            expect_error(printer, "two completed seeks",
+                         lambda: self.toolhead.finish_homing_reference(self.ref, lo))
+            expect_error(printer, "oppose the completed seek",
+                         lambda: self.toolhead.release_homing_reference(self.ref, 1, 3))
         return True
 
     def counters(self):
@@ -38,6 +45,9 @@ class NativeFixture:
     def release_and_settle(self, axis, direction, budget):
         distance = direction * (budget + 1 if self.scenario == "release" else 2)
         before = self.counters()
+        if self.readiness:
+            expect_error(self.toolhead.printer, "oppose the completed seek",
+                         lambda: self.toolhead.release_homing_reference(self.ref, -distance, budget))
         self.toolhead.release_homing_reference(self.ref, distance, budget)
         self.toolhead.wait_moves()
         return Release(before, self.counters(), 0)
@@ -95,7 +105,7 @@ def native_capture(fixture, axis, direction, speed, budget):
                      for field in ("start_pos", "trig_pos", "halt_pos")), 0)
 
 
-def check_private_reference(printer, axis_name, scenario):
+def check_private_reference(printer, axis_name, scenario, readiness=False):
     axis_name = axis_name.lower()
     axis = "xy".index(axis_name)
     toolhead = printer.lookup_object("toolhead")
@@ -113,7 +123,7 @@ def check_private_reference(printer, axis_name, scenario):
                      lambda: toolhead.begin_homing_reference(axis, (-50, 250)))
     gcode.run_script_from_command("G28 X\nG28 Y")
     assert toolhead.get_status(now())["homed_axes"] == "xy"
-    fixture = NativeFixture(toolhead, axis, scenario)
+    fixture = NativeFixture(toolhead, axis, scenario, readiness)
     gcode.run_script_from_command("SET_TMC_CURRENT STEPPER=stepper_x CURRENT=0.7")
     gcode.run_script_from_command("SET_TMC_CURRENT STEPPER=stepper_y CURRENT=0.75")
     drivers = [printer.lookup_object(f"tmc2209 stepper_{letter}") for letter in "xy"]
@@ -171,6 +181,10 @@ def check_private_reference(printer, axis_name, scenario):
         assert list(status()["position"]) == origin
         assert toolhead.get_position() == origin
         assert live_position() == origin
+        if readiness:
+            reported = motion_report.get_status(now())
+            assert reported["private_reference"] and reported["live_velocity"] is None
+            gcode.run_script_from_command("STATUS\nM115")
         assert macro.template.render().strip() == f"CHECK_NATIVE_STATUS AXES={unrelated}"
         from extras.homing import HomingMove
         conflicting = HomingMove(printer, fixture.rail.get_endstops())

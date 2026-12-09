@@ -8,3 +8,4 @@
 - 2026-12-09: Gate the experimental command on a private native homing transaction with observable arm/restore and commit/abort outcomes. Run both public pins in CI with Klippy's file-output MCU.
 - 2026-12-09: Keep generic lifecycle cleanup in two experimental Klipper drafts. Preserve the independent verification logic and gate native sequencing on a checked private coordinate and admission scope.
 - 2026-12-09: Use the existing native queue and the extension's validator for a single-axis private reference. Limit the experiment to file-output hosts without an API socket and keep hardware readiness separate.
+- 2026-12-09: Keep synchronizer cleanup independently reviewable. The proposed operator interface observes one endpoint and leaves the axis invalidated, with file-output admission retained.
