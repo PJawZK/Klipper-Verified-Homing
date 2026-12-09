@@ -20,3 +20,43 @@ jobs:
       - name: Ensure derived state is not tracked
         run: |
           test -z "$(git ls-files .wolf/buglog.json .wolf/anatomy.md .wolf/anatomy-index.json .wolf/hooks/sessions .wolf/hooks/session-identities)"
+  klipper-host:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: legacy
+            commit: 87ac69363aecd51c282999f8bf0f5c3513f58ed2
+          - target: upstream
+            commit: f7e0207c4e82c1961476874aad070b1dfc76667e
+    name: Klipper host (${{ matrix.target }})
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Klipper3d/klipper
+          ref: ${{ matrix.commit }}
+          path: klipper-pin
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install Jinja2==3.1.6 greenlet==3.2.4 cffi==1.17.1 pyserial==3.5
+      - name: Pinned source-method and offline tests
+        env:
+          KVH_SOURCE_ROOTS: ${{ github.workspace }}/klipper-pin/klippy
+        run: python -B -m unittest discover -s tests -v
+      - name: Build Linux MCU protocol dictionary
+        working-directory: klipper-pin
+        run: |
+          config="$RUNNER_TEMP/kvh-mcu.config"
+          out="$RUNNER_TEMP/kvh-mcu/"
+          test "$(git rev-parse HEAD)" = "${{ matrix.commit }}"
+          printf 'CONFIG_MACH_LINUX=y\n' > "$config"
+          make KCONFIG_CONFIG="$config" OUT="$out" olddefconfig
+          make -j2 KCONFIG_CONFIG="$config" OUT="$out"
+      - name: Native Klippy with file-output MCU
+        run: timeout 60 python -B tests/native/run_host.py klipper-pin "$RUNNER_TEMP/kvh-mcu/klipper.dict"

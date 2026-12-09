@@ -16,6 +16,17 @@ class Capture:
     counter_epoch: int
 
 
+@dataclass(frozen=True)
+class Release:
+    start: dict
+    end: dict
+    counter_epoch: int
+
+
+class CleanupError(VerificationError):
+    """The simulator could not confirm endstop or driver cleanup."""
+
+
 def xy_displacement(kinematics, step_distances, before, after):
     """Use the pinned CoreXY transform with distances derived from motor steps."""
     if before.keys() != step_distances.keys() or after.keys() != before.keys():
@@ -37,9 +48,15 @@ def _capture(simulator, axis, direction, speed, budget):
             simulator.arm_endstop(axis)
             capture = simulator.seek(axis, direction, speed, budget)
         finally:
-            simulator.cancel_endstop()
+            try:
+                simulator.cancel_endstop()
+            except Exception as error:
+                raise CleanupError("Endstop cancellation failed") from error
     finally:
-        simulator.restore_driver()
+        try:
+            simulator.restore_driver()
+        except Exception as error:
+            raise CleanupError("Driver restore failed") from error
     if capture is None:
         raise VerificationError("No confirmed trigger")
     return capture
@@ -53,60 +70,106 @@ def _check_delta(delta, axis, direction, tolerance, budget):
 
 
 def verify_axis(simulator, kinematics, rail, axis, step_distances,
-                tolerance, search_budgets):
+                tolerance, search_budgets, *, release_range, max_overrun):
     """Exercise one axis with an offline simulator that owns all staged state.
 
-    The simulator starts with a clear axis and an interlock. Cancel and restore
-    are safe after partial arming. Cleanup failures latch the simulator fault.
-    Budgets are independent fixture inputs and include travel through halt.
+    Invalidate, accept and reject must explicitly confirm their transitions.
+    Cancel and restore are safe after partial arming. Shutdown is the simulator's
+    fallback when cleanup or invalidation cannot be confirmed.
+    Budgets are fixture inputs and include travel through halt.
     """
     if axis not in (0, 1):
         raise VerificationError("Only CoreXY X and Y are supported")
-    simulator.invalidate(axis)
     try:
+        if simulator.invalidate(axis) is not True:
+            raise VerificationError("Initial invalidation unconfirmed")
         low, high = rail.get_range()
         info = rail.get_homing_info()
         direction = 1 if info.positive_dir else -1
         first_budget, second_budget = search_budgets
+        min_release, max_release = release_range
         expected = high - low
         if (not all(isfinite(value) for value in
-                    (low, high, expected, tolerance, info.speed, first_budget, second_budget))
+                    (low, high, expected, tolerance, info.speed, first_budget, second_budget,
+                     min_release, max_release, max_overrun))
                 or not 0 <= tolerance < expected
+                or not 0 < min_release <= max_release < expected
+                or not 0 <= max_overrun < max_release
                 or min(info.speed, first_budget, second_budget) <= 0
                 or info.position_endstop != (high if direction > 0 else low)
                 or step_distances.keys() != {"stepper_x", "stepper_y"}):
             raise VerificationError("Unsupported rail or verification limits")
 
         first = _capture(simulator, axis, direction, info.speed, first_budget)
-        _check_capture(kinematics, step_distances, first, axis, direction, tolerance, first_budget)
-        simulator.release_and_settle(axis, -direction)
+        first_tail = _check_capture(kinematics, step_distances, first, axis, direction,
+                                    tolerance, first_budget, max_overrun)
+        release = simulator.release_and_settle(axis, -direction, max_release)
+        backoff = _check_release(kinematics, step_distances, first, release, axis,
+                                 -direction, tolerance, release_range)
+        if -direction * (first_tail[axis] + backoff[axis]) <= 0:
+            raise VerificationError("Release did not clear the first trigger position")
         second = _capture(simulator, axis, -direction, info.speed, second_budget)
-        _check_capture(kinematics, step_distances, second, axis, -direction, tolerance, second_budget)
-        if first.counter_epoch != second.counter_epoch:
-            raise VerificationError("Motor counter continuity lost")
+        second_tail = _check_capture(kinematics, step_distances, second, axis, -direction,
+                                     tolerance, second_budget, max_overrun)
+        if release.end != second.start or release.counter_epoch != second.counter_epoch:
+            raise VerificationError("Motor counter continuity lost before second search")
 
         travel = xy_displacement(kinematics, step_distances, first.trigger, second.trigger)
+        approach = xy_displacement(kinematics, step_distances, second.start, second.trigger)
+        if any(abs(total - (tail + away + seek)) > 1e-8
+               for total, tail, away, seek in zip(travel, first_tail, backoff, approach)):
+            raise VerificationError("Movement segments do not reproduce trigger travel")
         measured = -direction * travel[axis]
         if (not all(isfinite(value) for value in travel)
                 or measured <= 0 or abs(measured - expected) > tolerance
                 or abs(travel[1 - axis]) > tolerance):
             raise VerificationError("Trigger-to-trigger travel outside tolerance")
 
-        halt = xy_displacement(kinematics, step_distances, second.trigger, second.halt)
-        final_position = (low if direction > 0 else high) + halt[axis]
+        final_position = (low if direction > 0 else high) + second_tail[axis]
         if not low <= final_position <= high:
-            raise VerificationError("Final halt outside configured range")
-        simulator.accept(axis, final_position)
+            final_release = simulator.release_and_settle(axis, direction, max_release)
+            final_position += _check_release(kinematics, step_distances, second,
+                                             final_release, axis, direction,
+                                             tolerance, release_range)[axis]
+            if not low < final_position < high:
+                raise VerificationError("Final release did not return inside configured range")
+        if simulator.accept(axis, final_position) is not True:
+            raise VerificationError("Acceptance unconfirmed")
         return measured
-    except Exception:
-        simulator.reject(axis)
+    except BaseException as error:
+        try:
+            if simulator.reject(axis) is not True:
+                raise VerificationError("Rejection unconfirmed")
+        except BaseException:
+            simulator.shutdown()
+            raise
+        if isinstance(error, CleanupError):
+            simulator.shutdown()
         raise
 
 
-def _check_capture(kinematics, distances, capture, axis, direction, tolerance, budget):
+def _check_release(kinematics, distances, capture, release, axis,
+                   direction, tolerance, release_range):
+    if (release.start != capture.halt
+            or release.counter_epoch != capture.counter_epoch):
+        raise VerificationError("Motor counter continuity lost at release")
+    delta = xy_displacement(kinematics, distances, release.start, release.end)
+    _check_delta(delta, axis, direction, tolerance, release_range[1])
+    if direction * delta[axis] < release_range[0]:
+        raise VerificationError("Release too short")
+    return delta
+
+
+def _check_capture(kinematics, distances, capture, axis, direction,
+                   tolerance, budget, max_overrun):
+    if type(capture.counter_epoch) is not int or capture.counter_epoch < 0:
+        raise VerificationError("Missing or invalid motor counter provenance")
     trigger = xy_displacement(kinematics, distances, capture.start, capture.trigger)
     halt = xy_displacement(kinematics, distances, capture.start, capture.halt)
     _check_delta(trigger, axis, direction, tolerance, budget)
     _check_delta(halt, axis, direction, tolerance, budget)
-    if direction * (halt[axis] - trigger[axis]) < 0:
-        raise VerificationError("Halt precedes trigger")
+    tail = xy_displacement(kinematics, distances, capture.trigger, capture.halt)
+    if (not 0 <= direction * tail[axis] <= max_overrun
+            or abs(tail[1 - axis]) > tolerance):
+        raise VerificationError("Trigger-to-halt overrun outside authorized limits")
+    return tail

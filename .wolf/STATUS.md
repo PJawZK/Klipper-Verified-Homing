@@ -4,10 +4,10 @@ _Updated 2026-12-09_
 
 ## 🚀 Next quest
 
-- Review the Artsy compatibility report and prove native provisional-state isolation, cleanup and invalidation on both pins. Confirm the contact geometry and safe motion envelope before approving hardware work.
+- Review the upstream private homing transaction and cleanup proposal in docs/PHASE_2B_NATIVE_HOST.md. Prove native isolation and fail-closed behavior before a live command.
 
 ## Context
 
-- Phase 0 passed. Phase 1 compared current and legacy Klipper. Phase 1B matched the supplied Artsy motion files to legacy and reviewed BDsensor and the macros.
-- Phase 2 exercises simulated homing and selected host methods only. See docs/ARTSY_COMPATIBILITY.md and docs/TEST_PLAN.md.
-- Codex continues the manual EpicWolf lifecycle. Hardware acceptance remains owner-controlled.
+- Both pinned native hosts exposed provisional state and skipped cleanup on partial setup. Legacy host invalidation preserved enable flags, with no physical torque evidence.
+- The offline proof now verifies bounded release, overrun and transition failures. CI exercises both public pins; Artsy callbacks remain optional.
+- Hardware acceptance remains owner-controlled. Confirm contacts, stopping allowance and safe corridor before any staged test.

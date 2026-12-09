@@ -6,3 +6,4 @@
 - Both pinned CoreXY versions expose trigger and halt counters, but only current upstream exposes an XY clear API. The homing move end event is also missing on some exception paths. See docs/PHASE_1_FEASIBILITY.md.
 - Codex CLI startup payloads can route EpicWolf sessions. Tool output replacement and rollout telemetry need separate adapters and native verification. See docs/CODEX_HOOK_COMPATIBILITY.md.
 - Artsy's supplied motion files match legacy Klipper. The Z probe filters move events, but rail-begin and motor-off have broader effects. See docs/ARTSY_COMPATIBILITY.md.
+- Native Klippy publishes forced position and homed state synchronously. An inward checked release can follow a recorded overrun, but partial arming can skip stop and partial TMC setup can skip restore. See docs/PHASE_2B_NATIVE_HOST.md.
