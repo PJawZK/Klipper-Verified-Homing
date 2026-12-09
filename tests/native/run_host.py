@@ -10,7 +10,7 @@ import tempfile
 from unittest.mock import Mock, patch
 
 
-def check_host(printer, bdsensor):
+def check_host(printer, bdsensor, expect_cleanup, fail_restore):
     from extras.homing import HomingMove
     from extras.tmc import TMCVirtualPinHelper
 
@@ -25,6 +25,12 @@ def check_host(printer, bdsensor):
     x_info, y_info = (r.get_homing_info() for r in kin.rails[:2])
     assert rail.get_range() == (-34.0, 249.5) and x_info.speed == 75
     assert not x_info.positive_dir and y_info.positive_dir
+    gcode.run_script_from_command("G28 X")
+    assert toolhead.get_status(now())["homed_axes"] == "x"
+    assert abs(toolhead.get_position()[0] + 34) < 0.02
+    gcode.run_script_from_command("G28 Y")
+    assert toolhead.get_status(now())["homed_axes"] == "xy"
+    assert abs(toolhead.get_position()[1] - 238.5) < 0.02
     probe = attach_bdsensor_callbacks(printer, bdsensor) if bdsensor else None
 
     # Read the native objects through both a synchronous callback and a macro.
@@ -123,6 +129,8 @@ def check_host(printer, bdsensor):
     current = toolhead.get_position()
     current[0] -= 1
     expect_error(printer, "Must home axis first", lambda: toolhead.move(current, 5))
+    expect_error(printer, "Must home axis first", lambda: home(current[0]))
+    assert "x" not in status()
     # Enabled ForceMove can relabel and revalidate a cleared X axis.
     gcode.run_script_from_command(
         "SET_KINEMATIC_POSITION X=100 SET_HOMED=X" if modern
@@ -163,8 +171,11 @@ def check_host(printer, bdsensor):
         expect_error(printer, "fixture lost arm acknowledgement", lambda: home(190))
         stop.assert_not_called()
     assert events[-1] == "begin"
-    endstop.home_wait(toolhead.get_last_move_time())
-    helper.handle_homing_move_end(active.pop())
+    if expect_cleanup:
+        assert endstop._home_state == "idle"
+    else:
+        endstop.home_wait(toolhead.get_last_move_time())
+        helper.handle_homing_move_end(active[-1])
     assert_driver_restored()
 
     # Inject one failed transport write after the native helper has started
@@ -176,16 +187,29 @@ def check_host(printer, bdsensor):
         calls.append(name)
         if len(calls) == 2:
             raise printer.command_error("fixture partial UART setup")
+        if fail_restore and len(calls) == 3:
+            raise printer.command_error("fixture unavailable UART restoration")
         return send(name, value, *args, **kwargs)
 
     before_events = list(events)
+    failure = "fixture unavailable UART restoration" if fail_restore else "fixture partial UART setup"
     with patch.object(helper.mcu_tmc, "set_register", side_effect=fail_partial):
-        expect_error(printer, "fixture partial UART setup", lambda: home(90))
-    assert events == before_events and len(calls) == 2
-    assert dict(helper.fields.registers) != baseline
+        expect_error(printer, failure, lambda: home(90))
+    assert events == before_events
+    if not expect_cleanup:
+        assert len(calls) == 2 and dict(helper.fields.registers) != baseline
+    elif fail_restore:
+        assert printer.is_shutdown() and len(calls) >= 4
+    else:
+        assert len(calls) >= 4
+        assert_driver_restored()
+        gcode.run_script_from_command("G28 X")
+        assert "x" in status() and abs(toolhead.get_position()[0] + 34) < 0.02
+        assert_driver_restored()
 
-    # Native emergency stop is still registered after all preceding transitions.
-    gcode.run_script_from_command("M112")
+    if not fail_restore:
+        # Native emergency stop is still registered after the homing tests.
+        gcode.run_script_from_command("M112")
     assert printer.is_shutdown()
     expect_error(printer, "shutdown", lambda: gcode.run_script_from_command("G1 X90"))
     logging.info("KVH_NATIVE_PASS")
@@ -235,7 +259,11 @@ def main():
     parser.add_argument("klipper", type=Path)
     parser.add_argument("dictionary", type=Path)
     parser.add_argument("--bdsensor", type=Path, help="trusted private legacy source file")
+    parser.add_argument("--expect-cleanup", action="store_true")
+    parser.add_argument("--fail-restore", action="store_true")
     args = parser.parse_args()
+    if args.fail_restore and not args.expect_cleanup:
+        parser.error("--fail-restore requires --expect-cleanup")
     sys.path.insert(0, str(args.klipper.resolve() / "klippy"))
     import klippy
 
@@ -244,7 +272,7 @@ def main():
     def read_fixture(printer):
         read_config(printer)
         gcode = printer.lookup_object("gcode")
-        gcode.register_command("CHECK_NATIVE_HOST", lambda command: check_host(printer, args.bdsensor))
+        gcode.register_command("CHECK_NATIVE_HOST", lambda command: check_host(printer, args.bdsensor, args.expect_cleanup, args.fail_restore))
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)

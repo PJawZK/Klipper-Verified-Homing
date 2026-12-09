@@ -6,3 +6,4 @@
 - 2026-12-09: Keep manual Codex lifecycle and defer hook wiring until native event delivery is verified. Gate standalone verified homing on provisional-state isolation and reliable cancellation, restore and invalidation.
 - 2026-12-09: Keep Phase 2 as a simulator-only proof. Native Klipper integration requires validated state isolation, driver cleanup and a failure interlock.
 - 2026-12-09: Gate the experimental command on a private native homing transaction with observable arm/restore and commit/abort outcomes. Run both public pins in CI with Klippy's file-output MCU.
+- 2026-12-09: Keep generic lifecycle cleanup in two experimental Klipper drafts. Preserve the independent verification logic and gate native sequencing on a checked private coordinate and admission scope.
