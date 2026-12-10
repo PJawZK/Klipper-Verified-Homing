@@ -29,6 +29,12 @@ The launcher writes one private `Artsy-Phase-3C-Stationary.txt` on the desktop a
 
 Mocked workflow tests cover preflight rejection, fence failure, partial startup, interrupted worker, changed controller counters, a supervisor timeout after measurements, a failed candidate stop and successful rollback. A local SSH surrogate tested report collection after a disconnected submission without resubmitting. Preflight replays the Klippy include graph from the staged printer config and checks every effective input against the accepted 29-file manifest. Historical backups outside the graph are ignored. Missing, unexpected and modified inputs are reported with both hash fields. Regression tests exercise inactive backups, a backup pulled in by a wildcard and retry eligibility. No live systemd switch or physical trial was performed.
 
+## Button gate and statistics readiness
+
+The owner retry reached the original-host button check and stopped before the runtime fence or any service changes. Klippy's button API returns logical state, so the prior aggregate error cannot establish which key, its physical position or its wiring polarity. Artsy's reviewed release callbacks can issue emergency stop, firmware restart, homing, motor disable or heating commands. A trial requires every key in the verified released state. Leave the keys untouched during the trial, including when a key is reported pressed. If the report still shows a pressed or unavailable key, resolve the reported state before proceeding. No button edge is required to gather the report.
+
+The launcher writes progress while the supervisor runs. The worker reports each button and release action, any other failing snapshot condition, and the affected controller on comparison failures. A bounded read-only wait handles the gap between Klippy ready and the first MCU statistics callback. Reported unsafe states stop immediately. A startup-ready result still requires the separate host and communication checks.
+
 ## Follow-on gate
 
 After a confirmed stationary pass, prioritize a separately approved first sensorless homing experiment. Retain the file-output restriction until that experiment's physical bounds and abort criteria have been reviewed. Phase 3C authorizes neither a motion command nor any physical movement.

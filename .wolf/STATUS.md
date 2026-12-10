@@ -4,9 +4,10 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Run the corrected single Fedora Bash input with operator confirmation. Review the stationary startup and original-host rollback report, then prioritize the first separately authorized physical sensorless homing experiment.
+- Review the report from the improved stationary trial block. If a button gate persists, establish its safe idle state before any host switch. Prioritize a separately authorized first sensorless homing experiment after stationary startup and rollback pass.
 
 ## Context
 
-- The original Phase 3C command stopped at preflight. Historical inactive config backups caused divergence from the accepted 29-file manifest.
-- The corrected worker follows the effective Klippy include graph, emits per-file hash discrepancies and archives a verified preflight-only abort for retry. Exact archived inputs pass with historical backups present.
+- The accepted staged manifest passed. The owner report stopped at original-host button state before service changes.
+- The accepted HBB config includes homing and heating actions on logical release. The next report identifies every key and other failing status gates. The trial remains fail-closed.
+- The snapshot waits briefly for the first MCU statistics callback after Klippy reports ready. It stops immediately on an unsafe value.

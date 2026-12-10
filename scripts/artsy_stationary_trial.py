@@ -196,6 +196,18 @@ def ready(unit, src, python, config, api, seconds):
     raise TrialError("Klippy did not reach ready within its budget")
 
 
+BUTTON_ACTIONS = (
+    "emergency stop", "firmware restart", "home Z", "home axes",
+    "disable motors", "heat extruder", "heat bed",
+)
+COUNTERS = ("bytes_invalid", "bytes_retransmit", "ready_bytes", "upcoming_bytes",
+            "send_seq", "receive_seq")
+
+
+class TelemetryPending(TrialError):
+    pass
+
+
 def snapshot(api, candidate=False):
     keys = {name: ["mcu_version", "mcu_build_versions", "mcu_constants", "last_stats"]
             for name in MCUS}
@@ -207,57 +219,113 @@ def snapshot(api, candidate=False):
     if candidate:
         keys["configfile"] = ["settings"]
     status = rpc(api, "objects/query", {"objects": keys})["status"]
-    require(all(status[name]["target"] == 0 for name in HEATERS), "Heater target is nonzero")
-    require(all(status[name]["state"] == "RELEASED" for name in BUTTONS),
-            "At least one controller button is not released")
-    require(status["print_stats"]["state"] in {"standby", "complete", "cancelled", "error"}
-            and status["idle_timeout"]["state"] in {"Ready", "Idle"}
-            and status["virtual_sdcard"]["is_active"] is False, "Printer is not idle")
+    issues, pending = [], []
+    result = {"identity": {}, "comms": {}, "current": {}, "buttons": {}}
+
+    def field(name, key):
+        item = status.get(name)
+        return item.get(key) if isinstance(item, dict) else None
+
+    def known(value, choices):
+        return value if isinstance(value, str) and value in choices else "UNAVAILABLE"
+
+    for name in HEATERS:
+        target = field(name, "target")
+        if type(target) not in (int, float) or target != 0:
+            issues.append(f"{name}: heater target is not confirmed zero")
+    for name, action in zip(BUTTONS, BUTTON_ACTIONS):
+        state = known(field(name, "state"), {"PRESSED", "RELEASED"})
+        result["buttons"][name] = state
+        if state != "RELEASED":
+            issues.append(f"{name}: {state} (release action: {action})")
+    print("Controller button states:", json.dumps(result["buttons"], sort_keys=True), flush=True)
+    if any(value == "PRESSED" for value in result["buttons"].values()):
+        print("Leave controller buttons untouched: a release can dispatch an action.", flush=True)
+    if (known(field("print_stats", "state"), {"standby", "complete", "cancelled", "error"})
+            == "UNAVAILABLE" or known(field("idle_timeout", "state"), {"Ready", "Idle"})
+            == "UNAVAILABLE" or field("virtual_sdcard", "is_active") is not False):
+        issues.append("Printer idle state is not confirmed")
     if candidate:
-        require(status["toolhead"]["homed_axes"] == "", "Unexpected homed coordinates")
-        settings = status["configfile"]["settings"]
-        require({"bdsensor", "shaketune"} <= {key.lower() for key in settings},
-                "Required candidate add-ons are missing")
-    result = {"identity": {}, "comms": {}, "current": {}}
+        if field("toolhead", "homed_axes") != "":
+            issues.append("Candidate unhomed state is not confirmed")
+        settings = field("configfile", "settings")
+        if not isinstance(settings, dict) or not {"bdsensor", "shaketune"} <= {
+                key.lower() for key in settings}:
+            issues.append("Required candidate add-ons are missing")
     for name in MCUS:
-        item = status[name]
-        stats = item["last_stats"]
-        require(item["mcu_version"] and item["mcu_constants"].get("MCU"),
-                "Controller identity is missing")
-        result["identity"][name] = [item["mcu_version"], item["mcu_build_versions"],
-                                    item["mcu_constants"]]
-        values = {key: stats[key] for key in ("bytes_invalid", "bytes_retransmit",
-                  "ready_bytes", "upcoming_bytes", "send_seq", "receive_seq")}
-        require(all(type(value) is int and value >= 0 for value in values.values()),
-                "Controller counters are unavailable")
-        require(values["bytes_invalid"] == 0, "Invalid controller communication bytes")
+        version = field(name, "mcu_version")
+        build = field(name, "mcu_build_versions")
+        constants = field(name, "mcu_constants")
+        if not version or build is None or not isinstance(constants, dict) or not constants.get("MCU"):
+            issues.append(f"{name}: controller identity is missing")
+        result["identity"][name] = [version, build, constants]
+        stats = field(name, "last_stats")
+        if stats is None or stats == {}:
+            pending.append(name)
+            continue
+        values = {key: stats.get(key) for key in COUNTERS} if isinstance(stats, dict) else {}
+        if len(values) != len(COUNTERS) or not all(type(v) is int and v >= 0 for v in values.values()):
+            issues.append(f"{name}: controller counters are invalid or incomplete")
+            continue
+        if values["bytes_invalid"]:
+            issues.append(f"{name}: invalid communication bytes = {values['bytes_invalid']}")
         result["comms"][name] = values
     for name in DRIVERS:
-        result["current"][name] = [status[name]["run_current"], status[name]["hold_current"]]
-        require(all(math.isclose(current, BASE_CURRENT, rel_tol=0, abs_tol=0.001)
-                    for current in result["current"][name]), "Unexpected XY runtime current")
+        values = [field(name, "run_current"), field(name, "hold_current")]
+        result["current"][name] = values
+        if not all(type(value) in (int, float) and math.isclose(value, BASE_CURRENT, rel_tol=0,
+                                                               abs_tol=0.001) for value in values):
+            issues.append(f"{name}: runtime current is outside the reviewed baseline or unavailable")
+    if issues:
+        for issue in issues:
+            print("Stationary gate:", issue, flush=True)
+        if pending:
+            print("MCU statistics still pending:", ", ".join(pending), flush=True)
+        raise TrialError("Stationary status checks failed")
+    if pending:
+        raise TelemetryPending("MCU statistics still pending: " + ", ".join(pending))
     return result
 
 
+def settled_snapshot(api, candidate=False):
+    # Klippy may report ready before the first periodic MCU stats callback.
+    # Retry only absent stats; any reported unsafe status stops immediately.
+    deadline = time.monotonic() + 4
+    while True:
+        try:
+            return snapshot(api, candidate)
+        except TelemetryPending as error:
+            if time.monotonic() >= deadline:
+                raise
+            print(str(error), flush=True)
+            time.sleep(0.5)
+
+
 def compare(first, second, *, same_connection, currents=True):
-    require(first["identity"] == second["identity"], "MCU identity changed")
+    issues = []
     for name in MCUS:
+        if first["identity"][name] != second["identity"][name]:
+            issues.append(f"{name}: MCU identity changed")
         before, after = first["comms"][name], second["comms"][name]
         if same_connection:
-            require(after["bytes_retransmit"] == before["bytes_retransmit"]
-                    and after["send_seq"] >= before["send_seq"]
-                    and after["receive_seq"] >= before["receive_seq"],
-                    "Communication counters changed unexpectedly")
+            if (after["bytes_retransmit"] != before["bytes_retransmit"]
+                    or after["send_seq"] < before["send_seq"]
+                    or after["receive_seq"] < before["receive_seq"]):
+                issues.append(f"{name}: communication counters changed unexpectedly")
             for key in ("ready_bytes", "upcoming_bytes"):
-                require(not (before[key] and after[key]), "Persistent controller send backlog")
-            require(not (before["send_seq"] != before["receive_seq"]
-                         and after["send_seq"] != after["receive_seq"]),
-                    "Persistent unacknowledged controller messages")
+                if before[key] and after[key]:
+                    issues.append(f"{name}: persistent {key} send backlog")
+            if all(sample["send_seq"] != sample["receive_seq"] for sample in (before, after)):
+                issues.append(f"{name}: persistent unacknowledged controller messages")
     if currents:
         for name in DRIVERS:
-            require(all(math.isclose(left, right, rel_tol=0, abs_tol=0.001)
-                        for left, right in zip(first["current"][name], second["current"][name])),
-                    "XY runtime current changed")
+            if not all(math.isclose(left, right, rel_tol=0, abs_tol=0.001)
+                       for left, right in zip(first["current"][name], second["current"][name])):
+                issues.append(f"{name}: XY runtime current changed")
+    if issues:
+        for issue in issues:
+            print("Stationary comparison:", issue, flush=True)
+        raise TrialError("Stationary comparison failed: " + "; ".join(issues))
 
 
 def report_snapshot(label, data):
@@ -378,13 +446,15 @@ def switch():
             "Candidate unit already exists")
     require(not property_of(ORIGINAL, "DropInPaths"), "Original service drop-ins changed")
     check_inputs()
+    print("Reviewed staged manifest verified; checking original host status.", flush=True)
     original_pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
     check_moonraker(original_pid, 5)
-    baseline = snapshot(ORIG_SOCK)
+    baseline = settled_snapshot(ORIG_SOCK)
     time.sleep(2)
     original = snapshot(ORIG_SOCK)
+    report_snapshot("Original first sample:", baseline)
+    report_snapshot("Original second sample:", original)
     compare(baseline, original, same_connection=True)
-    report_snapshot("Original baseline:", original)
     (STATE / "baseline").write_text(json.dumps(original))
     fence_original()
     systemctl("stop", ORIGINAL, deadline=35)
@@ -399,15 +469,15 @@ def switch():
             str(NEW_PY), str(NEW_SRC / "klippy/klippy.py"), str(NEW_CFG),
             "-I", str(NEW_PTY), "-l", str(STAGED / "logs/klippy.log"), "-a", str(NEW_SOCK))
     pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, NEW_SOCK, 24)
-    first = snapshot(NEW_SOCK, True)
+    first = settled_snapshot(NEW_SOCK, True)
+    report_snapshot("Candidate first sample:", first)
     compare(original, first, same_connection=False)
     time.sleep(4)
     require(ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, NEW_SOCK, 3) == pid
             and FENCE.exists() and stopped(ORIGINAL), "Stationary process isolation changed")
     second = snapshot(NEW_SOCK, True)
-    compare(first, second, same_connection=True)
-    report_snapshot("Candidate first sample:", first)
     report_snapshot("Candidate second sample:", second)
+    compare(first, second, same_connection=True)
     print("PASS: stationary host checks. Owner physical observation still required.", flush=True)
     (STATE / "measurement-pass").touch()
 
@@ -433,10 +503,10 @@ def rollback():
         systemctl("start", ORIGINAL, deadline=20)
     restored = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 30)
     baseline = json.loads((STATE / "baseline").read_text())
-    actual = snapshot(ORIG_SOCK)
+    actual = settled_snapshot(ORIG_SOCK)
+    report_snapshot("Restored original:", actual)
     compare(baseline, actual, same_connection=False)
     check_moonraker(restored, 20)
-    report_snapshot("Restored original:", actual)
     print("PASS: original Klippy ready alone and Moonraker reconnected.", flush=True)
 
 

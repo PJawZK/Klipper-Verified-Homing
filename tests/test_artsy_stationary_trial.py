@@ -301,3 +301,59 @@ class ManifestTest(unittest.TestCase):
         report.assert_any_call(
             "Manifest:", f"Missing: {missing!r} expected={self.expected[missing]} actual=<absent>",
             flush=True)
+
+
+class StatusGatesTest(unittest.TestCase):
+    def setUp(self):
+        stats = {key: 0 for key in trial.COUNTERS}
+        self.status = {name: {"state": "RELEASED"} for name in trial.BUTTONS}
+        self.status.update({name: {"target": 0} for name in trial.HEATERS})
+        self.status.update({name: {"mcu_version": "v", "mcu_build_versions": "b",
+                                   "mcu_constants": {"MCU": "test"}, "last_stats": dict(stats)}
+                            for name in trial.MCUS})
+        self.status.update({name: {"run_current": trial.BASE_CURRENT,
+                                   "hold_current": trial.BASE_CURRENT} for name in trial.DRIVERS})
+        self.status.update({"print_stats": {"state": "standby"},
+                            "idle_timeout": {"state": "Ready"},
+                            "virtual_sdcard": {"is_active": False},
+                            "toolhead": {"homed_axes": ""},
+                            "configfile": {"settings": {"BDsensor": {}, "shaketune": {}}}})
+
+    def test_reports_all_unsafe_gates_and_preserves_no_switch(self):
+        self.status["gcode_button key4"]["state"] = "PRESSED"
+        self.status["gcode_button key6"] = {}
+        self.status["heater_bed"]["target"] = 40
+        self.status["mcu HBB"]["last_stats"] = None
+        with (patch.object(trial, "rpc", return_value={"status": self.status}) as request,
+              patch.object(trial.time, "sleep") as pause, patch("builtins.print") as report,
+              self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed")):
+            trial.settled_snapshot(trial.ORIG_SOCK)
+        request.assert_called_once()
+        pause.assert_not_called()
+        report.assert_any_call("Stationary gate:", "gcode_button key4: PRESSED (release action: home axes)",
+                               flush=True)
+        report.assert_any_call("Stationary gate:",
+                               "gcode_button key6: UNAVAILABLE (release action: heat extruder)",
+                               flush=True)
+        report.assert_any_call("Stationary gate:", "heater_bed: heater target is not confirmed zero",
+                               flush=True)
+        report.assert_any_call("MCU statistics still pending:", "mcu HBB", flush=True)
+
+    def test_ready_before_first_stats_retries_only_pending_sample(self):
+        pending = json.loads(json.dumps(self.status))
+        pending["mcu"]["last_stats"] = None
+        with (patch.object(trial, "rpc", side_effect=[{"status": pending}, {"status": self.status}]),
+              patch.object(trial.time, "sleep") as pause, patch("builtins.print")):
+            result = trial.settled_snapshot(trial.NEW_SOCK, True)
+        pause.assert_called_once_with(0.5)
+        self.assertEqual(len(result["comms"]), 4)
+
+    def test_incomplete_published_counters_are_not_treated_as_pending(self):
+        self.status["mcu"]["last_stats"].pop("receive_seq")
+        with (patch.object(trial, "rpc", return_value={"status": self.status}),
+              patch.object(trial.time, "sleep") as pause, patch("builtins.print") as report,
+              self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed")):
+            trial.settled_snapshot(trial.NEW_SOCK, True)
+        pause.assert_not_called()
+        report.assert_any_call("Stationary gate:", "mcu: controller counters are invalid or incomplete",
+                               flush=True)

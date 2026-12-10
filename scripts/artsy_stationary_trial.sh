@@ -68,6 +68,9 @@ for ((poll=0; poll<38; poll++)); do
         printf 'Upload this private report: %s\n' "$report"
         exit 0
     fi
+    if (( poll % 4 == 0 )); then
+        printf 'Waiting for Artsy supervisor result (%s). No trial is resubmitted.\n' "$(date -u +%T)"
+    fi
     sleep 5
 done
 printf '%s\n' 'No final supervisor result retrieved. Do not resubmit. Run the same block in COLLECT mode after SSH returns.' | tee -a "$report"
