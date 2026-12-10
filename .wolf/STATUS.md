@@ -4,9 +4,9 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Operator executes the pinned Phase 3C block only after confirming readiness at Artsy. Review the single desktop report for stationary measurements and original-host rollback. If successful, prioritize the first independently approved physical sensorless homing experiment.
+- Run the corrected single Fedora Bash input with operator confirmation. Review the stationary startup and original-host rollback report, then prioritize the first separately authorized physical sensorless homing experiment.
 
 ## Context
 
-- The Phase 3C supervisor owns rollback independently of SSH. Simulated switch, interrupted worker and fail-closed teardown tests pass.
-- Exact staged Artsy config already passed offline. Candidate startup has not been executed.
+- The original Phase 3C command stopped at preflight. Historical inactive config backups caused divergence from the accepted 29-file manifest.
+- The corrected worker follows the effective Klippy include graph, emits per-file hash discrepancies and archives a verified preflight-only abort for retry. Exact archived inputs pass with historical backups present.

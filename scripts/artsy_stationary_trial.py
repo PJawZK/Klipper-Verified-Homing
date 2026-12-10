@@ -1,6 +1,9 @@
 """Owner-authorized stationary Artsy trial. Run under the systemd supervisor only."""
 
 import base64
+from configparser import RawConfigParser
+import fcntl
+import glob
 import hashlib
 import json
 import math
@@ -8,6 +11,7 @@ import os
 from pathlib import Path
 import pwd
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -37,7 +41,67 @@ HEATERS = ("extruder", "heater_bed")
 BUTTONS = tuple(f"gcode_button key{number}" for number in range(1, 8))
 BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
-INPUTS = "904dcb4b9c20e1b3e4d743580d2801b3a5aa002bea0877b772636d7e40f9cb07"
+# Accepted Phase 3B.2 export manifest. Fingerprints only.
+INPUTS = {
+    'addons/shaketune/__init__.py':
+        '2b0eef11cc0d4e8ca31bc83790aea55ffc6f0be75f3015d01c4c91757919f2f2',
+    'addons/shaketune/commands/__init__.py':
+        '9900116ed853b99746b82f26fd27456007f87ab9d544378eda2943084a4be1c7',
+    'addons/shaketune/commands/accelerometer.py':
+        'b64374e4c53152b09657a715313feca809f92c44fbb4a587debce71e91221f4d',
+    'addons/shaketune/commands/axes_map_calibration.py':
+        'eaf18daea9734f1577a01da732206175e52049d69257601a7157a786209cd1ea',
+    'addons/shaketune/commands/axes_shaper_calibration.py':
+        'c786024f01a9ab49abd9603764ee9166b76535d3f345bfccd43f1747c5e28286',
+    'addons/shaketune/commands/compare_belts_responses.py':
+        '68424943001101ded2f3e6be1248dfd6939135a50078f23983c18d6121ad0b2f',
+    'addons/shaketune/commands/create_vibrations_profile.py':
+        '6ac8950967bb30e6de30649b83743b7c8ffb65113517a3e36b6870f57d18328c',
+    'addons/shaketune/commands/excitate_axis_at_freq.py':
+        '64cc16030f966ff59fc7852b3b8f3232d4c7d1d0bbd7a4c55fc5a9f62efe5901',
+    'addons/shaketune/dummy_macros.cfg':
+        '0062b631469367642efa57c72355019f54ea613759d5f99add51af3bc659c74f',
+    'addons/shaketune/graph_creators/__init__.py':
+        '3729d4c32045f0572b82e6a51a0b5100a837db04ec0373241b3f12e820c9f873',
+    'addons/shaketune/graph_creators/axes_map_graph_creator.py':
+        'dc5a298a9f23bc35a479a17f14584fa974d34be84625e9be46934447ec920541',
+    'addons/shaketune/graph_creators/belts_graph_creator.py':
+        '59f0c20535542cc1997ffc86ddac473c615a77c3b6dc930d007dacc30219fba5',
+    'addons/shaketune/graph_creators/graph_creator.py':
+        '75b2b66ee788fc2eb71097a9c629e02af333989d5951448511962e3310b152fc',
+    'addons/shaketune/graph_creators/klippain.png':
+        '62926dea6d047308c35def3f9beef3836e60bf697d52998bee61ac83285c4e9e',
+    'addons/shaketune/graph_creators/shaper_graph_creator.py':
+        '150ccc1f1e8bb374c46620c225fe9d02d2b79e7f274c419fddae453a5907f334',
+    'addons/shaketune/graph_creators/static_graph_creator.py':
+        'aa3b1d8e89049b8c9341cdf4872a912b3ffad0af5e74cc15fe52e0a7e45374d2',
+    'addons/shaketune/graph_creators/vibrations_graph_creator.py':
+        '01e6963efea3cb825f40a83c15abab77dbd73e34d10092f641dfdcdfceeec613',
+    'addons/shaketune/helpers/__init__.py':
+        '01278e9cd7109c010e02f953a8dfac6c76bb3f9b91f1a0e3cb0dd01571fe6da7',
+    'addons/shaketune/helpers/common_func.py':
+        'd304b7ea0bb26483d54a774ac955746720ab4edac008cbc04c134dd4774c5da7',
+    'addons/shaketune/helpers/console_output.py':
+        '0ed9bb3fbee6861d2d972f126c10987d63103059bf0915ed952a0edf5b1540f9',
+    'addons/shaketune/helpers/motors_config_parser.py':
+        'a3071a14096788826caf53b2f08d3430cd5737fb6a276a33cd7b3a9baa0ab22b',
+    'addons/shaketune/helpers/resonance_test.py':
+        'd29fde0ff9d708d60ee119265fb2021b3875e0cf2aeabeda18752b5fdfaa00fe',
+    'addons/shaketune/shaketune.py':
+        'e9570d523485c0944cdb2f089b442b966e6885462f7eb7fab0ecc276fa1c088d',
+    'addons/shaketune/shaketune_config.py':
+        'ae796992af656ddcae65eab3018702291d08a9a2954b12a24c11dec1bee0b803',
+    'addons/shaketune/shaketune_process.py':
+        '6649ed67cc0617f1a6a2ef3a3aec202fe864c1e333559e6eabc6afd13e3fdbc7',
+    'config/Macros/macros_artsy.cfg':
+        '39c99bcfa897ff518e370663fc3ad530eb291120d06b42278e1abfc202ef6d7a',
+    'config/Macros/mainsail.cfg':
+        'af6ab6b10e1e6d8c5ff4bdea84754a07682b309bc88829b58d8156c2e558db65',
+    'config/printer.cfg':
+        'f5fbfd5c194608a5ef7388783a6c55adb14f6843dec0371494da78277e933db8',
+    'klipper/klippy/extras/BDsensor.py':
+        '6e5f53975d51f0c6d774fe641104932c522066a9e2c7a0bfc7faf2816e95033e',
+}
 
 
 class TrialError(Exception):
@@ -220,28 +284,73 @@ def check_moonraker(original_pid, seconds):
     raise TrialError("Moonraker original-host reconnection was not confirmed")
 
 
+def check_manifest():
+    config = STAGED / "config"
+    shake = STAGED / "addons/shaketune"
+    actual = {}
+    issues = []
+
+    def collect(path, boundary):
+        name = path.relative_to(STAGED).as_posix()
+        require(path.is_relative_to(boundary) and path.resolve().is_relative_to(boundary),
+                f"Input outside staged subtree: {name}")
+        if not path.is_file():
+            issues.append(f"Required file missing or nonregular: {name}")
+            return None
+        data = path.read_bytes()
+        actual[name] = hashlib.sha256(data).hexdigest()
+        return data
+
+    def includes(path, active):
+        path = Path(os.path.abspath(path))
+        require(path.is_relative_to(config), "Include outside staged config")
+        require(path not in active, f"Recursive config include: {path.relative_to(STAGED)}")
+        data = collect(path, config)
+        if data is None:
+            return
+        for line in data.decode().split("\n"):
+            section = RawConfigParser.SECTCRE.match(line.split("#", 1)[0])
+            if not section or not section["header"].startswith("include "):
+                continue
+            pattern = os.path.abspath(path.parent / section["header"][8:].strip())
+            require(Path(pattern).is_relative_to(config), "Include outside staged config")
+            matches = sorted(glob.glob(pattern))
+            if not matches and not glob.has_magic(pattern):
+                issues.append(f"Missing include: {Path(pattern).relative_to(STAGED)}")
+            for item in matches:
+                includes(Path(item), active | {path})
+
+    includes(NEW_CFG, set())
+    require((NEW_SRC / "klippy/extras/shaketune").resolve() == shake,
+            "Candidate ShakeTune link changed")
+    for parent, directories, files in os.walk(shake):
+        directories[:] = sorted(set(directories) - {"__pycache__", ".git"})
+        require(not any((Path(parent) / name).is_symlink() for name in directories),
+                "Unreviewed ShakeTune directory link")
+        for name in sorted(files):
+            path = Path(parent) / name
+            if path.suffix != ".pyc":
+                collect(path, shake)
+    collect(NEW_SRC / "klippy/extras/BDsensor.py", NEW_SRC / "klippy/extras")
+
+    for name in sorted(INPUTS.keys() | actual.keys()):
+        expected, observed = INPUTS.get(name), actual.get(name)
+        if expected != observed:
+            kind = "Missing" if observed is None else "Unexpected" if expected is None else "Modified"
+            issues.append(f"{kind}: {name!r} expected={expected or '<absent>'} "
+                          f"actual={observed or '<absent>'}")
+    if issues:
+        for issue in issues:
+            print("Manifest:", issue, flush=True)
+        raise TrialError("Reviewed staged manifest differs")
+
+
 def check_inputs():
     require(command("/usr/bin/git", "-C", str(NEW_SRC), "rev-parse", "HEAD",
                     as_user=True) == REVISION, "Candidate Klipper revision changed")
     require(not command("/usr/bin/git", "-C", str(NEW_SRC), "diff", "--binary", "HEAD",
                         as_user=True), "Candidate tracked source changed")
-    config = STAGED / "config"
-    shake = STAGED / "addons/shaketune"
-    require((NEW_SRC / "klippy/extras/shaketune").resolve() == shake,
-            "Candidate ShakeTune link changed")
-    require(not any(path.is_symlink() for root in (config, shake)
-                    for path in root.rglob("*") if path.is_dir()),
-            "External or unreviewed staged directory link")
-    paths = [path for path in config.rglob("*.cfg") if path.is_file()]
-    paths += [path for path in shake.rglob("*")
-              if path.suffix in {".py", ".png", ".cfg"} and path.is_file()]
-    paths += [NEW_SRC / "klippy/extras/BDsensor.py"]
-    digest = hashlib.sha256()
-    for path in sorted(paths):
-        require(path.resolve().is_relative_to(STAGED), "Staged file escaped candidate storage")
-        digest.update(path.relative_to(STAGED).as_posix().encode() + b"\0"
-                      + hashlib.sha256(path.read_bytes()).digest())
-    require(len(paths) == 29 and digest.hexdigest() == INPUTS, "Reviewed staged inputs changed")
+    check_manifest()
     require(not any(os.path.lexists(path) for path in (NEW_SOCK, NEW_PTY)),
             "Candidate API or PTY path already exists")
     require(not any((STAGED / "gcodes").iterdir()), "Candidate virtual SD is not empty")
@@ -331,11 +440,59 @@ def rollback():
     print("PASS: original Klippy ready alone and Moonraker reconnected.", flush=True)
 
 
-def submit(payload):
+def archive_preflight_abort():
+    require(not STATE.is_symlink() and STATE.is_dir() and STATE.stat().st_uid == os.geteuid(),
+            "Prior trial directory is not trusted")
+    files = {path.name for path in STATE.iterdir()}
+    require(files - {"attempt"} == {"worker.py", "report", "result"},
+            "Prior trial has evidence beyond a preflight-only abort")
+    require(all(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.geteuid()
+                for path in STATE.iterdir()), "Prior trial files are not trusted")
+    require((STATE / "result").read_text().strip() == "trial-failed"
+            and "Rollback: preflight ended before service changes." in
+                (STATE / "report").read_text().splitlines(),
+            "Prior trial did not confirm preflight-only termination")
+    require(not queued(SUPERVISOR) and (property_of(SUPERVISOR, "LoadState") == "not-found"
+            or (stopped(SUPERVISOR) and property_of(SUPERVISOR, "ControlPID") == "0")),
+            "Prior supervisor still has work")
+    require(not os.path.lexists(DROPIN)
+            and property_of(CANDIDATE, "LoadState") == "not-found" and not queued(CANDIDATE)
+            and not queued(ORIGINAL), "Prior trial left a service fence or job")
+    ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
+    if property_of(SUPERVISOR, "ActiveState") == "failed":
+        try:
+            systemctl("reset-failed", SUPERVISOR)
+        except TrialError:
+            if property_of(SUPERVISOR, "LoadState") != "not-found":
+                raise
+    end = time.monotonic() + 5
+    while property_of(SUPERVISOR, "LoadState") != "not-found":
+        require(time.monotonic() < end, "Prior supervisor could not unload")
+        time.sleep(0.25)
+    STATE.rename(STATE.with_name(f"{STATE.name}.preflight-{time.time_ns()}"))
+    print("Verified and archived previous preflight-only abort.", flush=True)
+
+
+def submit(payload, attempt):
+    require(len(attempt) <= 64 and attempt.isalnum(), "Invalid trial identifier")
+    lock = STATE.with_name(f"{STATE.name}.submit.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as handle:
+        metadata = os.fstat(handle.fileno())
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
+                and not metadata.st_mode & 0o077, "Unsafe trial submission lock")
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        start_supervisor(payload, attempt)
+
+
+def start_supervisor(payload, attempt):
+    if os.path.lexists(STATE):
+        archive_preflight_abort()
     STATE.mkdir(mode=0o750)  # Existence blocks duplicate submissions.
     account = pwd.getpwnam("biqu")
     os.chown(STATE, 0, account.pw_gid)
     STATE.chmod(0o750)
+    (STATE / "attempt").write_text(attempt + "\n")
     worker = STATE / "worker.py"
     worker.write_bytes(base64.b64decode(payload, validate=True))
     worker.chmod(0o600)
@@ -355,7 +512,7 @@ def main():
     mode = sys.argv[1]
     require(os.geteuid() == 0, "The supervisor requires root")
     if mode == "submit":
-        submit(sys.argv[2])
+        submit(sys.argv[2], sys.argv[3])
     elif mode == "switch":
         switch()
     elif mode == "rollback":

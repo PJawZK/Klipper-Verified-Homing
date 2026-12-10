@@ -179,13 +179,125 @@ class StationaryTrialTest(unittest.TestCase):
 
     def test_supervisor_submission_is_detached_with_stop_post(self):
         with ExitStack() as context:
-            context.enter_context(patch.object(Path, "mkdir"))
+            context.enter_context(patch.object(trial, "STATE", trial.STATE / "new"))
             context.enter_context(patch.object(trial.os, "chown"))
             context.enter_context(patch.object(Path, "chmod"))
             account = context.enter_context(patch.object(trial.pwd, "getpwnam"))
             account.return_value.pw_gid = 1000
-            trial.submit(base64.b64encode(b"example").decode())
+            trial.start_supervisor(base64.b64encode(b"example").decode(), "test")
         self.assertIn("--no-block", self.submission)
         self.assertTrue(any("ExecStopPost=" in arg and arg.endswith(" rollback")
                             for arg in self.submission))
         self.assertIn("--property=RuntimeMaxSec=110s", self.submission)
+
+    def prior_abort(self):
+        for name, data in {
+            "worker.py": "# old worker\n",
+            "report": "Rollback: preflight ended before service changes.\n",
+            "result": "trial-failed\n",
+        }.items():
+            (trial.STATE / name).write_text(data)
+
+    def test_preflight_only_abort_allows_new_supervisor_and_preserves_old_report(self):
+        with tempfile.TemporaryDirectory() as parent:
+            state = Path(parent) / "trial"
+            state.mkdir()
+            with ExitStack() as context:
+                context.enter_context(patch.object(trial, "STATE", state))
+                context.enter_context(patch.object(trial.os, "chown"))
+                context.enter_context(patch.object(trial.pwd, "getpwnam")).return_value.pw_gid = 1000
+                self.prior_abort()
+                trial.start_supervisor(base64.b64encode(b"new").decode(), "newattempt")
+            saved, = Path(parent).glob("trial.preflight-*")
+            self.assertIn("before service changes", (saved / "report").read_text())
+            self.assertEqual((state / "worker.py").read_bytes(), b"new")
+
+    def test_failed_transient_supervisor_is_reset_before_archiving(self):
+        loaded = True
+
+        def properties(unit, field):
+            if unit == trial.SUPERVISOR:
+                return {"LoadState": "loaded" if loaded else "not-found",
+                        "ActiveState": "failed" if loaded else "inactive",
+                        "MainPID": "0", "ControlPID": "0"}[field]
+            return self.property(unit, field)
+
+        def reset(*args):
+            nonlocal loaded
+            self.assertEqual(args, ("reset-failed", trial.SUPERVISOR))
+            loaded = False
+
+        with tempfile.TemporaryDirectory() as parent:
+            state = Path(parent) / "trial"
+            state.mkdir()
+            with (patch.object(trial, "STATE", state),
+                  patch.object(trial, "property_of", side_effect=properties),
+                  patch.object(trial, "systemctl", side_effect=reset)):
+                self.prior_abort()
+                trial.archive_preflight_abort()
+            self.assertFalse(state.exists())
+        self.assertFalse(loaded)
+
+    def test_armed_attempt_cannot_be_archived_for_retry(self):
+        self.prior_abort()
+        trial.ARMED.touch()
+        with self.assertRaisesRegex(trial.TrialError, "beyond a preflight-only abort"):
+            trial.archive_preflight_abort()
+        self.assertTrue(trial.ARMED.exists())
+        self.assertEqual(self.events, [])
+
+
+class ManifestTest(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.source = self.root / "klipper"
+        self.cfg = self.root / "config/printer.cfg"
+        expected = {}
+        for name, content in {
+            "config/printer.cfg": "[include Macros/live/*.cfg] # effective wildcard\n",
+            "config/Macros/live/main.cfg": "[include ../macro.inc]\n",
+            "config/Macros/macro.inc": "[gcode_macro LIVE]\ngcode: G90\n",
+            "addons/shaketune/__init__.py": "# exact package\n",
+            "klipper/klippy/extras/BDsensor.py": "# exact sensor\n",
+        }.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = content.encode()
+            path.write_bytes(data)
+            expected[name] = trial.hashlib.sha256(data).hexdigest()
+        (self.source / "klippy/extras/shaketune").symlink_to(self.root / "addons/shaketune")
+        stack.enter_context(patch.multiple(trial, STAGED=self.root, NEW_SRC=self.source,
+                                           NEW_CFG=self.cfg, INPUTS=expected))
+        self.expected = expected
+
+    def test_inactive_historical_cfg_backups_do_not_change_manifest(self):
+        (self.root / "config/printer-20251201.cfg").write_text("[include /gone.cfg]\n")
+        (self.root / "config/Macros/old.cfg").write_text("[include nowhere.cfg]\n")
+        trial.check_manifest()
+
+    def test_wildcard_matching_backup_is_an_unexpected_active_file(self):
+        name = "config/Macros/live/backup.cfg"
+        data = b"[gcode_macro BACKUP]\ngcode: G91\n"
+        (self.root / name).write_bytes(data)
+        with patch("builtins.print") as report, self.assertRaises(trial.TrialError):
+            trial.check_manifest()
+        report.assert_called_with(
+            "Manifest:", f"Unexpected: {name!r} expected=<absent> "
+            f"actual={trial.hashlib.sha256(data).hexdigest()}", flush=True)
+
+    def test_modified_and_missing_include_reports_hashes(self):
+        modified = "config/Macros/live/main.cfg"
+        missing = "config/Macros/macro.inc"
+        data = (self.root / modified).read_bytes() + b"# changed\n"
+        (self.root / modified).write_bytes(data)
+        (self.root / missing).unlink()
+        with patch("builtins.print") as report, self.assertRaises(trial.TrialError):
+            trial.check_manifest()
+        report.assert_any_call(
+            "Manifest:", f"Modified: {modified!r} expected={self.expected[modified]} "
+            f"actual={trial.hashlib.sha256(data).hexdigest()}", flush=True)
+        report.assert_any_call(
+            "Manifest:", f"Missing: {missing!r} expected={self.expected[missing]} actual=<absent>",
+            flush=True)

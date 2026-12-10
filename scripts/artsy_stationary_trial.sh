@@ -23,11 +23,13 @@ case "$action" in
     [[ $approval == 'I AM AT ARTSY AND APPROVE STARTUP' ]] || exit 1
     printf 'Phase 3C stationary Artsy trial\nSubmitted UTC: %s\n' "$(date -u +%FT%TZ)" >"$report"
     chmod 600 "$report"
+    attempt=$(od -An -N16 -tx1 /dev/urandom | tr -d " \n")
+    [[ $attempt =~ ^[0-9a-f]{32}$ ]]
     payload=$(base64 -w0 -- "$worker")
     # Module contents are also passed as argv for the supervisor to persist.
-    bootstrap='import base64,sys; p=sys.argv[1]; sys.argv=["worker","submit",p]; exec(compile(base64.b64decode(p,validate=True),"worker","exec"))'
-    printf -v remote 'sudo /usr/bin/python3 -I -B -c %q %q' "$bootstrap" "$payload"
-    if ssh "${ssh_args[@]}" -tt -- "$target" "$remote"; then
+    bootstrap='import base64,sys; p=sys.argv[1]; sys.argv=["worker","submit",p,sys.argv[2]]; exec(compile(base64.b64decode(p,validate=True),"worker","exec"))'
+    printf -v remote 'sudo /usr/bin/python3 -I -B -c %q %q %q' "$bootstrap" "$payload" "$attempt"
+    if ssh "${ssh_args[@]}" -tt -- "$target" "$remote" 2>&1 | tee -a "$report"; then
       printf '%s\n' 'Supervisor submitted. Stay beside Artsy and observe it until rollback completes.'
     else
       printf '%s\n' 'SSH submission unconfirmed. Checking for the server-side result without resubmitting.'
@@ -42,10 +44,14 @@ case "$action" in
     ;;
   *) exit 1 ;;
 esac
-collect='r=/run/kvh-artsy-phase3c; test -r "$r/result" || exit 3; cat "$r/report"; printf "\nSupervisor result: "; cat "$r/result"'
-for ((attempt=0; attempt<38; attempt++)); do
+collect='r=/run/kvh-artsy-phase3c; '
+if [[ $action == 'START STATIONARY TRIAL' ]]; then
+    collect+="test \"\$(cat \"\$r/attempt\" 2>/dev/null)\" = '$attempt' || exit 3; "
+fi
+collect+='test -r "$r/result" || exit 3; cat "$r/report"; printf "\nSupervisor result: "; cat "$r/result"'
+for ((poll=0; poll<38; poll++)); do
     options=(-o BatchMode=yes)
-    if [[ $action == COLLECT && $attempt -eq 0 ]]; then
+    if [[ $action == COLLECT && $poll -eq 0 ]]; then
         options=()
     fi
     if ssh "${ssh_args[@]}" "${options[@]}" -T -- "$target" "$collect" >"$work/result" 2>/dev/null; then
