@@ -4,9 +4,9 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Collect the latest trial report with the current launcher in COLLECT mode. Require a live read-only confirmation that the original Klippy is ready alone and Moonraker reconnected before another stationary trial. Physical proof remains gated.
+- One separately confirmed attended stationary retry with log-first startup monitoring. A verified stationary pass and original rollback gate the first physical autonomous bidirectional homing proof.
 
 ## Context
 
-- The 15:07 UTC report passed preflight, then recorded BlockingIOError during candidate and rollback verification. Original unit start completed, but ready was not confirmed.
-- Reproduced Linux AF_UNIX connect-time EAGAIN under Python 3.9. The supervisor now treats that specific condition as pending within existing readiness budgets.
+- Original Klippy recovery was verified read-only after the previous trial: original ready alone, Moonraker connected, candidate stopped and temporary fences absent.
+- Candidate readiness remains unpassed. The supervisor now watches four MCU config markers before startup API polling and reports operation, errno and elapsed time. The independent runtime cap is unchanged.

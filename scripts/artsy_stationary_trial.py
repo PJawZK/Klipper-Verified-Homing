@@ -166,68 +166,166 @@ def rpc_host(path):
     return "original" if path == ORIG_SOCK else "candidate"
 
 
-def rpc(path, method, params=None):
+def rpc(path, method, params=None, *, timeout=1.5):
+    return rpc_once(path, method, params, timeout=timeout)
+
+
+def rpc_once(path, method, params=None, *, timeout=1.5):
+    began = time.monotonic()
+    deadline = began + timeout
+    operation = "socket"
+
+    def context(number):
+        label = "none" if number is None else f"{number}/{errno.errorcode.get(number, 'UNKNOWN')}"
+        return (f"{rpc_host(path)} Klippy {method} {operation} errno={label} "
+                f"rpc_elapsed={time.monotonic() - began:.2f}s")
+
     try:
-        return rpc_once(path, method, params)
-    except socket.timeout as error:
-        raise RPCPending(f"{rpc_host(path)} Klippy {method} socket timed out") from error
+        with socket.socket(socket.AF_UNIX) as connection:
+            def remaining(next_operation):
+                nonlocal operation
+                operation = next_operation
+                budget = deadline - time.monotonic()
+                if budget <= 0:
+                    raise socket.timeout("Klippy request deadline expired")
+                connection.settimeout(budget)
 
-
-def rpc_once(path, method, params=None):
-    deadline = time.monotonic() + 1.5
-    with socket.socket(socket.AF_UNIX) as connection:
-        def remaining():
-            budget = deadline - time.monotonic()
-            if budget <= 0:
-                raise socket.timeout("Klippy request deadline expired")
-            connection.settimeout(budget)
-
-        remaining()
-        try:
+            remaining("connect")
             connection.connect(str(path))
-        except BlockingIOError as error:
-            if error.errno != errno.EAGAIN:
-                raise
-            raise RPCPending(f"{rpc_host(path)} Klippy {method} listener busy (EAGAIN)") from error
-        remaining()
-        connection.sendall(json.dumps({"id": 1, "method": method,
-                                       "params": params or {}}).encode() + b"\x03")
-        buf = bytearray()
-        while b"\x03" not in buf:
-            remaining()
-            chunk = connection.recv(65536)
-            require(chunk and len(buf) + len(chunk) < 2_000_000, "Invalid Klippy reply")
-            buf.extend(chunk)
-    reply = json.loads(buf.partition(b"\x03")[0])
-    require(reply.get("id") == 1 and "result" in reply, "Klippy query failed")
+            remaining("send")
+            connection.sendall(json.dumps({"id": 1, "method": method,
+                                           "params": params or {}}).encode() + b"\x03")
+            buf = bytearray()
+            while b"\x03" not in buf:
+                remaining("receive")
+                chunk = connection.recv(65536)
+                if not chunk:
+                    raise RPCPending(f"{context(None)} peer closed before reply")
+                require(len(buf) + len(chunk) < 2_000_000, "Oversized Klippy reply")
+                buf.extend(chunk)
+    except OSError as error:
+        transient = {
+            "connect": {errno.ENOENT, errno.ECONNREFUSED, errno.EAGAIN,
+                        errno.EINTR, errno.EINPROGRESS, errno.EALREADY, errno.ECONNRESET,
+                        errno.ETIMEDOUT},
+            "send": {errno.EAGAIN, errno.EINTR, errno.EPIPE, errno.ECONNRESET, errno.ETIMEDOUT},
+            "receive": {errno.EAGAIN, errno.EINTR, errno.ECONNRESET, errno.ETIMEDOUT},
+        }
+        pending = isinstance(error, socket.timeout) or error.errno in transient.get(operation, set())
+        error_type = RPCPending if pending else TrialError
+        raise error_type(f"{context(error.errno)} {type(error).__name__}") from error
+    operation = "decode"
+    try:
+        reply = json.loads(buf.partition(b"\x03")[0])
+    except (ValueError, UnicodeError) as error:
+        raise TrialError(f"{context(None)} malformed Klippy reply") from error
+    require(isinstance(reply, dict) and reply.get("id") == 1 and "result" in reply,
+            f"{context(None)} Klippy query failed")
     return reply["result"]
 
 
-def ready(unit, src, python, config, api, seconds):
-    end = time.monotonic() + seconds
+def read_startup_tail(path):
+    # Read from the Klippy account, including when the supervisor runs as root.
+    reader = r"""
+import sys
+with open(sys.argv[1], "rb") as stream:
+    length = stream.seek(0, 2)
+    stream.seek(max(0, length - 262144))
+    print(stream.read(262144).decode("utf-8", errors="replace"), end="")
+"""
+    try:
+        if os.geteuid() == 0:
+            return command("/usr/bin/python3", "-I", "-B", "-c", reader, str(path),
+                           as_user=True, deadline=2)
+        return command("/usr/bin/python3", "-I", "-B", "-c", reader, str(path), deadline=2)
+    except TrialError:
+        return ""
+
+
+def startup_progress(text, since=None):
+    if since is not None:
+        starts = list(re.finditer(r"^Start printer at .* \((\d+\.\d+) [\d.]+\)$", text, re.M))
+        if not starts or float(starts[-1][1]) < since - 0.1:
+            return "waiting for current Klippy log", False, None
+        text = text[starts[-1].start():]
+    loaded, configured = set(), set()
+    milestone = "waiting for Klippy log"
+    in_config = False
+    for line in text.splitlines():
+        if line.startswith("===== Config file ====="):
+            milestone = "reading configuration"
+            in_config = True
+        elif in_config and line == "=======================":
+            in_config = False
+            milestone = "configuration dumped; loading modules"
+        elif not in_config:
+            if line.startswith(("Config error", "Protocol error", "MCU error during connect",
+                                "Unhandled exception during", "Transition to shutdown state:",
+                                "Traceback (most recent call last):")):
+                return milestone, False, line
+            if line.startswith(("Starting Klippy", "Start printer at")):
+                milestone = "Klippy process starting"
+            if line.startswith("mcu ") and "Starting " in line and " connect" in line:
+                milestone = "connecting to MCUs"
+            match = re.match(r"^(Loaded|Configured) MCU '([^']+)'", line)
+            if match:
+                (loaded if match[1] == "Loaded" else configured).add(match[2])
+                milestone = f"MCUs identified={len(loaded)}/4 configured={len(configured)}/4"
+    required = {"mcu", "CB1", "EBB36", "HBB"}
+    return milestone, required <= configured, None
+
+
+def ready(unit, src, python, config, api, seconds, *, log=None, since=None, began=None):
+    began = time.monotonic() if began is None else began
+    end = began + seconds
     last = "no process reported"
+    milestone = "API readiness"
     while time.monotonic() < end:
         pid = int(property_of(unit, "MainPID"))
-        if pid:
-            try:
-                info = rpc(api, "info")
-            except (FileNotFoundError, ConnectionError, RPCPending) as error:
-                last = str(error) if isinstance(error, RPCPending) else type(error).__name__
-                time.sleep(0.5)
-                continue
-            require(info["process_id"] == pid
-                    and info["klipper_path"] == str(src)
-                    and info["python_path"] == str(python)
-                    and info["config_file"] == str(config), "Unexpected Klippy identity")
-            require(info["state"] in {"startup", "ready"}, f"{unit}: Klippy entered an error state")
-            last = "Klippy reported startup"
-            if info["state"] == "ready":
-                require(klippy_processes() == {pid}, "Klippy process exclusivity failed")
-                return pid
-        elif property_of(unit, "ActiveState") in {"failed", "inactive"}:
+        state = property_of(unit, "ActiveState") if not pid else "running"
+        if log is not None:
+            current, poll_api, error = startup_progress(read_startup_tail(log), since)
+            elapsed = time.monotonic() - began
+            if current != milestone:
+                print(f"{unit}: startup_elapsed={elapsed:.2f}s {current}", flush=True)
+            milestone = current
+            require(error is None, f"{unit}: startup_elapsed={elapsed:.2f}s {current}: {error}")
+            if not poll_api:
+                last = "waiting for MCU configuration before polling the API"
+        else:
+            poll_api = True
+        if not pid and state in {"failed", "inactive"}:
+            last = f"unit {state}"
             break
-        time.sleep(0.5)
-    raise TrialError(f"{unit}: Klippy did not reach ready within its budget ({last})")
+        budget = end - time.monotonic()
+        if pid and poll_api and budget > 0:
+            try:
+                # A single longer in-flight startup probe limits queued
+                # connections while Klippy is finishing its callbacks.
+                info = (rpc(api, "info", timeout=min(4, budget)) if log is not None
+                        else rpc(api, "info"))
+            except TrialError as error:
+                message = (f"{unit}: startup_elapsed={time.monotonic() - began:.2f}s "
+                           f"{milestone}; {error}")
+                if not isinstance(error, RPCPending):
+                    raise TrialError(message) from error
+                last = str(error)
+                print(message, flush=True)
+            else:
+                require(info["process_id"] == pid
+                        and info["klipper_path"] == str(src)
+                        and info["python_path"] == str(python)
+                        and info["config_file"] == str(config), "Unexpected Klippy identity")
+                require(info["state"] in {"startup", "ready"},
+                        f"{unit}: startup_elapsed={time.monotonic() - began:.2f}s "
+                        f"{milestone}; Klippy state={info['state']}")
+                last = "Klippy reported startup"
+                if info["state"] == "ready":
+                    require(klippy_processes() == {pid}, "Klippy process exclusivity failed")
+                    return pid
+        time.sleep(min(1.0, max(0, end - time.monotonic())))
+    raise TrialError(f"{unit}: readiness ended at {time.monotonic() - began:.2f}s "
+                     f"({milestone}; {last})")
 
 
 BUTTON_ACTIONS = (
@@ -635,6 +733,7 @@ def switch():
             "Original Klippy teardown could not be established")
     print("Original fenced and stopped. Starting one bounded stationary candidate.", flush=True)
     (STATE / "candidate-start").write_text(str(stamp) + "\n")
+    began = time.monotonic()
     command("/usr/bin/systemd-run", "--quiet", f"--unit={CANDIDATE}",
             "--property=Type=exec", "--property=Restart=no", "--property=RuntimeMaxSec=55s",
             "--property=TimeoutStopSec=8s", "--property=KillMode=control-group",
@@ -642,7 +741,8 @@ def switch():
             f"--property=WorkingDirectory={NEW_SRC}", f"--setenv=HOME={HOME}",
             str(NEW_PY), str(NEW_SRC / "klippy/klippy.py"), str(NEW_CFG),
             "-I", str(candidate_pty), "-l", str(candidate_log(stamp)), "-a", str(candidate_socket))
-    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 24)
+    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 24,
+                log=candidate_log(stamp), began=began)
     first = settled_snapshot(candidate_socket, True)
     report_snapshot("Candidate first sample:", first)
     compare(original, first, same_connection=False)
@@ -676,10 +776,12 @@ def rollback():
     require(str(DROPIN) not in property_of(ORIGINAL, "DropInPaths").split(),
             "Runtime fence removal unconfirmed")
     FENCE.unlink(missing_ok=True)
+    startup = {}
     if not original_pid:
+        startup = {"log": ORIG_LOG, "since": time.time(), "began": time.monotonic()}
         systemctl("start", ORIGINAL, deadline=20)
     print("Rollback: original unit start completed; checking readiness and measurements.", flush=True)
-    restored = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 30)
+    restored = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 30, **startup)
     baseline = json.loads((STATE / "baseline").read_text())
     actual = settled_snapshot(ORIG_SOCK)
     report_snapshot("Restored original:", actual)

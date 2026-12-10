@@ -94,7 +94,7 @@ class StationaryTrialTest(unittest.TestCase):
             # PID 1 invokes rollback separately after an interrupted worker.
             raise SystemExit(143)
 
-    def ready_pid(self, unit, *_):
+    def ready_pid(self, unit, *_, **_options):
         return self.original if unit == trial.ORIGINAL else self.candidate
 
     def snapshot(self, *_):
@@ -445,14 +445,10 @@ class StatusGatesTest(unittest.TestCase):
 
 class KlippyTimeoutTest(unittest.TestCase):
     def test_ready_retries_legacy_socket_timeout_and_checks_identity(self):
-        class LegacySocketTimeout(OSError):
-            pass
-
         info = {"process_id": 25, "klipper_path": str(trial.NEW_SRC),
                 "python_path": str(trial.NEW_PY), "config_file": str(trial.NEW_CFG),
                 "state": "ready"}
-        with (patch.object(trial.socket, "timeout", LegacySocketTimeout),
-              patch.object(trial, "rpc_once", side_effect=[LegacySocketTimeout(), info]) as call,
+        with (patch.object(trial, "rpc", side_effect=[trial.RPCPending("legacy timeout"), info]) as call,
               patch.object(trial, "property_of", return_value="25"),
               patch.object(trial, "klippy_processes", return_value={25}),
               patch.object(trial.time, "sleep")):
@@ -461,8 +457,9 @@ class KlippyTimeoutTest(unittest.TestCase):
         self.assertEqual(call.call_count, 2)
 
     def test_socket_timeout_includes_host_and_rpc_method(self):
-        with patch.object(trial, "rpc_once", side_effect=trial.socket.timeout):
-            with self.assertRaisesRegex(trial.RPCPending, "original Klippy objects/query"):
+        with patch.object(trial.socket, "socket") as factory:
+            factory.return_value.__enter__.return_value.recv.side_effect = trial.socket.timeout
+            with self.assertRaisesRegex(trial.RPCPending, "original Klippy objects/query receive errno=none"):
                 trial.rpc(trial.ORIG_SOCK, "objects/query")
 
     def test_initial_and_rollback_snapshot_retry_timeout_without_restarting(self):
@@ -574,7 +571,7 @@ class UnixSocketBackpressureTest(unittest.TestCase):
                 server.bind(str(path))
                 server.listen(0)
                 queued.connect(str(path))
-                with self.assertRaisesRegex(trial.RPCPending, "listener busy \\(EAGAIN\\)"):
+                with self.assertRaisesRegex(trial.RPCPending, "connect errno=11/EAGAIN"):
                     trial.rpc(path, "info")
                 with server.accept()[0]:
                     pass
@@ -590,3 +587,61 @@ class UnixSocketBackpressureTest(unittest.TestCase):
             self.assertEqual(trial.ready(trial.CANDIDATE, trial.NEW_SRC, trial.NEW_PY,
                                          trial.NEW_CFG, trial.NEW_SOCK, 3), 25)
         self.assertEqual(call.call_count, 2)
+
+
+class StartupLogGateTest(unittest.TestCase):
+    def setUp(self):
+        self.info = {"process_id": 25, "klipper_path": str(trial.NEW_SRC),
+                     "python_path": str(trial.NEW_PY), "config_file": str(trial.NEW_CFG),
+                     "state": "ready"}
+        self.configured = "\n".join(f"Configured MCU '{name}' (500 moves)"
+                                    for name in ("mcu", "CB1", "EBB36", "HBB"))
+
+    def test_defers_socket_until_all_mcus_configured_and_retries_with_context(self):
+        with (patch.object(trial, "read_startup_tail", side_effect=[
+                    "Start printer at now\n===== Config file =====\n=======================\n",
+                    self.configured, self.configured]) as log,
+              patch.object(trial, "rpc", side_effect=[
+                    trial.RPCPending("candidate Klippy info connect errno=11/EAGAIN"), self.info]) as rpc,
+              patch.object(trial, "property_of", return_value="25"),
+              patch.object(trial, "klippy_processes", return_value={25}),
+              patch.object(trial.time, "sleep"), patch("builtins.print") as report):
+            self.assertEqual(trial.ready(trial.CANDIDATE, trial.NEW_SRC, trial.NEW_PY, trial.NEW_CFG,
+                                         trial.NEW_SOCK, 24, log=Path("attempt.log")), 25)
+        self.assertEqual(log.call_count, 3)
+        self.assertEqual(rpc.call_count, 2)
+        self.assertTrue(any("startup_elapsed=" in call.args[0]
+                            and "configured=4/4" in call.args[0] and "errno=11/EAGAIN" in call.args[0]
+                            for call in report.call_args_list))
+
+    def test_explicit_config_error_aborts_before_connect(self):
+        with (patch.object(trial, "read_startup_tail", return_value="Config error\nTraceback ..."),
+              patch.object(trial, "rpc") as rpc, patch.object(trial, "property_of", return_value="25"),
+              self.assertRaisesRegex(trial.TrialError, "Config error")):
+            trial.ready(trial.CANDIDATE, trial.NEW_SRC, trial.NEW_PY, trial.NEW_CFG,
+                        trial.NEW_SOCK, 24, log=Path("attempt.log"))
+        rpc.assert_not_called()
+
+    def test_rollback_log_ignores_prior_run_and_config_text(self):
+        old = "Start printer at earlier (100.0 10.0)\n" + self.configured
+        self.assertEqual(trial.startup_progress(old, since=110.0),
+                         ("waiting for current Klippy log", False, None))
+        current = ("Start printer at later (111.0 20.0)\n===== Config file =====\n"
+                   "Config error\n" + self.configured + "\n=======================\n")
+        _, allowed, error = trial.startup_progress(old + "\n" + current, since=110.0)
+        self.assertFalse(allowed)
+        self.assertIsNone(error)
+
+    def test_permission_error_and_protocol_error_are_fatal(self):
+        import errno
+        with patch.object(trial.socket, "socket") as factory:
+            connection = factory.return_value.__enter__.return_value
+            connection.connect.side_effect = PermissionError(errno.EACCES, "denied")
+            with self.assertRaisesRegex(trial.TrialError, "connect errno=13/EACCES") as result:
+                trial.rpc(trial.NEW_SOCK, "info")
+            self.assertNotIsInstance(result.exception, trial.RPCPending)
+            connection.connect.side_effect = None
+            connection.recv.return_value = b'{"id":2}\x03'
+            with self.assertRaisesRegex(trial.TrialError, "Klippy query failed") as result:
+                trial.rpc(trial.NEW_SOCK, "info")
+            self.assertNotIsInstance(result.exception, trial.RPCPending)
