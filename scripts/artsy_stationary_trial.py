@@ -379,7 +379,7 @@ class TelemetryPending(TrialError):
     pass
 
 
-def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False):
+def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False):
     keys = {name: ["mcu_version", "mcu_build_versions", "mcu_constants", "last_stats"]
             for name in MCUS}
     keys.update({name: ["run_current", "hold_current"] for name in DRIVERS})
@@ -442,7 +442,9 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
         if len(values) != len(COUNTERS) or not all(type(v) is int and v >= 0 for v in values.values()):
             issues.append(f"{name}: controller counters are invalid or incomplete")
             continue
-        if values["bytes_invalid"] and not (historical_ebb and api == ORIG_SOCK and name == EBB36):
+        historical = api == ORIG_SOCK and not candidate and not fresh_rollback and (
+            (historical_ebb and name == EBB36) or (historical_primary and name == "mcu"))
+        if values["bytes_invalid"] and not historical:
             issues.append(f"{name}: invalid communication bytes = {values['bytes_invalid']}")
         result["comms"][name] = values
     for name in DRIVERS:
@@ -464,15 +466,15 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
     return result
 
 
-def settled_snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False):
+def settled_snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False):
     # Klippy may report ready before the first periodic MCU stats callback.
     # Retry absent stats or a socket timeout; a reported unsafe status stops immediately.
     deadline = time.monotonic() + 4
     while True:
         try:
-            if fresh_rollback or fresh_observer:
+            if fresh_rollback or fresh_observer or historical_primary:
                 return snapshot(api, candidate, historical_ebb, fresh_rollback=fresh_rollback,
-                                fresh_observer=fresh_observer)
+                                fresh_observer=fresh_observer, historical_primary=historical_primary)
             return snapshot(api, candidate, historical_ebb)
         except (TelemetryPending, RPCPending) as error:
             if time.monotonic() >= deadline:
@@ -516,7 +518,8 @@ def compare(first, second, *, same_connection, defer_ready=False):
     return ready_queues
 
 
-def verify_stationary_pair(first, second, api, *, candidate=False, historical_ebb=False):
+def verify_stationary_pair(first, second, api, *, candidate=False, historical_ebb=False,
+                           historical_primary=False):
     pending = compare(first, second, same_connection=True, defer_ready=True)
     if not pending:
         return second
@@ -525,7 +528,9 @@ def verify_stationary_pair(first, second, api, *, candidate=False, historical_eb
     anchor = second
     for delay in (0.6, 0.9, 1.3, 1.7):
         time.sleep(delay)
-        previous, second = second, snapshot(api, candidate, historical_ebb)
+        previous = second
+        options = {"historical_primary": True} if historical_primary else {}
+        second = snapshot(api, candidate, historical_ebb, **options)
         report_snapshot("Queue drain sample:", second)
         pending.update(compare(previous, second, same_connection=True, defer_ready=True))
         require(all(second["comms"][name]["ready_bytes"]
@@ -748,6 +753,32 @@ def observe_original(original_pid):
     return current
 
 
+def development_original_snapshot(original_pid):
+    # A cumulative count alone cannot show whether the link is still corrupting
+    # bytes. Qualify affected original-host counters on the same connection.
+    first = settled_snapshot(ORIG_SOCK, historical_ebb=True, historical_primary=True)
+    affected = {name for name in ("mcu", EBB36) if first["comms"][name]["bytes_invalid"]}
+    if not affected:
+        return first
+    report_snapshot("Original cumulative counters:", first)
+    current = first
+    for _ in range(2):
+        time.sleep(3)
+        previous = current
+        current = snapshot(ORIG_SOCK, historical_ebb=True, historical_primary=True)
+        report_snapshot("Original qualification sample:", current)
+        current = verify_stationary_pair(previous, current, ORIG_SOCK, historical_ebb=True,
+                                         historical_primary=True)
+        require(all(current["comms"][name]["receive_seq"] > previous["comms"][name]["receive_seq"]
+                    for name in affected), "Original qualification did not show fresh received traffic")
+    require(ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 3) == original_pid,
+            "Original PID changed during communication qualification")
+    print("PASS: original-host window showed fresh traffic and no new invalid bytes or retransmits.",
+          flush=True)
+    return current
+
+
+
 def candidate_log(stamp):
     return STAGED / "logs" / f"phase3c-{stamp}.log"
 
@@ -941,8 +972,12 @@ def switch(phase4a=False, development=False):
     print("Reviewed staged manifest verified; checking original host status.", flush=True)
     original_pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
     check_moonraker(original_pid, 5)
-    original = (settled_snapshot(ORIG_SOCK, historical_ebb=True) if phase4a
-                else observe_original(original_pid))
+    if development:
+        original = development_original_snapshot(original_pid)
+    elif phase4a:
+        original = settled_snapshot(ORIG_SOCK, historical_ebb=True)
+    else:
+        original = observe_original(original_pid)
     stamp = time.time_ns()
     # Keep endpoints from a terminated prior attempt intact for diagnosis.
     candidate_socket = NEW_SOCK.with_name(f"phase3c-{stamp}.sock")

@@ -8,6 +8,8 @@ _Updated 2026-12-10_
 
 ## Context
 
+- The next session passed staged verification, then stopped before service changes on 25 cumulative primary MCU invalid bytes. The follow-up qualifies original-host cumulative counters with fresh traffic and unchanged error counts inside the same launch. Candidate and rollback stay strict.
+
 - The first live development-session attempt stopped in the staged Git scan before changing services. The direct pinned-tree verification replaces this scan and retains the manifest gate. No development-session seek has been observed yet.
 
 - The latest physical run confirmed native XY enable completion, then failed on UART contention in current preparation before the seek. Restoration could not be confirmed, the candidate shut down, and the original host remained fenced in the report. The 119.25 mm ceiling stays unchanged.

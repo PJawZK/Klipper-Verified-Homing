@@ -190,6 +190,13 @@ class StationaryTrialTest(unittest.TestCase):
         status = {"process_id": 2323, "state": "ready"}
         replies = [status, {**clean, "budget": 119.25, "outcome": "no_trigger"}, status,
                    {"released": True}, status, {**clean, "budget": 80., "outcome": "trigger"}]
+        def historical_original(api, *args, **kwargs):
+            result = self.snapshot(api, *args, **kwargs)
+            if api == trial.ORIG_SOCK and self.original == 1116:
+                result["comms"]["mcu"]["bytes_invalid"] = 25
+            return result
+
+        self.sample.side_effect = historical_original
         with (patch.dict(trial.sys.modules, {"observer": settings}),
               patch.object(trial, "phase4a_launcher", return_value=trial.STATE / "observer.py"),
               patch.object(trial, "read_session_input", side_effect=["1", "3", "2", "80", "1", "6"]),
@@ -197,6 +204,8 @@ class StationaryTrialTest(unittest.TestCase):
             trial.switch(phase4a=True, development=True)
         self.assertEqual(self.events, [("stop", trial.ORIGINAL), ("launch", trial.CANDIDATE)])
         trial.check_inputs.assert_called_once()
+        saved = json.loads((trial.STATE / "baseline").read_text())
+        self.assertEqual(saved["comms"]["mcu"]["bytes_invalid"], 25)
         self.assertEqual([call.args[1] for call in request.call_args_list],
                          ["info", "kvh/observe_artsy_y", "info", "kvh/release_artsy_xy",
                           "info", "kvh/observe_artsy_y"])
@@ -205,6 +214,20 @@ class StationaryTrialTest(unittest.TestCase):
                          [{"budget": 119.25}, {"budget": 80.}])
         self.finish("session-complete")
         self.assertEqual(self.original, 2222)
+
+    def test_development_rejects_new_invalid_primary_bytes_before_switch(self):
+        def growing_invalid(*args, **kwargs):
+            result = self.snapshot(*args, **kwargs)
+            result["comms"]["mcu"]["bytes_invalid"] = 25 if self.sequence == 10 else 26
+            return result
+
+        self.sample.side_effect = growing_invalid
+        with (patch.object(trial, "phase4a_launcher", return_value=trial.STATE / "observer.py"),
+              self.assertRaisesRegex(trial.TrialError, "invalid bytes changed from 25 to 26")):
+            trial.switch(phase4a=True, development=True)
+        self.assertEqual(self.events, [])
+        self.assertFalse(trial.FENCE.exists())
+        self.finish("trial-failed")
 
     def test_development_session_does_not_seek_on_start_or_attendance_eof(self):
         from types import SimpleNamespace
@@ -567,6 +590,17 @@ class StatusGatesTest(unittest.TestCase):
         report.assert_any_call("Stationary gate:",
                                "Effective HBB pins or callback templates differ from the audited profile",
                                flush=True)
+
+    def test_primary_baseline_is_original_development_only(self):
+        self.status["mcu"]["last_stats"]["bytes_invalid"] = 25
+        with patch.object(trial, "rpc", return_value={"status": self.status}):
+            original = trial.snapshot(trial.ORIG_SOCK, historical_primary=True)
+            self.assertEqual(original["comms"]["mcu"]["bytes_invalid"], 25)
+            for path, options in ((trial.NEW_SOCK, {"candidate": True, "historical_primary": True}),
+                                  (trial.ORIG_SOCK, {"fresh_rollback": True, "historical_primary": True}),
+                                  (trial.ORIG_SOCK, {})):
+                with self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed"):
+                    trial.snapshot(path, **options)
 
     def test_historical_ebb_count_requires_zero_delta_and_only_on_original(self):
         stats = self.status[trial.EBB36]["last_stats"]
