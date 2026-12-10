@@ -519,3 +519,47 @@ class FailureEvidenceTest(unittest.TestCase):
         for marker in ("Init", "log clipped", "Exit", "Candidate stopped"):
             self.assertIn(marker, output)
         self.assertNotIn("stale trial", output)
+
+
+class ReadyQueueTest(unittest.TestCase):
+    @staticmethod
+    def sample(seq, ready_bytes, **changes):
+        counters = {"bytes_invalid": 0, "bytes_retransmit": 0, "ready_bytes": 0,
+                    "upcoming_bytes": 0, "send_seq": seq, "receive_seq": seq}
+        comms = {name: dict(counters) for name in trial.MCUS}
+        comms["mcu"].update(ready_bytes=ready_bytes, **changes)
+        return {"comms": comms, "identity": {name: "same" for name in trial.MCUS},
+                "current": {name: [1.3, 1.3] for name in trial.DRIVERS}}
+
+    def test_reported_pattern_allows_bounded_check_then_verified_drain(self):
+        initial, first, second = (self.sample(5015, 0), self.sample(5021, 10),
+                                  self.sample(5027, 10))
+        self.assertIs(trial.verify_stationary_pair(initial, first, trial.ORIG_SOCK), first)
+        drained = self.sample(5028, 0)
+        with (patch.object(trial, "snapshot", side_effect=[second, drained]) as capture,
+              patch.object(trial.time, "sleep"), patch("builtins.print")):
+            self.assertIs(trial.verify_stationary_pair(first, second, trial.ORIG_SOCK,
+                                                      historical_ebb=True), drained)
+        self.assertEqual(capture.call_count, 2)
+
+    def test_undrained_queue_aborts_even_with_sequence_progress(self):
+        with (patch.object(trial, "snapshot", side_effect=[self.sample(seq, 10)
+                                                          for seq in range(3, 7)]) as capture,
+              patch.object(trial.time, "sleep"), patch("builtins.print")):
+            with self.assertRaisesRegex(trial.TrialError, "drain was not observed"):
+                trial.verify_stationary_pair(self.sample(1, 10), self.sample(2, 10), trial.ORIG_SOCK)
+        self.assertEqual(capture.call_count, 4)
+
+    def test_retransmit_aborts_without_retry_even_with_ready_queue(self):
+        with (patch.object(trial, "snapshot") as capture, patch("builtins.print"),
+              self.assertRaisesRegex(trial.TrialError, "communication counters")):
+            trial.verify_stationary_pair(self.sample(1, 10),
+                                         self.sample(2, 10, bytes_retransmit=1), trial.ORIG_SOCK)
+        capture.assert_not_called()
+
+    def test_candidate_drain_with_new_invalid_bytes_still_aborts(self):
+        with (patch.object(trial, "snapshot", return_value=self.sample(3, 0, bytes_invalid=1)),
+              patch.object(trial.time, "sleep"), patch("builtins.print"),
+              self.assertRaisesRegex(trial.TrialError, "invalid bytes")):
+            trial.verify_stationary_pair(self.sample(1, 10), self.sample(2, 10), trial.NEW_SOCK,
+                                         candidate=True)

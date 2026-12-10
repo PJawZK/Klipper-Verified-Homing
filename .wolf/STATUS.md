@@ -4,9 +4,9 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- One separately approved stationary attempt using the corrected timeout handling, fresh candidate endpoints and automatic evidence collection. Proceed toward physical proof only after candidate readiness and rollback are confirmed.
+- One attended stationary attempt with the bounded ready-queue drain check. Physical proof of autonomous bidirectional homing remains gated on a stationary pass and verified rollback.
 
 ## Context
 
-- The candidate log ends after the config dump, before any recorded MCU identification. Systemd confirms the supervisor exited early and stopped the candidate. A normal completed startup remains unverified.
-- Original recovery was confirmed. Retrying now first rechecks that recovery and archives the prior attempt. No Artsy access or startup in this review.
+- The 14:59 UTC report aborted before service changes. EBB36 was clean. The primary MCU had two 10-byte ready-queue samples amid advancing, matched sequence counters.
+- The worker now requires an observed drain with fresh acknowledgements instead of treating identical queue sizes as proof of a stalled queue.

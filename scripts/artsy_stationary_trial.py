@@ -348,8 +348,9 @@ def settled_snapshot(api, candidate=False, historical_ebb=False):
             time.sleep(0.5)
 
 
-def compare(first, second, *, same_connection, currents=True):
+def compare(first, second, *, same_connection, defer_ready=False):
     issues = []
+    ready_queues = set()
     for name in MCUS:
         if first["identity"][name] != second["identity"][name]:
             issues.append(f"{name}: MCU identity changed")
@@ -362,20 +363,48 @@ def compare(first, second, *, same_connection, currents=True):
                     or after["send_seq"] < before["send_seq"]
                     or after["receive_seq"] < before["receive_seq"]):
                 issues.append(f"{name}: communication counters changed unexpectedly")
-            for key in ("ready_bytes", "upcoming_bytes"):
-                if before[key] and after[key]:
-                    issues.append(f"{name}: persistent {key} send backlog")
+            if before["upcoming_bytes"] and after["upcoming_bytes"]:
+                issues.append(f"{name}: persistent upcoming_bytes send backlog")
+            if before["ready_bytes"] and after["ready_bytes"]:
+                ready_queues.add(name)
+                if not defer_ready:
+                    issues.append(f"{name}: persistent ready_bytes send backlog")
             if all(sample["send_seq"] != sample["receive_seq"] for sample in (before, after)):
                 issues.append(f"{name}: persistent unacknowledged controller messages")
-    if currents:
-        for name in DRIVERS:
-            if not all(math.isclose(left, right, rel_tol=0, abs_tol=0.001)
-                       for left, right in zip(first["current"][name], second["current"][name])):
-                issues.append(f"{name}: XY runtime current changed")
+    for name in DRIVERS:
+        if not all(math.isclose(left, right, rel_tol=0, abs_tol=0.001)
+                   for left, right in zip(first["current"][name], second["current"][name])):
+            issues.append(f"{name}: XY runtime current changed")
     if issues:
         for issue in issues:
             print("Stationary comparison:", issue, flush=True)
         raise TrialError("Stationary comparison failed: " + "; ".join(issues))
+
+    return ready_queues
+
+
+def verify_stationary_pair(first, second, api, *, candidate=False, historical_ebb=False):
+    pending = compare(first, second, same_connection=True, defer_ready=True)
+    if not pending:
+        return second
+    print("Ready queue occupied in adjacent samples; checking for drain:", ", ".join(sorted(pending)),
+          flush=True)
+    anchor = second
+    for delay in (0.6, 0.9, 1.3, 1.7):
+        time.sleep(delay)
+        previous, second = second, snapshot(api, candidate, historical_ebb)
+        report_snapshot("Queue drain sample:", second)
+        pending.update(compare(previous, second, same_connection=True, defer_ready=True))
+        require(all(second["comms"][name]["ready_bytes"]
+                    <= max(anchor["comms"][name]["ready_bytes"], previous["comms"][name]["ready_bytes"])
+                    for name in pending), "Ready queue grew during the drain check")
+        if all(second["comms"][name]["ready_bytes"] == 0
+               and second["comms"][name]["send_seq"] == second["comms"][name]["receive_seq"]
+               and second["comms"][name]["receive_seq"] > anchor["comms"][name]["receive_seq"]
+               for name in pending):
+            print("PASS: ready queue drain observed with fresh acknowledged traffic.", flush=True)
+            return second
+    raise TrialError("Ready queue drain was not observed within the budget: " + ", ".join(sorted(pending)))
 
 
 def report_snapshot(label, data):
@@ -526,7 +555,7 @@ def observe_original(original_pid):
         time.sleep(5)
         previous, current = current, snapshot(ORIG_SOCK, False, True)
         report_snapshot("Original follow-up sample:", current)
-        compare(previous, current, same_connection=True)
+        current = verify_stationary_pair(previous, current, ORIG_SOCK, historical_ebb=True)
         require(current["comms"][EBB36]["receive_seq"] > previous["comms"][EBB36]["receive_seq"],
                 "EBB36 samples did not show fresh received traffic")
     require(ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 3) == original_pid,
@@ -613,7 +642,9 @@ def switch():
             and FENCE.exists() and stopped(ORIGINAL), "Stationary process isolation changed")
     second = snapshot(candidate_socket, True)
     report_snapshot("Candidate second sample:", second)
-    compare(first, second, same_connection=True)
+    if verify_stationary_pair(first, second, candidate_socket, candidate=True) is not second:
+        require(ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 3) == pid
+                and FENCE.exists() and stopped(ORIGINAL), "Stationary process isolation changed")
     print("PASS: stationary host checks. Owner physical observation still required.", flush=True)
     (STATE / "measurement-pass").touch()
 
