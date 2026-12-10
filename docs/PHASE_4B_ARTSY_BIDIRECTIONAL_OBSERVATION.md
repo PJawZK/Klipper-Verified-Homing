@@ -18,7 +18,7 @@ Menu option 8 becomes available after a confirmed independent Y- trigger in the 
 
 1. One Y+ seek within the selected independent ceiling.
 2. If and only if a native trigger and cleanup are confirmed, check both motor counters/provenance and perform a bounded inward release.
-3. Settle, verify release counters and motor enable state, then seek Y- within a separately selected opposite-leg ceiling.
+3. Settle, verify release counters and motor enable state, then seek Y- within a separately selected opposite-leg ceiling. Recheck exact counters, provenance and enable state immediately before arming the opposite seek; never re-enable a disabled motor between the paired legs.
 4. Compare the direct trigger-to-trigger counter delta with the sum of first overrun, release and opposite approach. Record commanded span and difference from the configured 238.5 mm range.
 5. Close the private reference without publishing a homed coordinate. A pair is an observation, not verified homing acceptance.
 
@@ -28,6 +28,6 @@ A missing first trigger must not release or start a second seek. A clean no-trig
 
 ## Verification and limitations
 
-Add hardware-free admission, span, release, interruption and supervisor receipt tests, plus a native legacy file-output scenario that runs Y-, a complete pair and a missing-first-trigger pair. Synthetic native motion and simulated UART responses are not physical proof. The separate branch CI also verifies the exact patched core hashes and retains the Phase 4A regressions. Local repository clone and full local EpicWolf execution are unavailable in the ChatGPT execution environment; the branch CI must run bootstrap, guard and the tests before a review PR or hardware launcher is issued.
+Add hardware-free admission, span, release, interruption and supervisor receipt tests, plus a native legacy file-output scenario that runs Y-, a complete pair, a missing-first-trigger pair and an injected release-counter discontinuity that must prevent the second native endstop arm. Synthetic native motion and simulated UART responses are not physical proof. The separate branch CI also verifies the exact patched core hashes and retains the Phase 4A regressions. Local repository clone and full local EpicWolf execution are unavailable in the ChatGPT execution environment; the branch CI must run bootstrap, guard and the tests before a review PR or hardware launcher is issued.
 
 The next acceptance gate is review of the exact branch and CI evidence, independent physical Y- contact/clearance and then a separately authorized combined observation. The intermittent original-host idle verification remains known and is not changed by this motion-focused branch. No firmware, original Klipper, live configuration or physical printer operation is part of this implementation.
