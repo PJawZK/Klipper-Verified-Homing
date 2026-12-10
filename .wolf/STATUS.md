@@ -4,13 +4,17 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- The original host recovered after the UART-contention fault. The existing pinned observer can perform the first bounded Y+ attempt. The persistent attended development session is implemented for independent review. It preserves one candidate process across healthy seeks and keeps per-seek validation and fail-closed handling.
+- Phase 4A physical Y+ repeatability is demonstrated at the unchanged pinned baseline `9a457a7`. On the separate `chatgpt/artsy-bidirectional-observation` branch, review the new standalone Y- and Y+ / bounded release / Y- observation implementation and branch CI. Do not merge or deploy before review. Obtain separate owner clearance and execution approval for Y- and the complete pair.
 
 ## Context
 
+- 2026-12-10 owner reports: 101.45 mm Y+ trigger before 119.25 mm limit, zero commanded overrun, clean rollback; then three seeks at 116.40 / 36.40 / 81.20 mm in one candidate with 0 / 0 / 0.0125 mm commanded overrun. XY release/re-enable, driver restoration, MCU stop and untrusted Y confirmed. Final idle gate was unconfirmed; appended read-only check verified original Klippy ready alone, Moonraker connected and both fences absent. See docs/PHASE_4B_ARTSY_BIDIRECTIONAL_OBSERVATION.md.
+
+- The new branch preserves one-shot and existing Y+ behavior, adds independent Y- and a paired observation with explicit separate second-leg ceiling. Proposed 5 mm release at 20 mm/s and 1 s settle; 238.5 mm opposite-leg maximum is not a physical authorization. Coordinate acceptance remains disabled. Local native/EpicWolf execution unavailable; branch CI is required. No physical deployment.
+
 - The next session passed staged verification, then stopped before service changes on 25 cumulative primary MCU invalid bytes. The follow-up qualifies original-host cumulative counters with fresh traffic and unchanged error counts inside the same launch. Candidate and rollback stay strict.
 
-- The first live development-session attempt stopped in the staged Git scan before changing services. The direct pinned-tree verification replaces this scan and retains the manifest gate. No development-session seek has been observed yet.
+- The first live development-session attempt stopped in the staged Git scan before changing services. The direct pinned-tree verification replaces this scan and retains the manifest gate. This historical attempt did not reach a seek; subsequent physical evidence above supersedes its status.
 
 - The latest physical run confirmed native XY enable completion, then failed on UART contention in current preparation before the seek. Restoration could not be confirmed, the candidate shut down, and the original host remained fenced in the report. The 119.25 mm ceiling stays unchanged.
 
