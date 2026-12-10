@@ -8,6 +8,8 @@ _Updated 2026-12-10_
 
 ## Context
 
+- The first live development-session attempt stopped in the staged Git scan before changing services. The direct pinned-tree verification replaces this scan and retains the manifest gate. No development-session seek has been observed yet.
+
 - The latest physical run confirmed native XY enable completion, then failed on UART contention in current preparation before the seek. Restoration could not be confirmed, the candidate shut down, and the original host remained fenced in the report. The 119.25 mm ceiling stays unchanged.
 
 - The next retry stopped in preflight before service changes, with an unprivileged command timeout and no motion. The follow-up improves operation reporting and bounds a cheaper staged Git scan separately.

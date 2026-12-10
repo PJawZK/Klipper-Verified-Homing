@@ -626,15 +626,53 @@ def check_manifest():
 
 
 def candidate_tracked_changes():
-    # Only the presence of a tracked change is needed. Avoid materializing diffs.
-    return command("/usr/bin/git", "-C", str(NEW_SRC), "diff", "--name-only",
-                   "--no-ext-diff", "HEAD", "--", ".", as_user=True, deadline=30)
+    # Compare working files directly with the pinned tree. Git diff can stall
+    # while refreshing the index or running configured working-tree helpers.
+    tree = command("/usr/bin/git", "-C", str(NEW_SRC), "ls-tree", "-r", "-z", REVISION,
+                   as_user=True)
+    require(tree.endswith("\0"), "Candidate pinned tree is empty or incomplete")
+    end = time.monotonic() + 60
+    changes = []
+    root = NEW_SRC.resolve(strict=True)
+    require(root == NEW_SRC, "Candidate source directory is redirected")
+    checked_dirs = {root}
+    for record in tree[:-1].split("\0"):
+        require(time.monotonic() < end, "Candidate tracked-file verification exceeded 60s")
+        metadata, name = record.split("\t", 1)
+        mode, kind, expected = metadata.split()
+        relative = Path(name)
+        require(not relative.is_absolute() and ".." not in relative.parts
+                and kind == "blob" and mode in {"100644", "100755"},
+                "Unsupported candidate tracked tree entry")
+        path = root / relative
+        if path.parent not in checked_dirs:
+            require(path.parent.resolve() == path.parent,
+                    f"Candidate tracked directory is redirected: {relative.parent}")
+            checked_dirs.add(path.parent)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            changes.append(name)
+            continue
+        if (not stat.S_ISREG(info.st_mode)
+                or bool(info.st_mode & stat.S_IXUSR) != (mode == "100755")):
+            changes.append(name)
+            continue
+        digest = hashlib.sha1(f"blob {info.st_size}\0".encode("ascii"))
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(256 * 1024), b""):
+                require(time.monotonic() < end, "Candidate tracked-file verification exceeded 60s")
+                digest.update(chunk)
+        if digest.hexdigest() != expected:
+            changes.append(name)
+    return changes
 
 
 def check_inputs():
     require(command("/usr/bin/git", "-C", str(NEW_SRC), "rev-parse", "HEAD",
                     as_user=True) == REVISION, "Candidate Klipper revision changed")
-    require(not candidate_tracked_changes(), "Candidate tracked source changed")
+    changes = candidate_tracked_changes()
+    require(not changes, f"Candidate tracked source changed: {', '.join(changes[:8])}")
     check_manifest()
     require(NEW_SOCK.parent.resolve() == NEW_SOCK.parent, "Candidate comms path is redirected")
     require(not any((STAGED / "gcodes").iterdir()), "Candidate virtual SD is not empty")

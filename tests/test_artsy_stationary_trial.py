@@ -16,19 +16,38 @@ SPEC.loader.exec_module(trial)
 
 
 class StagedSourceScanTest(unittest.TestCase):
-    def test_timeout_identifies_git_operation_without_private_paths(self):
-        expired = trial.subprocess.TimeoutExpired(["private-path"], 30)
+    def test_timeout_identifies_git_tree_query_without_private_paths(self):
+        expired = trial.subprocess.TimeoutExpired(["private-path"], 12)
         with (patch.object(trial.subprocess, "check_output", side_effect=expired) as invoke,
-              self.assertRaisesRegex(trial.TrialError, "^git diff as biqu timed out after 30s$")):
+              self.assertRaisesRegex(trial.TrialError, "^git ls-tree as biqu timed out after 12s$")):
             trial.candidate_tracked_changes()
         args = invoke.call_args.args[0]
-        self.assertIn("--name-only", args)
-        self.assertIn("--no-ext-diff", args)
-        self.assertEqual(invoke.call_args.kwargs["timeout"], 30)
+        self.assertIn("ls-tree", args)
+        self.assertIn(trial.REVISION, args)
+
+    def test_pinned_tree_detects_bytes_missing_files_and_mode_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            data = b"reviewed source\n"
+            blob = trial.hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+            (root / "plain.py").write_bytes(data)
+            (root / "run.sh").write_bytes(data)
+            (root / "run.sh").chmod(0o755)
+            tree = f"100644 blob {blob}\tplain.py\0" + f"100755 blob {blob}\trun.sh\0"
+            with patch.object(trial, "NEW_SRC", root), patch.object(trial, "command", return_value=tree):
+                self.assertEqual(trial.candidate_tracked_changes(), [])
+                (root / "plain.py").write_bytes(data.replace(b"reviewed", b"modified"))
+                self.assertEqual(trial.candidate_tracked_changes(), ["plain.py"])
+                (root / "plain.py").unlink()
+                (root / "run.sh").chmod(0o644)
+                self.assertEqual(trial.candidate_tracked_changes(), ["plain.py", "run.sh"])
+                (root / "run.sh").chmod(0o755)
+                (root / "plain.py").symlink_to(root / "run.sh")
+                self.assertEqual(trial.candidate_tracked_changes(), ["plain.py"])
 
     def test_reported_tracked_change_stops_preflight(self):
         with (patch.object(trial, "command", return_value=trial.REVISION),
-              patch.object(trial, "candidate_tracked_changes", return_value="klippy/toolhead.py"),
+              patch.object(trial, "candidate_tracked_changes", return_value=["klippy/toolhead.py"]),
               patch.object(trial, "check_manifest") as manifest,
               self.assertRaisesRegex(trial.TrialError, "Candidate tracked source changed")):
             trial.check_inputs()
