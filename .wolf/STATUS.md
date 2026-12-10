@@ -4,9 +4,9 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- One attended stationary attempt with the bounded ready-queue drain check. Physical proof of autonomous bidirectional homing remains gated on a stationary pass and verified rollback.
+- Collect the latest trial report with the current launcher in COLLECT mode. Require a live read-only confirmation that the original Klippy is ready alone and Moonraker reconnected before another stationary trial. Physical proof remains gated.
 
 ## Context
 
-- The 14:59 UTC report aborted before service changes. EBB36 was clean. The primary MCU had two 10-byte ready-queue samples amid advancing, matched sequence counters.
-- The worker now requires an observed drain with fresh acknowledgements instead of treating identical queue sizes as proof of a stalled queue.
+- The 15:07 UTC report passed preflight, then recorded BlockingIOError during candidate and rollback verification. Original unit start completed, but ready was not confirmed.
+- Reproduced Linux AF_UNIX connect-time EAGAIN under Python 3.9. The supervisor now treats that specific condition as pending within existing readiness budgets.

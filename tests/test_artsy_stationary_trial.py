@@ -563,3 +563,30 @@ class ReadyQueueTest(unittest.TestCase):
               self.assertRaisesRegex(trial.TrialError, "invalid bytes")):
             trial.verify_stationary_pair(self.sample(1, 10), self.sample(2, 10), trial.NEW_SOCK,
                                          candidate=True)
+
+
+class UnixSocketBackpressureTest(unittest.TestCase):
+    def test_real_full_listener_is_reported_as_pending(self):
+        import socket
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "klippy.sock"
+            with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as queued:
+                server.bind(str(path))
+                server.listen(0)
+                queued.connect(str(path))
+                with self.assertRaisesRegex(trial.RPCPending, "listener busy \\(EAGAIN\\)"):
+                    trial.rpc(path, "info")
+                with server.accept()[0]:
+                    pass
+
+    def test_ready_retries_busy_listener_before_validating_identity(self):
+        info = {"process_id": 25, "klipper_path": str(trial.NEW_SRC),
+                "python_path": str(trial.NEW_PY), "config_file": str(trial.NEW_CFG),
+                "state": "ready"}
+        with (patch.object(trial, "rpc", side_effect=[trial.RPCPending("listener busy"), info]) as call,
+              patch.object(trial, "property_of", return_value="25"),
+              patch.object(trial, "klippy_processes", return_value={25}),
+              patch.object(trial.time, "sleep")):
+            self.assertEqual(trial.ready(trial.CANDIDATE, trial.NEW_SRC, trial.NEW_PY,
+                                         trial.NEW_CFG, trial.NEW_SOCK, 3), 25)
+        self.assertEqual(call.call_count, 2)

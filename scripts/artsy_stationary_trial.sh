@@ -76,6 +76,13 @@ for ((poll=0; poll<38; poll++)); do
                 printf '%s\n' 'Owner observation: unconfirmed. Do not accept the trial.' >>"$report"
             fi
         fi
+        if [[ $(tail -n 1 -- "$work/result") == 'Supervisor result: rollback-unconfirmed' ]]; then
+            printf '%s\n' 'Checking current recovery status without changing services.'
+            if ! ssh "${ssh_args[@]}" -T -- "$target" 'python3 -I -B - inspect' \
+                    <"$worker" >>"$report" 2>&1; then
+                printf '%s\n' 'Read-only recovery check did not confirm recovery.' >>"$report"
+            fi
+        fi
         printf 'Upload this private report: %s\n' "$report"
         exit 0
     fi

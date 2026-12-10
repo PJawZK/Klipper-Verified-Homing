@@ -1,6 +1,7 @@
 """Owner-authorized stationary Artsy trial. Run under the systemd supervisor only."""
 
 import base64
+import errno
 from configparser import RawConfigParser
 import fcntl
 import glob
@@ -161,12 +162,15 @@ class RPCPending(TrialError):
     pass
 
 
+def rpc_host(path):
+    return "original" if path == ORIG_SOCK else "candidate"
+
+
 def rpc(path, method, params=None):
     try:
         return rpc_once(path, method, params)
     except socket.timeout as error:
-        host = "original" if path == ORIG_SOCK else "candidate"
-        raise RPCPending(f"{host} Klippy {method} socket timed out") from error
+        raise RPCPending(f"{rpc_host(path)} Klippy {method} socket timed out") from error
 
 
 def rpc_once(path, method, params=None):
@@ -179,7 +183,12 @@ def rpc_once(path, method, params=None):
             connection.settimeout(budget)
 
         remaining()
-        connection.connect(str(path))
+        try:
+            connection.connect(str(path))
+        except BlockingIOError as error:
+            if error.errno != errno.EAGAIN:
+                raise
+            raise RPCPending(f"{rpc_host(path)} Klippy {method} listener busy (EAGAIN)") from error
         remaining()
         connection.sendall(json.dumps({"id": 1, "method": method,
                                        "params": params or {}}).encode() + b"\x03")
@@ -755,8 +764,26 @@ def start_supervisor(payload, attempt):
             python, "-I", "-B", str(worker), "switch")
 
 
+def inspect_recovery():
+    print("\nCurrent recovery status (read-only):", flush=True)
+    for unit in (ORIGINAL, CANDIDATE, SUPERVISOR):
+        print(unit, systemctl("show", "-p", "LoadState", "-p", "ActiveState",
+                              "-p", "MainPID", "-p", "ControlPID", unit), flush=True)
+    print("Runtime fence present:", os.path.lexists(FENCE), flush=True)
+    print("Runtime drop-in present:", os.path.lexists(DROPIN), flush=True)
+    require(not os.path.lexists(FENCE) and not os.path.lexists(DROPIN)
+            and stopped(CANDIDATE), "Current recovery remains unconfirmed")
+    pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
+    check_moonraker(pid, 8)
+    print("PASS: original Klippy is ready alone and Moonraker is connected.",
+          flush=True)
+
+
 def main():
     mode = sys.argv[1]
+    if mode == "inspect":
+        inspect_recovery()
+        return
     if mode == "observe":
         pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
         observe_original(pid)
