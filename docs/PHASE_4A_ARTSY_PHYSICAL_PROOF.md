@@ -16,16 +16,17 @@ The existing file-output `KVH_OBSERVE_ENDPOINT` flow uses one observed virtual e
 
 ### Establish the bounds independently
 
-Record lengths along the physical positive-Y travel direction using a frame-fixed reference and the head's observed position. Include measurement uncertainty and pose variation. Use the actual positive mechanical contact surface, not a bed edge or the configured endstop coordinate. A visual center does not justify using half of 238.5 mm.
+The trial starts unhomed. It needs no accepted coordinate or exact starting position. Bound the motion relative to the physically observed pose. Evidence can come from the as-built geometry, a frame-fixed physical reference, or prior documented operation that establishes the same pose envelope, settings and fault limits. Use the actual positive mechanical contact surface, not a bed edge or the configured endstop coordinate. A visual center does not justify using half of 238.5 mm.
 
 | Required evidence | Meaning | Current status |
 | --- | --- | --- |
-| `D_near`, `D_far` | Lower and upper distance from the admitted starting pose to the intended contact, including measurement uncertainty | Open |
-| `O_trigger` | Bound on additional commanded travel after a trigger, including delayed halt | Open |
-| `O_limit` | Bound on continued commanded travel after reaching the seek limit without a trigger | Open |
-| `C` and contact loading limit | Independently approved clearance and beyond-contact command/load limits, including no-trigger load or dwell that the contact can safely tolerate | Open |
+| `C` and contact loading limit | Independently approved clearance and beyond-contact command/load limits, including no-trigger load or dwell the contact can safely tolerate | Open |
+| `O_trigger` and `O_limit` | Bounds on additional commanded travel after a trigger and after the seek limit without a trigger | Open |
+| `D_near`, `D_far` | Optional distance interval to the intended contact, including pose and measurement uncertainty. Narrows the worst-case contact load and shows whether a proposed cap can reach the contact throughout the start envelope. | Unknown |
 
-Propose a finite seek cap `S` that reaches the farthest possible contact, `D_far ≤ S`. Require both `S + O_trigger` and `S + O_limit` to fit the approved envelope `C`. Bound the triggered case conservatively as if the trigger arrived as late as the cap. The contact loading limit must cover both cases from the earliest possible contact at `D_near`. Where it is stated as equivalent commanded travel after contact, check `S + max(O_trigger, O_limit) − D_near` against that allowance. At a rigid stop, unexecuted commanded travel can still load the mechanism. A short hard-stop dwell, driver current, and contact force are distinct from physical clearance. Do not substitute one for the other. The first experiment can safely stop and report a missing trigger if the fault envelope is approved. A guaranteed StallGuard detection delay is not assumed. If there is no feasible interval, or any required safety bound is unknown, the seek remains blocked.
+For a finite seek cap `S`, require both `S + O_trigger` and `S + O_limit` to fit the approved envelope `C`. The contact loading limit must cover both cases from the earliest possible contact at `D_near`. If there is no independent lower distance bound, assume contact could occur at the start. Where the allowance is stated as equivalent commanded travel after contact, check `S + max(O_trigger, O_limit) − D_near` against that allowance. At a rigid stop, unexecuted commanded travel can still load the mechanism. A short hard-stop dwell, driver current, and contact force are distinct from physical clearance.
+
+An independently safe cap can be approved without knowing `D_far`. The seek may stop short, which supplies no endpoint result and ends the run without an automatic extension or retry. If the goal is to guarantee reaching the contact across the entire admitted starting envelope, add `D_far ≤ S` to the feasibility check. A guaranteed StallGuard detection delay is not assumed. If the fault envelope cannot be independently justified, the seek remains blocked.
 
 Establish the stop budget from evidence appropriate to this hardware and reviewed speed, drive current, acceleration and contact setup. A firmware sample interval, network timeout, operator reaction time, or configured deceleration alone does not bound the combined StallGuard response, command pipeline and mechanical stop. Splitting commanded trigger-to-halt overrun from independent mechanical containment is required. No numeric search distance, stopping allowance or movement is approved in this document.
 
