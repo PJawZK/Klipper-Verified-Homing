@@ -4,10 +4,10 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Review the existing candidate startup log before authorizing a further stationary trial. Physical proof of concept stays gated on a stationary pass and verified rollback.
+- Collect the existing candidate startup log and narrow service journal read-only. Determine the actual startup sequence before approving one further stationary trial.
 
 ## Context
 
-- The separate recovery report confirms the candidate stopped, the fence was removed, and the original Klipper returned to ready with Moonraker connected.
-- Klipper restarted during rollback. The host did not reboot during the trial.
-- Phase 3C remains unpassed. The candidate ran briefly and supplied no verified ready sample.
+- Original Klipper recovered, the candidate stopped and the fence was removed. The candidate ran four seconds and the supervisor failed about three seconds after launch.
+- Python 3.9 timeout handling was audited and tested. Future failures attach attempt-specific candidate startup evidence automatically, after rollback.
+- Physical homing remains gated on a stationary pass and verified rollback.

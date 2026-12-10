@@ -68,7 +68,7 @@ for ((poll=0; poll<38; poll++)); do
     if ssh "${ssh_args[@]}" "${options[@]}" -T -- "$target" "$collect" >"$work/result" 2>/dev/null; then
         # The supervisor result replaces any earlier pending copy.
         { printf 'Artsy Phase 3C private report\nRetrieved UTC: %s\n' "$(date -u +%FT%TZ)"; cat "$work/result"; } >"$report"
-        if grep -qx 'Supervisor result: pass' "$work/result"; then
+        if [[ $(tail -n 1 -- "$work/result") == 'Supervisor result: pass' ]]; then
             read -r -p 'Was Artsy observed throughout, with no unexpected motion, heating, or actuation? Type OBSERVED, or enter anything else: ' observed
             if [[ $observed == OBSERVED ]]; then
                 printf '%s\n' 'Owner observation: confirmed stationary with no unexpected actuation.' >>"$report"

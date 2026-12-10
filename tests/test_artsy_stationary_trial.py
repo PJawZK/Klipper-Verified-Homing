@@ -40,6 +40,7 @@ class StationaryTrialTest(unittest.TestCase):
         self.ready = stack.enter_context(patch.object(trial, "ready", side_effect=self.ready_pid))
         self.sample = stack.enter_context(patch.object(trial, "snapshot", side_effect=self.snapshot))
         stack.enter_context(patch.object(trial, "check_inputs"))
+        self.evidence = stack.enter_context(patch.object(trial, "failure_evidence"))
         self.moonraker = stack.enter_context(patch.object(trial, "check_moonraker"))
         stack.enter_context(patch.object(trial.time, "sleep"))
 
@@ -143,6 +144,7 @@ class StationaryTrialTest(unittest.TestCase):
         trial.switch()
         self.refuse_stop = True
         self.finish("rollback-unconfirmed")
+        self.evidence.assert_called_once()
         self.assertEqual(self.original, 0)
         self.assertTrue(trial.FENCE.exists())
         self.assertTrue(trial.DROPIN.exists())
@@ -418,3 +420,58 @@ class KlippyTimeoutTest(unittest.TestCase):
         with patch.object(trial, "rpc_once", side_effect=trial.socket.timeout):
             with self.assertRaisesRegex(trial.RPCPending, "original Klippy objects/query"):
                 trial.rpc(trial.ORIG_SOCK, "objects/query")
+
+    def test_initial_and_rollback_snapshot_retry_timeout_without_restarting(self):
+        for path, candidate in ((trial.NEW_SOCK, True), (trial.ORIG_SOCK, False)):
+            with ExitStack() as context:
+                context.enter_context(self.subTest(candidate=candidate))
+                query = context.enter_context(patch.object(
+                    trial, "snapshot", side_effect=[trial.RPCPending("timed out"), {}]))
+                context.enter_context(patch.object(trial.time, "sleep"))
+                service = context.enter_context(patch.object(trial, "systemctl"))
+                self.assertEqual(trial.settled_snapshot(path, candidate), {})
+                self.assertEqual(query.call_count, 2)
+                service.assert_not_called()
+
+    def test_moonraker_retries_socket_timeout_at_each_endpoint(self):
+        import io
+        server = '{"result":{"klippy_connected":true,"klippy_state":"ready"}}'
+        printer = json.dumps({"result": {"process_id": 25, "config_file": str(trial.ORIG_CFG)}})
+        with (patch.object(trial.urllib.request, "build_opener") as opener,
+              patch.object(trial.time, "sleep")):
+            opener.return_value.open.side_effect = [
+                trial.socket.timeout(), io.StringIO(server), trial.socket.timeout(),
+                io.StringIO(server), io.StringIO(printer),
+            ]
+            trial.check_moonraker(25, 3)
+        self.assertEqual(opener.return_value.open.call_count, 5)
+
+
+class FailureEvidenceTest(unittest.TestCase):
+    def test_capture_is_attempt_scoped_and_preserves_start_and_end(self):
+        import subprocess
+        import sys
+
+        def execute(program, *args, **kwargs):
+            if program.endswith("python3"):
+                self.assertTrue(kwargs["as_user"])
+                return subprocess.check_output((sys.executable, *args), text=True)
+            self.assertIn("@1700000000", args)
+            return "Candidate stopped"
+
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root)
+            logs = state / "logs"
+            logs.mkdir()
+            stamp = 1700000000000000000
+            (state / "candidate-start").write_text(str(stamp))
+            (logs / f"phase3c-{stamp}.log").write_text("Init\n" + "x" * 140000 + "\nExit")
+            (logs / "klippy.log").write_text("stale trial")
+            with (patch.multiple(trial, STATE=state, STAGED=state),
+                  patch.object(trial, "command", side_effect=execute),
+                  patch("builtins.print") as report):
+                trial.failure_evidence()
+        output = " ".join(str(arg) for call in report.call_args_list for arg in call.args)
+        for marker in ("Init", "log clipped", "Exit", "Candidate stopped"):
+            self.assertIn(marker, output)
+        self.assertNotIn("stale trial", output)

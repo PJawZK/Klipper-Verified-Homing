@@ -170,13 +170,22 @@ def rpc(path, method, params=None):
 
 
 def rpc_once(path, method, params=None):
+    deadline = time.monotonic() + 1.5
     with socket.socket(socket.AF_UNIX) as connection:
-        connection.settimeout(1.5)
+        def remaining():
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise socket.timeout("Klippy request deadline expired")
+            connection.settimeout(budget)
+
+        remaining()
         connection.connect(str(path))
+        remaining()
         connection.sendall(json.dumps({"id": 1, "method": method,
                                        "params": params or {}}).encode() + b"\x03")
         buf = bytearray()
         while b"\x03" not in buf:
+            remaining()
             chunk = connection.recv(65536)
             require(chunk and len(buf) + len(chunk) < 2_000_000, "Invalid Klippy reply")
             buf.extend(chunk)
@@ -526,6 +535,45 @@ def observe_original(original_pid):
     print("PASS: EBB36 connected window showed zero new invalid bytes or retransmits.", flush=True)
     return current
 
+
+def candidate_log(stamp):
+    return STAGED / "logs" / f"phase3c-{stamp}.log"
+
+
+def failure_evidence():
+    receipt = STATE / "candidate-start"
+    if not receipt.is_file():
+        return
+    stamp = int(receipt.read_text())
+    path = candidate_log(stamp)
+    # Klippy user owns these logs. Read with that account, never through an
+    # owner-writable path as root. Capture the beginning and end if needed.
+    reader = r"""
+import sys
+with open(sys.argv[1], "rb") as stream:
+    first = stream.read(96 * 1024)
+    if stream.read(1):
+        stream.seek(max(len(first), stream.seek(0, 2) - 32 * 1024))
+        first += b"\n[Startup log clipped between head and tail]\n" + stream.read(32 * 1024)
+print(first.decode("utf-8", errors="replace"), end="")
+"""
+    print("Candidate Klippy log for this attempt:", flush=True)
+    try:
+        log = command("/usr/bin/python3", "-I", "-B", "-c", reader, str(path),
+                      as_user=True, deadline=3)
+        print(log or "(empty log)", flush=True)
+    except TrialError as error:
+        print("Candidate startup log unavailable:", error, flush=True)
+    print("Trial service journal:", flush=True)
+    try:
+        output = command("/usr/bin/journalctl", "--no-pager", "-o", "short-iso",
+                         "--since", f"@{stamp // 1_000_000_000}", "-n", "80",
+                         "-u", ORIGINAL, "-u", CANDIDATE, "-u", SUPERVISOR, deadline=3)
+        print(output or "(no journal entries)", flush=True)
+    except TrialError as error:
+        print("Trial journal unavailable:", error, flush=True)
+
+
 def switch():
     require(not any(p.exists() for p in (DROPIN, FENCE, ARMED)), "An earlier trial fence exists")
     require(property_of(CANDIDATE, "LoadState") == "not-found" and not queued(CANDIDATE),
@@ -542,13 +590,15 @@ def switch():
     require(FENCE.exists() and stopped(ORIGINAL) and not klippy_processes(),
             "Original Klippy teardown could not be established")
     print("Original fenced and stopped. Starting one bounded stationary candidate.", flush=True)
+    stamp = time.time_ns()
+    (STATE / "candidate-start").write_text(str(stamp) + "\n")
     command("/usr/bin/systemd-run", "--quiet", f"--unit={CANDIDATE}",
             "--property=Type=exec", "--property=Restart=no", "--property=RuntimeMaxSec=55s",
             "--property=TimeoutStopSec=8s", "--property=KillMode=control-group",
             "--property=UMask=0077", "--property=User=biqu",
             f"--property=WorkingDirectory={NEW_SRC}", f"--setenv=HOME={HOME}",
             str(NEW_PY), str(NEW_SRC / "klippy/klippy.py"), str(NEW_CFG),
-            "-I", str(NEW_PTY), "-l", str(STAGED / "logs/klippy.log"), "-a", str(NEW_SOCK))
+            "-I", str(NEW_PTY), "-l", str(candidate_log(stamp)), "-a", str(NEW_SOCK))
     pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, NEW_SOCK, 24)
     first = settled_snapshot(NEW_SOCK, True)
     report_snapshot("Candidate first sample:", first)
@@ -683,6 +733,11 @@ def main():
         else:
             success = os.environ.get("SERVICE_RESULT") == "success"
             result = "pass" if success and (STATE / "measurement-pass").exists() else "trial-failed"
+        if result != "pass":
+            try:
+                failure_evidence()
+            except Exception as error:
+                print("Startup evidence collection failed:", safe_error(error), flush=True)
         done = STATE / "result.tmp"
         done.write_text(result + "\n")
         done.chmod(0o644)
