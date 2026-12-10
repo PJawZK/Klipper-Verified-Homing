@@ -260,7 +260,8 @@ class HomingUARTTests(unittest.TestCase):
         self.assertEqual(transport.connection_epoch, 1)
 
     @unittest.skipUnless(
-        "accept" in inspect.signature(serialhdl.SerialRetryCommand.get_response_once).parameters,
+        hasattr(serialhdl.SerialRetryCommand, "get_response_once")
+        and "accept" in inspect.signature(serialhdl.SerialRetryCommand.get_response_once).parameters,
         "pre-stop-response pin",
     )
     def test_stop_query_ignores_unsolicited_inactive_state(self):
