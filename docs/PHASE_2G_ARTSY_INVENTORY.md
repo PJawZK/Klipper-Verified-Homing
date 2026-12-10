@@ -1,0 +1,15 @@
+# Phase 2G — Artsy deployment inventory assessment
+
+**Deployment remains gated.** The inventory identifies the inspected checkout and fingerprints several deployment inputs. It does not identify every component loaded by the running service or establish compatibility with the experimental host.
+
+| Evidence | Assessment |
+| --- | --- |
+| The reported HEAD is `87ac69363aecd51c282999f8bf0f5c3513f58ed2`; the tracked-diff hash is SHA-256 of empty input. | The inspected tree reports the expected legacy base with no tracked diff. Reconcile this with the earlier build description and confirm the service actually starts the inspected tree. |
+| The uploaded `printer.cfg` and `macros_artsy.cfg` hashes match the earlier archive byte for byte. `mainsail.cfg` now has a fingerprint. | The first two files substantiate the prior configuration review. The previous archive contained only a link for Mainsail, so its current bytes could not be compared. A hash alone cannot establish the included macros' behavior. |
+| The inventory records a broken `gcode_shell_command.py` link. The owner reports a valid linked ShakeTune directory, whose contents were omitted. The inventory contains no BDsensor source fingerprint. | Preserve the links as found. Check the effective configuration and macro paths for use of the missing module. Collect the corrected linked-source manifest and reconcile the earlier BDsensor snapshot and ShakeTune integration before claiming candidate compatibility. Absence from the original report does not establish that a module is absent from Artsy. |
+| Service definition and invocation, interpreter and environment fingerprints are present. Metadata for key host dependencies differs from the isolated CI environment. | Use the fingerprints as rollback comparison points. Reproduce the actual launch paths and dependency environment offline and test add-on imports with that environment. Package metadata hashes do not establish binary or runtime compatibility. |
+| No deployed MCU protocol dictionary or live transport evidence is present. | The no-reflash path remains conditional. Phase 2F's bounded UART restoration and readback, reset-aware counter provenance and live stop-confirmation gates still apply. |
+
+The revised collector inventories local Python sources and symbolic links under `klippy`, including Git-ignored addons and tracked links whose targets can change independently. It preserves the existing `untracked_host_sources` output key for compatibility. File contents and link target text are hashed. Directory links produce a sorted recursive manifest and an aggregate hash when complete. Missing targets, unreadable entries and cycles are explicit, and directory trees with unresolved entries receive no aggregate hash. Git internals and Python bytecode caches are excluded from linked directories. The supplied inventory and raw target paths stay out of Git.
+
+Verification used temporary Git trees and symlinks. No printer connection, deployment or link changes were made. See [Phase 2F](PHASE_2F_CANDIDATE.md) for the read-only invocation, rollback and separate hardware acceptance gates.

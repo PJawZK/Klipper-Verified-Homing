@@ -11,3 +11,5 @@
 - A checked CoreXY bound passed per authorized move separates native motion accounting from homed-axis trust. Protect toolhead and motion_report status separately because motion_report reads the queue. See docs/PHASE_2D_PRIVATE_REFERENCE.md.
 - Serialqueue and IFCNT acknowledge different layers. Live deadlines, per-MCU stop confirmation and a reset-aware capture epoch remain required. See docs/PHASE_2E_READINESS.md.
 - Homing stop uses an opt-in host deadline and a one-shot query. A retired notification cannot complete a later operation. Live UART restoration and silent-reset provenance still gate hardware. See docs/PHASE_2F_CANDIDATE.md.
+
+- Inventory fingerprints must account for ignored addon links and distinguish incomplete trees. See docs/PHASE_2G_ARTSY_INVENTORY.md.
