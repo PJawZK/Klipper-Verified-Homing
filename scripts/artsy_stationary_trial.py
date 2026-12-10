@@ -165,7 +165,7 @@ def rpc(path, method, params=None):
     try:
         return rpc_once(path, method, params)
     except socket.timeout as error:
-        host = "candidate" if path == NEW_SOCK else "original"
+        host = "original" if path == ORIG_SOCK else "candidate"
         raise RPCPending(f"{host} Klippy {method} socket timed out") from error
 
 
@@ -469,8 +469,7 @@ def check_inputs():
     require(not command("/usr/bin/git", "-C", str(NEW_SRC), "diff", "--binary", "HEAD",
                         as_user=True), "Candidate tracked source changed")
     check_manifest()
-    require(not any(os.path.lexists(path) for path in (NEW_SOCK, NEW_PTY)),
-            "Candidate API or PTY path already exists")
+    require(NEW_SOCK.parent.resolve() == NEW_SOCK.parent, "Candidate comms path is redirected")
     require(not any((STAGED / "gcodes").iterdir()), "Candidate virtual SD is not empty")
     for path in (NEW_PY, NEW_CFG):
         command("/usr/bin/test", "-r", str(path), as_user=True)
@@ -584,13 +583,19 @@ def switch():
     original_pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
     check_moonraker(original_pid, 5)
     original = observe_original(original_pid)
+    stamp = time.time_ns()
+    # Keep endpoints from a terminated prior attempt intact for diagnosis.
+    candidate_socket = NEW_SOCK.with_name(f"phase3c-{stamp}.sock")
+    candidate_pty = NEW_PTY.with_name(f"phase3c-{stamp}.serial")
+    require(len(os.fsencode(candidate_socket)) < 108
+            and not any(os.path.lexists(path) for path in (candidate_socket, candidate_pty)),
+            "Candidate attempt endpoints are unavailable")
     (STATE / "baseline").write_text(json.dumps(original))
     fence_original()
     systemctl("stop", ORIGINAL, deadline=35)
     require(FENCE.exists() and stopped(ORIGINAL) and not klippy_processes(),
             "Original Klippy teardown could not be established")
     print("Original fenced and stopped. Starting one bounded stationary candidate.", flush=True)
-    stamp = time.time_ns()
     (STATE / "candidate-start").write_text(str(stamp) + "\n")
     command("/usr/bin/systemd-run", "--quiet", f"--unit={CANDIDATE}",
             "--property=Type=exec", "--property=Restart=no", "--property=RuntimeMaxSec=55s",
@@ -598,15 +603,15 @@ def switch():
             "--property=UMask=0077", "--property=User=biqu",
             f"--property=WorkingDirectory={NEW_SRC}", f"--setenv=HOME={HOME}",
             str(NEW_PY), str(NEW_SRC / "klippy/klippy.py"), str(NEW_CFG),
-            "-I", str(NEW_PTY), "-l", str(candidate_log(stamp)), "-a", str(NEW_SOCK))
-    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, NEW_SOCK, 24)
-    first = settled_snapshot(NEW_SOCK, True)
+            "-I", str(candidate_pty), "-l", str(candidate_log(stamp)), "-a", str(candidate_socket))
+    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 24)
+    first = settled_snapshot(candidate_socket, True)
     report_snapshot("Candidate first sample:", first)
     compare(original, first, same_connection=False)
     time.sleep(4)
-    require(ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, NEW_SOCK, 3) == pid
+    require(ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 3) == pid
             and FENCE.exists() and stopped(ORIGINAL), "Stationary process isolation changed")
-    second = snapshot(NEW_SOCK, True)
+    second = snapshot(candidate_socket, True)
     report_snapshot("Candidate second sample:", second)
     compare(first, second, same_connection=True)
     print("PASS: stationary host checks. Owner physical observation still required.", flush=True)
@@ -643,25 +648,33 @@ def rollback():
     print("PASS: original Klippy ready alone and Moonraker reconnected.", flush=True)
 
 
-def archive_preflight_abort():
+def archive_prior_attempt():
     require(not STATE.is_symlink() and STATE.is_dir() and STATE.stat().st_uid == os.geteuid(),
             "Prior trial directory is not trusted")
+    require(not os.path.lexists(DROPIN) and not os.path.lexists(FENCE),
+            "Prior trial left a service fence or job")
     files = {path.name for path in STATE.iterdir()}
-    require(files - {"attempt"} == {"worker.py", "report", "result"},
-            "Prior trial has evidence beyond a preflight-only abort")
     require(all(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.geteuid()
                 for path in STATE.iterdir()), "Prior trial files are not trusted")
-    require((STATE / "result").read_text().strip() == "trial-failed"
-            and "Rollback: preflight ended before service changes." in
-                (STATE / "report").read_text().splitlines(),
-            "Prior trial did not confirm preflight-only termination")
+    basic = {"worker.py", "report", "result"}
+    allowed = basic | {"attempt", "baseline", "rollback-armed", "candidate-start", "measurement-pass"}
+    require(basic <= files <= allowed, "Prior trial has unexpected or missing evidence")
+    result = (STATE / "result").read_text().strip()
+    report = (STATE / "report").read_text().splitlines()
+    preflight_only = (files <= basic | {"attempt"} and result == "trial-failed"
+                      and "Rollback: preflight ended before service changes." in report)
+    ran_candidate = ({"baseline", "rollback-armed"} <= files
+                     and result in {"trial-failed", "rollback-unconfirmed"}
+                     and "Original fenced and stopped. Starting one bounded stationary candidate." in report)
+    require(preflight_only or ran_candidate, "Prior trial outcome is not eligible for archival")
     require(not queued(SUPERVISOR) and (property_of(SUPERVISOR, "LoadState") == "not-found"
             or (stopped(SUPERVISOR) and property_of(SUPERVISOR, "ControlPID") == "0")),
             "Prior supervisor still has work")
-    require(not os.path.lexists(DROPIN)
-            and property_of(CANDIDATE, "LoadState") == "not-found" and not queued(CANDIDATE)
+    require(property_of(CANDIDATE, "LoadState") == "not-found" and not queued(CANDIDATE)
             and not queued(ORIGINAL), "Prior trial left a service fence or job")
-    ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
+    original_pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
+    if ran_candidate:
+        check_moonraker(original_pid, 8)
     if property_of(SUPERVISOR, "ActiveState") == "failed":
         try:
             systemctl("reset-failed", SUPERVISOR)
@@ -672,8 +685,8 @@ def archive_preflight_abort():
     while property_of(SUPERVISOR, "LoadState") != "not-found":
         require(time.monotonic() < end, "Prior supervisor could not unload")
         time.sleep(0.25)
-    STATE.rename(STATE.with_name(f"{STATE.name}.preflight-{time.time_ns()}"))
-    print("Verified and archived previous preflight-only abort.", flush=True)
+    STATE.rename(STATE.with_name(f"{STATE.name}.archived-{time.time_ns()}"))
+    print("Verified original host alone and archived previous attempt.", flush=True)
 
 
 def submit(payload, attempt):
@@ -690,7 +703,7 @@ def submit(payload, attempt):
 
 def start_supervisor(payload, attempt):
     if os.path.lexists(STATE):
-        archive_preflight_abort()
+        archive_prior_attempt()
     STATE.mkdir(mode=0o750)  # Existence blocks duplicate submissions.
     account = pwd.getpwnam("biqu")
     os.chown(STATE, 0, account.pw_gid)

@@ -4,10 +4,9 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Collect the existing candidate startup log and narrow service journal read-only. Determine the actual startup sequence before approving one further stationary trial.
+- One separately approved stationary attempt using the corrected timeout handling, fresh candidate endpoints and automatic evidence collection. Proceed toward physical proof only after candidate readiness and rollback are confirmed.
 
 ## Context
 
-- Original Klipper recovered, the candidate stopped and the fence was removed. The candidate ran four seconds and the supervisor failed about three seconds after launch.
-- Python 3.9 timeout handling was audited and tested. Future failures attach attempt-specific candidate startup evidence automatically, after rollback.
-- Physical homing remains gated on a stationary pass and verified rollback.
+- The candidate log ends after the config dump, before any recorded MCU identification. Systemd confirms the supervisor exited early and stopped the candidate. A normal completed startup remains unverified.
+- Original recovery was confirmed. Retrying now first rechecks that recovery and archives the prior attempt. No Artsy access or startup in this review.

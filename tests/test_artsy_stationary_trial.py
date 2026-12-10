@@ -21,7 +21,7 @@ class StationaryTrialTest(unittest.TestCase):
         self.addCleanup(stack.close)
         state = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         for key, path in {"STATE": state, "FENCE": state / "fence",
-                          "ARMED": state / "armed", "DROPIN": state / "dropin/condition.conf"}.items():
+                          "ARMED": state / "rollback-armed", "DROPIN": state / "dropin/condition.conf"}.items():
             stack.enter_context(patch.object(trial, key, path))
         self.original = 1116
         self.candidate = 0
@@ -83,6 +83,8 @@ class StationaryTrialTest(unittest.TestCase):
             return
         self.assertEqual(self.original, 0)
         self.assertTrue(trial.FENCE.exists())
+        self.assertNotEqual(args[args.index("-I") + 1], str(trial.NEW_PTY))
+        self.assertNotEqual(args[args.index("-a") + 1], str(trial.NEW_SOCK))
         self.candidate_loaded = True
         self.candidate = 2323
         self.events.append(("launch", trial.CANDIDATE))
@@ -210,7 +212,7 @@ class StationaryTrialTest(unittest.TestCase):
                 context.enter_context(patch.object(trial.pwd, "getpwnam")).return_value.pw_gid = 1000
                 self.prior_abort()
                 trial.start_supervisor(base64.b64encode(b"new").decode(), "newattempt")
-            saved, = Path(parent).glob("trial.preflight-*")
+            saved, = Path(parent).glob("trial.archived-*")
             self.assertIn("before service changes", (saved / "report").read_text())
             self.assertEqual((state / "worker.py").read_bytes(), b"new")
 
@@ -236,16 +238,58 @@ class StationaryTrialTest(unittest.TestCase):
                   patch.object(trial, "property_of", side_effect=properties),
                   patch.object(trial, "systemctl", side_effect=reset)):
                 self.prior_abort()
-                trial.archive_preflight_abort()
+                trial.archive_prior_attempt()
             self.assertFalse(state.exists())
         self.assertFalse(loaded)
 
     def test_armed_attempt_cannot_be_archived_for_retry(self):
         self.prior_abort()
         trial.ARMED.touch()
-        with self.assertRaisesRegex(trial.TrialError, "beyond a preflight-only abort"):
-            trial.archive_preflight_abort()
+        with self.assertRaisesRegex(trial.TrialError, "outcome is not eligible"):
+            trial.archive_prior_attempt()
         self.assertTrue(trial.ARMED.exists())
+        self.assertEqual(self.events, [])
+
+    def previous_candidate_timeout(self, state):
+        for name, value in {
+            "worker.py": "# previous worker",
+            "report": "Original fenced and stopped. Starting one bounded stationary candidate.\n"
+                      "STOP: timeout\nROLLBACK UNCONFIRMED: timeout\n",
+            "result": "rollback-unconfirmed\n",
+            "attempt": "previous",
+            "baseline": "{}",
+            "rollback-armed": "",
+        }.items():
+            (state / name).write_text(value)
+
+    def test_candidate_timeout_can_be_archived_after_verified_recovery(self):
+        with tempfile.TemporaryDirectory() as parent:
+            state = Path(parent) / "trial"
+            state.mkdir()
+            self.previous_candidate_timeout(state)
+            with patch.object(trial, "STATE", state):
+                trial.archive_prior_attempt()
+            saved, = Path(parent).glob("trial.archived-*")
+            self.assertIn("ROLLBACK UNCONFIRMED", (saved / "report").read_text())
+            self.assertFalse(state.exists())
+        self.moonraker.assert_called_once_with(1116, 8)
+        self.assertEqual(self.events, [])
+
+    def test_prior_candidate_timeout_keeps_state_if_moonraker_is_unconfirmed(self):
+        self.previous_candidate_timeout(trial.STATE)
+        self.moonraker.side_effect = trial.TrialError("Moonraker unavailable")
+        with self.assertRaisesRegex(trial.TrialError, "Moonraker unavailable"):
+            trial.archive_prior_attempt()
+        self.assertTrue(trial.ARMED.exists())
+        self.assertEqual(self.events, [])
+
+    def test_prior_candidate_timeout_keeps_state_if_fenced(self):
+        self.previous_candidate_timeout(trial.STATE)
+        trial.FENCE.touch()
+        with self.assertRaisesRegex(trial.TrialError, "service fence or job"):
+            trial.archive_prior_attempt()
+        self.moonraker.assert_not_called()
+        self.assertTrue(trial.FENCE.exists())
         self.assertEqual(self.events, [])
 
 
