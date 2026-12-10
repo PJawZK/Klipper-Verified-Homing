@@ -35,6 +35,16 @@ The owner retry reached the original-host button check and stopped before the ru
 
 The launcher writes progress while the supervisor runs. The worker reports each button and release action, any other failing snapshot condition, and the affected controller on comparison failures. A bounded read-only wait handles the gap between Klippy ready and the first MCU statistics callback. Reported unsafe states stop immediately. A startup-ready result still requires the separate host and communication checks.
 
+## Stationary startup blocked by HBB state and EBB36 receive errors
+
+The owner report at 13:24 UTC passed the staged manifest, then stopped on the original running host before any service changes. All seven HBB keys reported logical `PRESSED`. EBB36 had 30 invalid receive bytes. These are two independent trial blockers.
+
+The approved config has seven HBB inputs with no pin inversion. The legacy `src/buttons.c` reports debounced pin bits and `klippy/extras/buttons.py` applies configured polarity before dispatching state changes. The logical value can indicate electrical idle-high on an active-low board. The report alone does not establish wiring polarity or that all seven inputs were mechanically held. The reviewed config puts homing, heating, motor disable, restart, and emergency-stop actions on the logical release callbacks. Keep the existing safety gate and leave the keys untouched. Before a host switch, establish HBB idle polarity and a safe button strategy that covers **both candidate startup and original-host rollback**, with the independent emergency stop preserved. A change to the original configuration needs separate owner approval.
+
+The legacy host `klippy/chelper/serialqueue.c` increments `bytes_invalid` for rejected input bytes and for an unexpected receive sequence. It is cumulative for that serialqueue instance. The earlier baseline was zero, and this one sample places no time bound on when the count increased. If transport follow-up is authorized, use two read-only EBB36 status samples on the same connection and correlate with the existing Klippy log. Do not reconnect or reset a controller merely to clear the counter. This separates historical errors from ongoing loss. Keep the configured trial readiness threshold until the transport issue is reviewed.
+
+The last attempt made no service changes and supplies no stationary candidate startup evidence. Do not rerun the same trial while either blocker is unresolved.
+
 ## Follow-on gate
 
 After a confirmed stationary pass, prioritize a separately approved first sensorless homing experiment. Retain the file-output restriction until that experiment's physical bounds and abort criteria have been reviewed. Phase 3C authorizes neither a motion command nor any physical movement.
