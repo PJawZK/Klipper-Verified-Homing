@@ -4,9 +4,10 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Use the single Fedora JZ-Main export in docs/PHASE_3B2_ARTSY_OFF_DEVICE.md, then run the exact staged inputs in an isolated off-device container. Stationary startup remains separately authorized.
+- Review docs/PHASE_3C_ARTSY_STATIONARY_TRIAL.md for separate owner approval. After approval, provide the single Fedora JZ-Main Bash block with automated SSH and desktop reporting. Physical motion stays gated.
 
 ## Context
 
-- The owner probe stopped before config loading because Bubblewrap is unavailable. Original Klipper PID 1116 was unchanged. No hardware was accessed.
-- Retained primary dictionaries are byte-identical and the original ShakeTune revision is established. The synthetic pre-identify load passed inside the off-device container. Native ARM64 evidence is retained separately.
+- Exact staged Artsy config and add-on constructors passed in the isolated x86_64 pre-identify run. Existing native ARM64 evidence is separate.
+- All 29 archive inputs verified. ShakeTune matched the reviewed public base except the two accepted candidate path fixes. Original PID 1116 was unchanged in the export evidence.
+- Original installation and firmware remain untouched. Candidate service has never been started.
