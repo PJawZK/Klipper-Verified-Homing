@@ -17,3 +17,5 @@
 - A deployed MCU dictionary needs provenance beyond the boot log's version and command count. Direct trsync stop replies use the zero clock marker. See docs/PHASE_3A_ARTSY_STATIONARY.md.
 
 - 2026-12-10: Artsy's primary retained dictionary passes every XY protocol role. Active metadata corroborates the artifact. BDsensor response handlers can register with names absent from the dictionary because legacy serial registration stores callbacks by name/OID without schema lookup. See docs/PHASE_3A_ARTSY_DEPLOYMENT_EVIDENCE.md.
+
+- 2026-12-10: Artsy's original-host read-only UART gate passed with stable IFCNT and matching XY GCONF per the owner. The pinned Python 3.9 ARM64 environment needs a checksum-verified source wheel build for python-can 3.3.4. See docs/PHASE_3B2_ARTSY_CANDIDATE.md.

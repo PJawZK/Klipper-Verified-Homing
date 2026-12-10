@@ -91,6 +91,8 @@ Rehearse file/link rollback using the [offline copy-and-compare procedure](PHASE
 
 ## Owner-controlled stationary gate
 
+The [Phase 3B.2 acceptance record and staging guide](PHASE_3B2_ARTSY_CANDIDATE.md) records the owner-reported completion of this read gate and describes inactive candidate preparation.
+
 1. Keep the original host running. Confirm the printer is idle and safely stationary, with no scheduled macros or print. Capture direct status for all four MCU objects and both XY driver objects. Both driver objects supplied here reported run and hold current of **1.3054279037290106 A**. This is host-reported state. Record initial temperature, ready/shutdown state, retransmit and invalid-byte counters and pause if communication is already unstable.
 2. With the owner's approval for read-only UART traffic, issue these commands individually through the existing console. Wait for each to return before the next. The existing `DUMP_TMC` handler calls `get_register` for these readable registers.
 
