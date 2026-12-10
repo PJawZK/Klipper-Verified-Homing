@@ -4,9 +4,9 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Run the single JZ-Main block in docs/PHASE_3B2_ARTSY_FINAL_VALIDATION.md and review its desktop report. Stationary startup remains separately authorized.
+- Use the single Fedora JZ-Main export in docs/PHASE_3B2_ARTSY_OFF_DEVICE.md, then run the exact staged inputs in an isolated off-device container. Stationary startup remains separately authorized.
 
 ## Context
 
-- The final static report passed at exit 0. Original Klipper PID 1116 was preserved and the candidate ShakeTune source and log paths were corrected.
-- The reviewed Klippy pre-identify fixture and representative retained/surrogate dictionary checks passed. Exact staged configuration loading remains pending. Firmware and physical printer remain untouched.
+- The owner probe stopped before config loading because Bubblewrap is unavailable. Original Klipper PID 1116 was unchanged. No hardware was accessed.
+- Retained primary dictionaries are byte-identical and the original ShakeTune revision is established. The synthetic pre-identify load passed inside the off-device container. Native ARM64 evidence is retained separately.

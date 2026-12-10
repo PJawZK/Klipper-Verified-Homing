@@ -5,3 +5,5 @@
 - Owner controls hardware tests; preserve working printer setup during updates.
 
 - 2026-12-10: Artsy owner-side preparation and diagnostics must come as one JZ-Main copy-paste block that runs SSH and saves an upload-ready report on the desktop. Reuse accepted evidence and skip finished checks.
+
+- 2026-12-10: JZ-Main runs Fedora x86_64. The single owner block must use Bash and save one private uploadable artifact to the desktop.

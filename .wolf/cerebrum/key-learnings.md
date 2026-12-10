@@ -19,3 +19,5 @@
 - 2026-12-10: Artsy's primary retained dictionary passes every XY protocol role. Active metadata corroborates the artifact. BDsensor response handlers can register with names absent from the dictionary because legacy serial registration stores callbacks by name/OID without schema lookup. See docs/PHASE_3A_ARTSY_DEPLOYMENT_EVIDENCE.md.
 
 - 2026-12-10: Artsy's original-host read-only UART gate passed with stable IFCNT and matching XY GCONF per the owner. The pinned Python 3.9 ARM64 environment needs a checksum-verified source wheel build for python-can 3.3.4. See docs/PHASE_3B2_ARTSY_CANDIDATE.md.
+
+- 2026-12-10: Artsy has no Bubblewrap. Use an isolated off-device container for the remaining exact pre-identify load and retain existing native ARM64 evidence. The owner confirmed ShakeTune 66f5e32e4c8930afab278fcd898b47c227cc464c and byte-identical retained primary dictionaries. See docs/PHASE_3B2_ARTSY_OFF_DEVICE.md.
