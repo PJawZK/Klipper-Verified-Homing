@@ -77,7 +77,7 @@ def prepare_current(driver, move, report):
     return helper.get_current()[:2]
 
 
-def prepare_motor_enable(printer, drivers, move):
+def prepare_motor_enable(printer, drivers, move, *, allow_enable=True):
     # Native first-step activation normally schedules a TMC callback that
     # can call wait_moves(). Drain those callbacks with an empty motion queue.
     enables = printer.lookup_object("stepper_enable")
@@ -87,6 +87,8 @@ def prepare_motor_enable(printer, drivers, move):
     for motor, driver in drivers.items():
         line = enables.lookup_enable(motor)
         if not line.is_motor_enabled():
+            if not allow_enable:
+                raise printer.command_error("XY motor disabled between combined seeks")
             enables.motor_debug_enable(motor, True)
         helper = driver.get_status.__self__
         completion = getattr(helper, "_artsy_enable_completion", None)
@@ -136,13 +138,27 @@ def observation_context(printer, direction, budget, paired=False):
     return toolhead, kin, rail, endstop, name, motors, drivers
 
 
-def observe(printer, capability, report, budget=BUDGET, *, ref=None):
+def _assert_pair_start(printer, toolhead, ref, motors, expected_start, expected_provenance):
+    toolhead.check_homing_reference(ref)
+    toolhead.flush_step_generation()
+    enables = printer.lookup_object("stepper_enable")
+    if not all(enables.lookup_enable(name).is_motor_enabled() for name in motors):
+        raise printer.command_error("XY motor disabled before opposite seek")
+    provenance = {name: motor.get_counter_provenance() for name, motor in motors.items()}
+    counters = {name: motor.get_mcu_position() for name, motor in motors.items()}
+    if provenance != expected_provenance or counters != expected_start:
+        raise printer.command_error("Counter continuity lost before opposite seek")
+
+
+def observe(printer, capability, report, budget=BUDGET, *, ref=None,
+            expected_start=None, expected_provenance=None):
     from extras.homing import HomingMove
     from mcu import MCU_trsync
     from verified_homing import xy_displacement
 
     own_reference = ref is None
     direction = report.setdefault("direction", 1)
+    opposite_leg = not own_reference and direction < 0
     report["safe_to_rollback"] = own_reference  # Admission below is read-only.
     report["leg_confirmed"] = False
     toolhead, kin, rail, endstop, name, motors, drivers = observation_context(
@@ -152,6 +168,10 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None):
         toolhead.check_homing_reference(ref)
         if not (ref.observation_only and ref.observation_pair):
             raise printer.command_error("Shared reference is not an Artsy observation pair")
+    if opposite_leg:
+        if expected_start is None or expected_provenance is None:
+            raise printer.command_error("Opposite seek requires release counter evidence")
+        _assert_pair_start(printer, toolhead, ref, motors, expected_start, expected_provenance)
 
     def provenance():
         return {name: motor.get_counter_provenance() for name, motor in motors.items()}
@@ -169,7 +189,10 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None):
     native_completed = False
     try:
         move = HomingMove(printer, endstops, homing_ref=ref)
-        prepare_motor_enable(printer, drivers, move)
+        if opposite_leg:
+            prepare_motor_enable(printer, drivers, move, allow_enable=False)
+        else:
+            prepare_motor_enable(printer, drivers, move)
         toolhead.check_homing_reference(ref)
         report["motor_enable"] = "native_callbacks_completed"
         report["counter_provenance_before"] = before = provenance()
@@ -180,6 +203,11 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None):
         try:
             for motor, driver in drivers.items():
                 report["current_applied"][motor] = prepare_current(driver, move, report["uart"])
+            if opposite_leg:
+                # Do not arm the second move after a counter/enable change
+                # during driver preparation. Cleanup still restores current.
+                _assert_pair_start(printer, toolhead, ref, motors, expected_start, expected_provenance)
+                report["pair_start_verified"] = True
             target = toolhead.get_position(homing_ref=ref)
             target[1] += direction * budget
             move.homing_move(target, SPEED, probe_pos=True, check_triggered=False)
@@ -324,8 +352,10 @@ def observe_pair(printer, capability, report, first_budget, second_budget):
         second = {"direction": -1, "budget": second_budget, "uart": []}
         report["legs"].append(second)
         report["stage"] = "second"
-        observe(printer, capability, second, second_budget, ref=ref)
-        if (not second["leg_confirmed"]
+        observe(printer, capability, second, second_budget, ref=ref,
+                expected_start=release["end"],
+                expected_provenance=first["counter_provenance_after"])
+        if (not second["leg_confirmed"] or not second.get("pair_start_verified")
                 or second["start"] != release["end"]
                 or second["counter_provenance_before"] != first["counter_provenance_after"]
                 or second["counter_provenance_after"] != first["counter_provenance_after"]):
