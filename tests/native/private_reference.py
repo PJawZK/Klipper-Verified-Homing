@@ -612,6 +612,26 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode):
         assert len(incomplete["legs"]) == 1 and "release" not in incomplete
         assert len(paired_references) == 2 and paired_references[-1].seek_count == 1
 
+        # A discontinuous release receipt must be detected BEFORE the second
+        # native endstop is armed, not just after the opposite move.
+        observer.release_xy(printer)
+        native_release = observer._release_pair
+
+        def discontinuous_release(*args):
+            result = native_release(*args)
+            result["end"]["stepper_x"] += 1
+            return result
+
+        rejected = {}
+        with (patch.object(observer, "_release_pair", side_effect=discontinuous_release),
+              patch.object(endstop, "home_start", wraps=endstop.home_start) as arm):
+            expect_error(printer, "Counter continuity lost before opposite seek",
+                         lambda: observer.observe_pair(printer, token, rejected, 80., 233.5))
+        assert arm.call_count == 1, arm.call_count
+        assert not rejected["safe_to_rollback"] and rejected["stage"] == "second"
+        assert rejected["y_untrusted"] and toolhead._homing_reference is None
+        assert len(paired_references) == 3 and paired_references[-1].seek_count == 1
+
     del printer._artsy_y_observation
     gcode.run_script_from_command("M112")
     finish(printer, gcode)
