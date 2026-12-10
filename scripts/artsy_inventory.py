@@ -2,11 +2,14 @@
 """Read-only local inventory. Emit fingerprints, not config or service contents."""
 
 import argparse
+import errno
 import glob
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 
 
@@ -41,6 +44,45 @@ def config_manifest(entry):
     return records
 
 
+def host_source_manifest(root, tracked, untracked):
+    """Fingerprint local Python extras and links, including ignored addons."""
+    def describe(path, name, ancestors):
+        record = {"name": name, "sha256": None}
+        link = path.is_symlink()
+        try:
+            if link:
+                record["symlink_target_sha256"] = digest(os.fsencode(os.readlink(path)))
+            info = path.stat()
+            if stat.S_ISDIR(info.st_mode):
+                identity = (info.st_dev, info.st_ino)
+                if identity in ancestors:
+                    return dict(record, status="link_cycle")
+                entries = [
+                    describe(child, child.name, ancestors | {identity})
+                    for child in sorted(path.iterdir())
+                    if child.name not in {".git", "__pycache__"}
+                    and child.suffix not in {".pyc", ".pyo"}
+                ]
+                complete = all(entry["status"] == "ok" for entry in entries)
+                tree_hash = digest(json.dumps(entries, sort_keys=True).encode()) if complete else None
+                return dict(record, status="ok" if complete else "incomplete",
+                            kind="directory", sha256=tree_hash, entries=entries)
+            if stat.S_ISREG(info.st_mode):
+                return dict(record, status="ok", sha256=digest(path.read_bytes()))
+            return dict(record, status="unsupported_type")
+        except FileNotFoundError:
+            return dict(record, status="missing_target" if link else "missing_file")
+        except OSError as error:
+            return dict(record, status="link_cycle" if error.errno == errno.ELOOP else "unreadable")
+
+    local = set(untracked)
+    return [
+        describe(root / name, name, set())
+        for name in sorted(set(tracked) | local)
+        if (root / name).is_symlink() or (name in local and name.endswith(".py"))
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--klipper", type=Path, required=True)
@@ -50,7 +92,8 @@ def main():
     args = parser.parse_args()
     root = args.klipper.resolve(strict=True)
     git = lambda *options: command("git", "-C", str(root), *options)
-    extras = git("ls-files", "-z", "--others", "--exclude-standard", "--", "klippy").split(b"\0")
+    tracked = os.fsdecode(git("ls-files", "-z", "--", "klippy")).rstrip("\0").split("\0")
+    extras = os.fsdecode(git("ls-files", "-z", "--others", "--", "klippy")).rstrip("\0").split("\0")
     manifest = config_manifest(args.config.resolve(strict=True))
     service = command("systemctl", "cat", "--no-pager", "--", args.service)
     invocation = command("systemctl", "show", "--property=ExecStart,Environment,EnvironmentFiles",
@@ -62,10 +105,7 @@ def main():
     print(json.dumps({
         "head": git("rev-parse", "HEAD").decode().strip(),
         "tracked_diff_sha256": digest(git("diff", "--binary", "HEAD", "--")),
-        "untracked_host_sources": [
-            {"name": file.decode(), "sha256": digest((root / file.decode()).read_bytes())}
-            for file in extras if file and file.endswith(b".py")
-        ],
+        "untracked_host_sources": host_source_manifest(root, tracked, extras),
         "config_include_fingerprints": manifest,
         "service_definition_sha256": digest(service),
         "service_invocation_sha256": digest(invocation),
