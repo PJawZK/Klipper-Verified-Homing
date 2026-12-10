@@ -4,9 +4,9 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Follow docs/PHASE_3B2_ARTSY_CANDIDATE.md for owner-executed private rollback capture, hash-locked ARM64 staging, exact add-on checks and inactive unit verification. Obtain separate owner authorization for a stationary candidate startup.
+- Run the single JZ-Main block in docs/PHASE_3B2_ARTSY_FINAL_VALIDATION.md and review its desktop report. Stationary startup remains separately authorized.
 
 ## Context
 
-- The original-host Phase 3B.1 UART gate passed per the owner. X/Y each returned IFCNT 10, GCONF 0x000001C4, then IFCNT 10, with unchanged reported current and communications baseline. The post-UART JSON was unavailable for inspection.
-- All 30 recorded package pins resolved in an offline ARM64-targeted dry run. Verify actual imports and systemd on a matching machine. Keep file-output admission and the existing printer installation intact.
+- The final static report passed at exit 0. Original Klipper PID 1116 was preserved and the candidate ShakeTune source and log paths were corrected.
+- The reviewed Klippy pre-identify fixture and representative retained/surrogate dictionary checks passed. Exact staged configuration loading remains pending. Firmware and physical printer remain untouched.

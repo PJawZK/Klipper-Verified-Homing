@@ -9,3 +9,5 @@ Current phase: foundation review then read-only source feasibility analysis. Do 
 Keep official Klipper/Moonraker files unmodified for standalone operation. Reuse existing parameters and primitives. No duplicated motion configuration without documented need. No MCU changes or runtime Node dependency. No silent fallback after verification fails. Fail closed; do not equate step counts with physical feedback.
 
 Use feature branches from development and draft PRs; report exact commits, commands, results, limitations, and next acceptance gate. Never publish credentials, local network details, or raw private diagnostics. Keep EpicWolf attribution and license separate; consult docs/LICENSING.md before adding runtime code.
+
+For any remaining owner-run Artsy preparation or diagnostics, provide exactly one self-contained copy-paste command block for JZ-Main. Automate SSH, checks and report collection in that block. Write an upload-ready report to the JZ-Main desktop and never ask the owner to copy terminal output. Reuse accepted evidence and skip completed stages. Keep private details out of Git and require separate authorization for stationary startup or physical motion.

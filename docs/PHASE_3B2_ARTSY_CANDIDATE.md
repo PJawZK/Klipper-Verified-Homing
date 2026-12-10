@@ -1,5 +1,7 @@
 # Phase 3B.2 — Prepare Artsy's inactive candidate
 
+> Staging and static verification are complete. For the sole remaining owner-run config check, use the [single JZ-Main block and final evidence review](PHASE_3B2_ARTSY_FINAL_VALIDATION.md). The earlier staging commands are retained as history.
+
 ## Recorded stationary acceptance
 
 Phase 3B.1 passed on the original Klipper host, based on the owner's reported results. The named post-UART JSON was unavailable for independent inspection during this review.

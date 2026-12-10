@@ -3,3 +3,5 @@
 - Reuse existing Klipper parameters and functionality; add only necessary functions and settings.
 - Standalone first, upstream integration later if useful and accepted.
 - Owner controls hardware tests; preserve working printer setup during updates.
+
+- 2026-12-10: Artsy owner-side preparation and diagnostics must come as one JZ-Main copy-paste block that runs SSH and saves an upload-ready report on the desktop. Reuse accepted evidence and skip finished checks.
