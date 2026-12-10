@@ -29,6 +29,7 @@ class StationaryTrialTest(unittest.TestCase):
         self.refuse_stop = False
         self.fail_start = False
         self.interrupt = False
+        self.sequence = 9
         self.events = []
         self.props = stack.enter_context(patch.object(trial, "property_of", side_effect=self.property))
         stack.enter_context(patch.object(trial, "systemctl", side_effect=self.systemctl))
@@ -93,12 +94,12 @@ class StationaryTrialTest(unittest.TestCase):
     def ready_pid(self, unit, *_):
         return self.original if unit == trial.ORIGINAL else self.candidate
 
-    @staticmethod
-    def snapshot(*_):
+    def snapshot(self, *_):
+        self.sequence += 1
         return {"identity": {name: ["version"] for name in trial.MCUS},
                 "comms": {name: {"bytes_retransmit": 0, "bytes_invalid": 0,
                                   "ready_bytes": 0, "upcoming_bytes": 0,
-                                  "receive_seq": 10, "send_seq": 10} for name in trial.MCUS},
+                                  "receive_seq": self.sequence, "send_seq": self.sequence} for name in trial.MCUS},
                 "current": {name: [1.3054279037290106] * 2 for name in trial.DRIVERS}}
 
     def finish(self, expected, service_result="success"):
@@ -155,10 +156,9 @@ class StationaryTrialTest(unittest.TestCase):
         self.assertEqual(self.original, 1116)
 
     def test_unexpected_controller_counters_trigger_rollback(self):
-        first = self.snapshot()
-        second = json.loads(json.dumps(first))
-        second["comms"]["mcu"]["bytes_retransmit"] = 1
-        self.sample.side_effect = [first, first, first, second, first]
+        samples = [self.snapshot() for _ in range(6)]
+        samples[4]["comms"]["mcu"]["bytes_retransmit"] = 1
+        self.sample.side_effect = samples
         with self.assertRaisesRegex(trial.TrialError, "counters changed"):
             trial.switch()
         self.finish("trial-failed")
@@ -305,8 +305,11 @@ class ManifestTest(unittest.TestCase):
 
 class StatusGatesTest(unittest.TestCase):
     def setUp(self):
+        mock_profile = patch.object(trial, "audited_hbb", return_value=True)
+        self.profile = mock_profile.start()
+        self.addCleanup(mock_profile.stop)
         stats = {key: 0 for key in trial.COUNTERS}
-        self.status = {name: {"state": "RELEASED"} for name in trial.BUTTONS}
+        self.status = {name: {"state": "PRESSED"} for name in trial.BUTTONS}
         self.status.update({name: {"target": 0} for name in trial.HEATERS})
         self.status.update({name: {"mcu_version": "v", "mcu_build_versions": "b",
                                    "mcu_constants": {"MCU": "test"}, "last_stats": dict(stats)}
@@ -320,7 +323,7 @@ class StatusGatesTest(unittest.TestCase):
                             "configfile": {"settings": {"BDsensor": {}, "shaketune": {}}}})
 
     def test_reports_all_unsafe_gates_and_preserves_no_switch(self):
-        self.status["gcode_button key4"]["state"] = "PRESSED"
+        self.status["gcode_button key4"]["state"] = "RELEASED"
         self.status["gcode_button key6"] = {}
         self.status["heater_bed"]["target"] = 40
         self.status["mcu HBB"]["last_stats"] = None
@@ -330,10 +333,10 @@ class StatusGatesTest(unittest.TestCase):
             trial.settled_snapshot(trial.ORIG_SOCK)
         request.assert_called_once()
         pause.assert_not_called()
-        report.assert_any_call("Stationary gate:", "gcode_button key4: PRESSED (release action: home axes)",
+        report.assert_any_call("Stationary gate:", "gcode_button key4: expected idle-high PRESSED, got RELEASED (low action: home axes)",
                                flush=True)
         report.assert_any_call("Stationary gate:",
-                               "gcode_button key6: UNAVAILABLE (release action: heat extruder)",
+                               "gcode_button key6: expected idle-high PRESSED, got UNAVAILABLE (low action: heat extruder)",
                                flush=True)
         report.assert_any_call("Stationary gate:", "heater_bed: heater target is not confirmed zero",
                                flush=True)
@@ -357,3 +360,38 @@ class StatusGatesTest(unittest.TestCase):
         pause.assert_not_called()
         report.assert_any_call("Stationary gate:", "mcu: controller counters are invalid or incomplete",
                                flush=True)
+
+
+    def test_legacy_idle_high_requires_approved_config_fingerprint(self):
+        self.profile.return_value = False
+        with (patch.object(trial, "rpc", return_value={"status": self.status}),
+              patch("builtins.print") as report, self.assertRaises(trial.TrialError)):
+            trial.snapshot(trial.ORIG_SOCK)
+        report.assert_any_call("Stationary gate:",
+                               "Effective HBB pins or callback templates differ from the audited profile",
+                               flush=True)
+
+    def test_historical_ebb_count_requires_zero_delta_and_only_on_original(self):
+        stats = self.status[trial.EBB36]["last_stats"]
+        stats["bytes_invalid"] = 30
+        with (patch.object(trial, "rpc", return_value={"status": self.status}), patch("builtins.print")):
+            before = trial.snapshot(trial.ORIG_SOCK, False, True)
+            stable = trial.snapshot(trial.ORIG_SOCK, False, True)
+            trial.compare(before, stable, same_connection=True)
+            stats["bytes_invalid"] = 31
+            after = trial.snapshot(trial.ORIG_SOCK, False, True)
+            with self.assertRaisesRegex(trial.TrialError, "invalid bytes changed"):
+                trial.compare(before, after, same_connection=True)
+            with self.assertRaises(trial.TrialError):
+                trial.snapshot(trial.NEW_SOCK, True, True)
+
+    def test_recent_log_ebb_parser_isolates_controller_counters(self):
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "klippy.log"
+            log.write_text("Stats 1.0: EBB36: bytes_invalid=0 freq=10 HBB: bytes_invalid=9 freq=8\n"
+                           "Stats 2.0: mcu: bytes_invalid=4 freq=9 EBB36: bytes_invalid=30 freq=10\n"
+                           "Stats 3.0: EBB36: bytes_invalid=30 freq=10 HBB: bytes_invalid=8 freq=8\n")
+            with patch.object(trial, "ORIG_LOG", log), patch("builtins.print") as report:
+                trial.ebb_log_summary()
+        summary = json.loads(report.call_args.args[1])
+        self.assertEqual(summary, {"samples": 3, "first": 0, "last": 30, "recent_changes": [[0, 30]]})

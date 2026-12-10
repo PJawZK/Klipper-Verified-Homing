@@ -4,9 +4,10 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Phase 3C is blocked. Establish HBB idle polarity and a safe startup/rollback plan, and review the EBB36 invalid-byte counter before another attempt. Physical proof of concept remains a separate gate.
+- Run the single unattended-read-only or attended-startup input for the combined HBB and EBB36 gate. Review the report and proceed toward the first separately approved physical sensorless homing proof only after a stationary pass and verified rollback.
 
 ## Context
 
-- The accepted staged manifest passed. The owner report stopped on the original host with all seven HBB keys logical PRESSED and EBB36 at 30 invalid communication bytes.
-- The release callbacks include motion and heating. No services changed and no trial started.
+- Autonomous bidirectional homing without manual printhead repositioning is the primary product.
+- The manufacturer documents HBB idle-high for Artsy's non-inverted mapping. Exact configs and legacy callback initialization establish that steady idle-high dispatches LED-only or empty actions. Keep the keys untouched and preserve the independent emergency stop.
+- EBB36 had a cumulative 30 invalid bytes in the last report. Live deltas and log correlation remain pending and run automatically in the next original-host preflight.

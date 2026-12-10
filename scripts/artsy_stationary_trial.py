@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import pwd
+import re
 import socket
 import stat
 import subprocess
@@ -204,11 +205,33 @@ COUNTERS = ("bytes_invalid", "bytes_retransmit", "ready_bytes", "upcoming_bytes"
             "send_seq", "receive_seq")
 
 
+# Manufacturer HBB V1.0 is active-low. These exact Artsy inputs omit inversion
+# and put actions on logical release, so a physically idle key reports PRESSED.
+HBB_PROFILE = "039bc02c1fdc7057c386b755a9f86afc60684f72db6b332b0806acce2781c6f9"
+EBB36 = "mcu EBB36"
+ORIG_LOG = HOME / "printer_data/logs/klippy.log"
+
+
+def audited_hbb(config):
+    if not isinstance(config, dict):
+        return False
+    sections = {key: value for key, value in config.items() if key.startswith("gcode_button ")}
+    if set(sections) != set(BUTTONS) or not all(isinstance(value, dict) for value in sections.values()):
+        return False
+    profile = {}
+    for key, options in sections.items():
+        if not all(isinstance(value, str) for value in options.values()):
+            return False
+        profile[key] = {name: [line.strip() for line in value.splitlines() if line.strip()]
+                        for name, value in options.items()}
+    return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest() == HBB_PROFILE
+
+
 class TelemetryPending(TrialError):
     pass
 
 
-def snapshot(api, candidate=False):
+def snapshot(api, candidate=False, historical_ebb=False):
     keys = {name: ["mcu_version", "mcu_build_versions", "mcu_constants", "last_stats"]
             for name in MCUS}
     keys.update({name: ["run_current", "hold_current"] for name in DRIVERS})
@@ -216,8 +239,7 @@ def snapshot(api, candidate=False):
     keys.update({name: ["state"] for name in BUTTONS})
     keys.update({"print_stats": ["state"], "idle_timeout": ["state"],
                  "virtual_sdcard": ["is_active"], "toolhead": ["homed_axes"]})
-    if candidate:
-        keys["configfile"] = ["settings"]
+    keys["configfile"] = ["config", "settings"] if candidate else ["config"]
     status = rpc(api, "objects/query", {"objects": keys})["status"]
     issues, pending = [], []
     result = {"identity": {}, "comms": {}, "current": {}, "buttons": {}}
@@ -233,14 +255,15 @@ def snapshot(api, candidate=False):
         target = field(name, "target")
         if type(target) not in (int, float) or target != 0:
             issues.append(f"{name}: heater target is not confirmed zero")
+    if not audited_hbb(field("configfile", "config")):
+        issues.append("Effective HBB pins or callback templates differ from the audited profile")
     for name, action in zip(BUTTONS, BUTTON_ACTIONS):
         state = known(field(name, "state"), {"PRESSED", "RELEASED"})
         result["buttons"][name] = state
-        if state != "RELEASED":
-            issues.append(f"{name}: {state} (release action: {action})")
+        if state != "PRESSED":
+            issues.append(f"{name}: expected idle-high PRESSED, got {state} (low action: {action})")
     print("Controller button states:", json.dumps(result["buttons"], sort_keys=True), flush=True)
-    if any(value == "PRESSED" for value in result["buttons"].values()):
-        print("Leave controller buttons untouched: a release can dispatch an action.", flush=True)
+    print("Audited HBB idle is logical PRESSED. Keep the keys untouched.", flush=True)
     if (known(field("print_stats", "state"), {"standby", "complete", "cancelled", "error"})
             == "UNAVAILABLE" or known(field("idle_timeout", "state"), {"Ready", "Idle"})
             == "UNAVAILABLE" or field("virtual_sdcard", "is_active") is not False):
@@ -267,7 +290,7 @@ def snapshot(api, candidate=False):
         if len(values) != len(COUNTERS) or not all(type(v) is int and v >= 0 for v in values.values()):
             issues.append(f"{name}: controller counters are invalid or incomplete")
             continue
-        if values["bytes_invalid"]:
+        if values["bytes_invalid"] and not (historical_ebb and api == ORIG_SOCK and name == EBB36):
             issues.append(f"{name}: invalid communication bytes = {values['bytes_invalid']}")
         result["comms"][name] = values
     for name in DRIVERS:
@@ -287,13 +310,13 @@ def snapshot(api, candidate=False):
     return result
 
 
-def settled_snapshot(api, candidate=False):
+def settled_snapshot(api, candidate=False, historical_ebb=False):
     # Klippy may report ready before the first periodic MCU stats callback.
     # Retry only absent stats; any reported unsafe status stops immediately.
     deadline = time.monotonic() + 4
     while True:
         try:
-            return snapshot(api, candidate)
+            return snapshot(api, candidate, historical_ebb)
         except TelemetryPending as error:
             if time.monotonic() >= deadline:
                 raise
@@ -308,6 +331,9 @@ def compare(first, second, *, same_connection, currents=True):
             issues.append(f"{name}: MCU identity changed")
         before, after = first["comms"][name], second["comms"][name]
         if same_connection:
+            if after["bytes_invalid"] != before["bytes_invalid"]:
+                issues.append(f"{name}: invalid bytes changed from {before['bytes_invalid']} "
+                              f"to {after['bytes_invalid']}")
             if (after["bytes_retransmit"] != before["bytes_retransmit"]
                     or after["send_seq"] < before["send_seq"]
                     or after["receive_seq"] < before["receive_seq"]):
@@ -440,6 +466,51 @@ def fence_original():
     FENCE.touch(exist_ok=False)
 
 
+
+def ebb_log_summary():
+    # Recent log history may span sessions. Only live samples decide the gate.
+    field = re.compile(r"(?:^|\s)EBB36:\s+([^:]*?)(?=\s+[\w-]+:\s|$)")
+    count = re.compile(r"(?:^|\s)bytes_invalid=(\d+)(?:\s|$)")
+    try:
+        with ORIG_LOG.open("rb") as stream:
+            stream.seek(max(0, ORIG_LOG.stat().st_size - 512 * 1024))
+            lines = stream.read(512 * 1024).decode(errors="replace").splitlines()
+    except OSError:
+        print("EBB36 recent Klippy log: unavailable", flush=True)
+        return
+    samples = []
+    for line in lines:
+        if not line.startswith("Stats "):
+            continue
+        match = field.search(line)
+        if match:
+            value = count.search(match[1])
+            if value:
+                samples.append(int(value[1]))
+    changes = [pair for pair in zip(samples, samples[1:]) if pair[0] != pair[1]]
+    print("EBB36 recent log (may span sessions):",
+          json.dumps({"samples": len(samples), "first": samples[0] if samples else None,
+                      "last": samples[-1] if samples else None, "recent_changes": changes[-8:]}),
+          flush=True)
+
+
+def observe_original(original_pid):
+    ebb_log_summary()
+    first = settled_snapshot(ORIG_SOCK, False, True)
+    report_snapshot("Original initial sample:", first)
+    current = first
+    for _ in range(2):
+        time.sleep(5)
+        previous, current = current, snapshot(ORIG_SOCK, False, True)
+        report_snapshot("Original follow-up sample:", current)
+        compare(previous, current, same_connection=True)
+        require(current["comms"][EBB36]["receive_seq"] > previous["comms"][EBB36]["receive_seq"],
+                "EBB36 samples did not show fresh received traffic")
+    require(ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 3) == original_pid,
+            "Original PID changed during stationary observation")
+    print("PASS: EBB36 connected window showed zero new invalid bytes or retransmits.", flush=True)
+    return current
+
 def switch():
     require(not any(p.exists() for p in (DROPIN, FENCE, ARMED)), "An earlier trial fence exists")
     require(property_of(CANDIDATE, "LoadState") == "not-found" and not queued(CANDIDATE),
@@ -449,12 +520,7 @@ def switch():
     print("Reviewed staged manifest verified; checking original host status.", flush=True)
     original_pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
     check_moonraker(original_pid, 5)
-    baseline = settled_snapshot(ORIG_SOCK)
-    time.sleep(2)
-    original = snapshot(ORIG_SOCK)
-    report_snapshot("Original first sample:", baseline)
-    report_snapshot("Original second sample:", original)
-    compare(baseline, original, same_connection=True)
+    original = observe_original(original_pid)
     (STATE / "baseline").write_text(json.dumps(original))
     fence_original()
     systemctl("stop", ORIGINAL, deadline=35)
@@ -580,6 +646,11 @@ def start_supervisor(payload, attempt):
 
 def main():
     mode = sys.argv[1]
+    if mode == "observe":
+        pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
+        observe_original(pid)
+        print("Read-only observation finished. No services changed.", flush=True)
+        return
     require(os.geteuid() == 0, "The supervisor requires root")
     if mode == "submit":
         submit(sys.argv[2], sys.argv[3])

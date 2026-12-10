@@ -14,10 +14,21 @@ trap 'rm -rf -- "$work"' EXIT
 ssh_args=(-o StrictHostKeyChecking=yes -o ConnectTimeout=5 -o ServerAliveInterval=5
           -o ServerAliveCountMax=2 -o ControlMaster=auto -o ControlPersist=90
           -o "ControlPath=$work/ssh")
-read -r -p 'Type START STATIONARY TRIAL to authorize, or COLLECT to retrieve a prior result: ' action
+read -r -p 'Type OBSERVE for read-only checks, START STATIONARY TRIAL to authorize, or COLLECT for a prior result: ' action
 case "$action" in
+  OBSERVE)
+    printf 'Phase 3C read-only Artsy observation\nUTC: %s\n' "$(date -u +%FT%TZ)" >"$report"
+    printf -v remote 'exec /usr/bin/python3 -I -B - observe'
+    rc=0
+    ssh "${ssh_args[@]}" -T -- "$target" "$remote" <"$worker" 2>&1 | tee -a "$report" || rc=$?
+    printf 'Observation status: %s\nUpload this private report: %s\n' "$rc" "$report"
+    printf 'Observation status: %s\n' "$rc" >>"$report"
+    exit "$rc"
+    ;;
+
   'START STATIONARY TRIAL')
     printf '%s\n' 'Confirm Artsy is idle with heaters off, no controller buttons held, and the independent emergency stop attended.'
+    printf '%s\n' 'Confirm the reviewed BIGTREETECH HBB wiring is unchanged and no one will touch its keys.'
     printf '%s\n' 'The original service will be interrupted. Normal candidate startup can configure MCUs and write driver registers.'
     read -r -p 'Type I AM AT ARTSY AND APPROVE STARTUP to confirm: ' approval
     [[ $approval == 'I AM AT ARTSY AND APPROVE STARTUP' ]] || exit 1
