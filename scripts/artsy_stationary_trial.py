@@ -125,14 +125,20 @@ def require(condition, message):
 
 
 def command(*args, deadline=12, as_user=False):
+    operation = Path(args[0]).name
+    if operation == "git" and len(args) > 3 and args[1] == "-C":
+        operation = "git " + args[3]
     if as_user:
+        operation += " as biqu"
         args = ("/usr/sbin/runuser", "-u", "biqu", "--", *args)
     try:
         # Keep raw config, logs and process invocations out of the report.
         return subprocess.check_output(args, stderr=subprocess.DEVNULL,
                                        timeout=deadline, text=True).strip()
+    except subprocess.TimeoutExpired as error:
+        raise TrialError(f"{operation} timed out after {deadline}s") from error
     except (OSError, subprocess.SubprocessError) as error:
-        raise TrialError(f"{Path(args[0]).name} failed: {type(error).__name__}") from error
+        raise TrialError(f"{operation} failed: {type(error).__name__}") from error
 
 
 def systemctl(*args, deadline=12):
@@ -617,11 +623,16 @@ def check_manifest():
         raise TrialError("Reviewed staged manifest differs")
 
 
+def candidate_tracked_changes():
+    # Only the presence of a tracked change is needed. Avoid materializing diffs.
+    return command("/usr/bin/git", "-C", str(NEW_SRC), "diff", "--name-only",
+                   "--no-ext-diff", "HEAD", "--", ".", as_user=True, deadline=30)
+
+
 def check_inputs():
     require(command("/usr/bin/git", "-C", str(NEW_SRC), "rev-parse", "HEAD",
                     as_user=True) == REVISION, "Candidate Klipper revision changed")
-    require(not command("/usr/bin/git", "-C", str(NEW_SRC), "diff", "--binary", "HEAD",
-                        "--", ".", as_user=True), "Candidate tracked source changed")
+    require(not candidate_tracked_changes(), "Candidate tracked source changed")
     check_manifest()
     require(NEW_SOCK.parent.resolve() == NEW_SOCK.parent, "Candidate comms path is redirected")
     require(not any((STAGED / "gcodes").iterdir()), "Candidate virtual SD is not empty")
@@ -756,14 +767,12 @@ def restore_observer_source():
     receipt = STATE / "observer-patch-armed"
     if not receipt.exists():
         return
-    tracked_diff = command("/usr/bin/git", "-C", str(NEW_SRC), "diff", "--binary", "HEAD",
-                           as_user=True)
+    tracked_diff = candidate_tracked_changes()
     if tracked_diff:
         check_core_hashes()
         command("/usr/bin/git", "-C", str(NEW_SRC), "apply", "--reverse",
                 str(STATE / "legacy.patch"), as_user=True)
-        require(not command("/usr/bin/git", "-C", str(NEW_SRC), "diff", "--binary", "HEAD",
-                            as_user=True), "Candidate source rollback differs from the reviewed base")
+        require(not candidate_tracked_changes(), "Candidate source rollback differs from the reviewed base")
     receipt.unlink()
 
 
@@ -793,6 +802,7 @@ def switch(phase4a=False):
     require(property_of(CANDIDATE, "LoadState") == "not-found" and not queued(CANDIDATE),
             "Candidate unit already exists")
     require(not property_of(ORIGINAL, "DropInPaths"), "Original service drop-ins changed")
+    print("Preflight: checking the staged Klipper revision, source and manifest.", flush=True)
     check_inputs()
     launcher = ["-I", "-B", str(phase4a_launcher())] if phase4a else []
     print("Reviewed staged manifest verified; checking original host status.", flush=True)

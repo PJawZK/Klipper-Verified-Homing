@@ -15,6 +15,26 @@ trial = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(trial)
 
 
+class StagedSourceScanTest(unittest.TestCase):
+    def test_timeout_identifies_git_operation_without_private_paths(self):
+        expired = trial.subprocess.TimeoutExpired(["private-path"], 30)
+        with (patch.object(trial.subprocess, "check_output", side_effect=expired) as invoke,
+              self.assertRaisesRegex(trial.TrialError, "^git diff as biqu timed out after 30s$")):
+            trial.candidate_tracked_changes()
+        args = invoke.call_args.args[0]
+        self.assertIn("--name-only", args)
+        self.assertIn("--no-ext-diff", args)
+        self.assertEqual(invoke.call_args.kwargs["timeout"], 30)
+
+    def test_reported_tracked_change_stops_preflight(self):
+        with (patch.object(trial, "command", return_value=trial.REVISION),
+              patch.object(trial, "candidate_tracked_changes", return_value="klippy/toolhead.py"),
+              patch.object(trial, "check_manifest") as manifest,
+              self.assertRaisesRegex(trial.TrialError, "Candidate tracked source changed")):
+            trial.check_inputs()
+        manifest.assert_not_called()
+
+
 class StationaryTrialTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()

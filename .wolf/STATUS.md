@@ -8,6 +8,8 @@ _Updated 2026-12-10_
 
 ## Context
 
+- The next retry stopped in preflight before service changes, with an unprivileged command timeout and no motion. The follow-up improves operation reporting and bounds a cheaper staged Git scan separately.
+
 - The 17:49 UTC read-only verification confirmed a new host boot, original Klippy ready alone, Moonraker connected, candidate and supervisor inactive, and both runtime fences absent. Recovery did not validate the experimental seek.
 
 - The owner observed positive-Y motion that stopped short. The candidate log shows the driver enable callback entering lookahead flush during a native drip move, followed by a stepcompress invalid sequence and shutdown. Counter provenance changed, trigger and halt counters were unavailable, and MCU stop and UART restoration were unconfirmed. The candidate stopped and the report ended with the original host inactive and fenced. The logged requested position is not physical travel. Keep the 119.25 mm ceiling unchanged pending recovery and fault review.
