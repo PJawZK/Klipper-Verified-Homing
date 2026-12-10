@@ -11,3 +11,4 @@
 - 2026-12-09: Keep synchronizer cleanup independently reviewable. The proposed operator interface observes one endpoint and leaves the axis invalidated, with file-output admission retained.
 - 2026-12-09: Keep KVH_OBSERVE_ENDPOINT file-output-only and leave the observed axis unhomed. Test live-worthy transport behavior separately from the owner hardware procedure.
 - 2026-12-10: Share the native cleanup deadline across participants and reserve time for TMC2209 restoration. Keep verification limited to file output until owner-reviewed transport and physical gates pass.
+- 2026-12-10: Use passive artifacts and existing diagnostics first. Keep stationary fault injection, reconnect and hardware motion separately authorized.

@@ -14,3 +14,4 @@
 
 - Inventory fingerprints must account for ignored addon links and distinguish incomplete trees. See docs/PHASE_2G_ARTSY_INVENTORY.md.
 - TMC2209 homing UART uses a separate deadline and verifies GCONF's affected bits after IFCNT. Write-only threshold fields cannot claim readback. See docs/PHASE_2G_TRANSPORT.md.
+- A deployed MCU dictionary needs provenance beyond the boot log's version and command count. Direct trsync stop replies use the zero clock marker. See docs/PHASE_3A_ARTSY_STATIONARY.md.

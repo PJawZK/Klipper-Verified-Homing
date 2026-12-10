@@ -1,5 +1,6 @@
 """Run Klippy transport methods against injected hardware-free boundaries."""
 
+import inspect
 import sys
 import unittest
 from unittest.mock import Mock, patch
@@ -257,6 +258,33 @@ class HomingUARTTests(unittest.TestCase):
             query.get_response_once(b"x", None, 12.)
         reactor.async_complete.assert_not_called()
         self.assertEqual(transport.connection_epoch, 1)
+
+    @unittest.skipUnless(
+        hasattr(serialhdl.SerialRetryCommand, "get_response_once")
+        and "accept" in inspect.signature(serialhdl.SerialRetryCommand.get_response_once).parameters,
+        "pre-stop-response pin",
+    )
+    def test_stop_query_ignores_unsolicited_inactive_state(self):
+        transport = Mock(connection_epoch=0)
+        reactor = transport.get_reactor.return_value
+        reactor.monotonic.return_value = 10.
+        query = serialhdl.SerialRetryCommand(transport, "trsync_state", 2)
+        direct = {"#sent_time": 10.1, "#receive_time": 10.4,
+                  "clock": 0, "can_trigger": False, "trigger_reason": 1}
+
+        def reply(*args):
+            receive = transport.register_response.call_args.args[0]
+            receive(dict(direct, clock=1234))
+            reactor.async_complete.assert_not_called()
+            receive(direct)
+
+        transport.raw_send_wait_ack.side_effect = reply
+        completion = reactor.completion.return_value
+        reactor.async_complete.side_effect = lambda target, response: setattr(
+            target.wait, "return_value", response)
+        self.assertEqual(query.get_response_once(
+            b"x", None, 12., accept=lambda state: state["clock"] == 0), direct)
+        reactor.async_complete.assert_called_once_with(completion, direct)
 
     def test_aggregate_deadline_is_shared_without_starving_later_stops(self):
         dispatch = mcu.TriggerDispatch.__new__(mcu.TriggerDispatch)
