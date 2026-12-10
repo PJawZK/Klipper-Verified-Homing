@@ -170,3 +170,14 @@ jobs:
         run: |
           python -B scripts/artsy_protocol.py "$RUNNER_TEMP/kvh-mcu/klipper.dict" \
             --role sync --role endstop --role stepper --role enable --role uart
+      - name: Native Phase 4A observation-only and ordinary homing regressions
+        if: ${{ matrix.artsy_protocol }}
+        run: |
+          git -C klipper-pin apply "$GITHUB_WORKSPACE/patches/artsy-phase4a-legacy.patch"
+          python -B tests/native/test_transport.py klipper-pin -v
+          dictionary="$RUNNER_TEMP/kvh-mcu/klipper.dict"
+          timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-observation-only --readiness
+          timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-observer-wrapper --readiness
+          timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-observer-no-trigger --readiness
+          timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-development-session --readiness
+          timeout 60 python -B tests/native/run_host.py klipper-pin "$dictionary" --expect-cleanup

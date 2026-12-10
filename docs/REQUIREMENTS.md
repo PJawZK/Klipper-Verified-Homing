@@ -1,5 +1,7 @@
 # Requirements
 
+The primary product is autonomous bidirectional homing without manual printhead repositioning. Verification, diagnostics and deployment infrastructure support that outcome.
+
 ## Core scope
 - Optional standalone Python extra, initially CoreXY and TMC2209 sensorless XY; normal Z and disabled-mode homing unchanged.
 - Start in configured homing direction where safe; capture trigger reference; retract/settle; search opposite direction with existing homing primitives; compare commanded trigger-to-trigger travel against position_max minus position_min when these represent mechanical contacts.

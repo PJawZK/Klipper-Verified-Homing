@@ -1,0 +1,1269 @@
+"""Owner-authorized stationary Artsy trial. Run under the systemd supervisor only."""
+
+import base64
+import errno
+from configparser import RawConfigParser
+import fcntl
+import glob
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import pwd
+import re
+import select
+import socket
+import stat
+import subprocess
+import sys
+import time
+import urllib.request
+
+STATE = Path("/run/kvh-artsy-phase3c")
+DROPIN = Path("/run/systemd/system/klipper.service.d/90-kvh-phase3c.conf")
+FENCE = STATE / "fence"
+ARMED = STATE / "rollback-armed"
+ORIGINAL = "klipper.service"
+CANDIDATE = "kvh-artsy-stationary-candidate.service"
+SUPERVISOR = "kvh-artsy-stationary-trial.service"
+HOME = Path("/home/biqu")
+STAGED = HOME / "KVH-Preparation/Phase-3B2/candidate"
+ORIG_SRC = HOME / "klipper"
+ORIG_PY = HOME / "klippy-env/bin/python"
+ORIG_CFG = HOME / "printer_data/config/printer.cfg"
+ORIG_SOCK = HOME / "printer_data/comms/klippy.sock"
+NEW_SRC = STAGED / "klipper"
+NEW_PY = STAGED / "venv/bin/python"
+NEW_CFG = STAGED / "config/printer.cfg"
+NEW_SOCK = STAGED / "comms/klippy.sock"
+NEW_PTY = STAGED / "comms/klippy.serial"
+MCUS = ("mcu", "mcu CB1", "mcu EBB36", "mcu HBB")
+DRIVERS = ("tmc2209 stepper_x", "tmc2209 stepper_y")
+HEATERS = ("extruder", "heater_bed")
+BUTTONS = tuple(f"gcode_button key{number}" for number in range(1, 8))
+BASE_CURRENT = 1.3054279037290106
+REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
+# Exact patched files from patches/artsy-phase4a-legacy.patch.
+PHASE4A_CORE = {
+    "klippy/toolhead.py": "f7e3a60e59a09ecd624a11a3129cf58d6c9462d966f325661b095c3e53112f92",
+    "klippy/extras/homing.py": "4a404c828014418d7b3788f33314f86d49f7636153d17876915554da5a59c2ee",
+    "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
+    "klippy/extras/tmc.py": "7e0b3a9dff6d395accf7ebb95f64cc2ab03e7240e2f35c247d2e8c1d87e1d419",
+    "klippy/extras/tmc_uart.py": "c7d10d1fae27712a66c96110fad9da200ada44db2b0590b9c26b2234964534f1",
+}
+# Populated by the independently reviewed owner launcher, never by stationary mode.
+PHASE4A_PAYLOAD = None
+# Accepted Phase 3B.2 export manifest. Fingerprints only.
+INPUTS = {
+    'addons/shaketune/__init__.py':
+        '2b0eef11cc0d4e8ca31bc83790aea55ffc6f0be75f3015d01c4c91757919f2f2',
+    'addons/shaketune/commands/__init__.py':
+        '9900116ed853b99746b82f26fd27456007f87ab9d544378eda2943084a4be1c7',
+    'addons/shaketune/commands/accelerometer.py':
+        'b64374e4c53152b09657a715313feca809f92c44fbb4a587debce71e91221f4d',
+    'addons/shaketune/commands/axes_map_calibration.py':
+        'eaf18daea9734f1577a01da732206175e52049d69257601a7157a786209cd1ea',
+    'addons/shaketune/commands/axes_shaper_calibration.py':
+        'c786024f01a9ab49abd9603764ee9166b76535d3f345bfccd43f1747c5e28286',
+    'addons/shaketune/commands/compare_belts_responses.py':
+        '68424943001101ded2f3e6be1248dfd6939135a50078f23983c18d6121ad0b2f',
+    'addons/shaketune/commands/create_vibrations_profile.py':
+        '6ac8950967bb30e6de30649b83743b7c8ffb65113517a3e36b6870f57d18328c',
+    'addons/shaketune/commands/excitate_axis_at_freq.py':
+        '64cc16030f966ff59fc7852b3b8f3232d4c7d1d0bbd7a4c55fc5a9f62efe5901',
+    'addons/shaketune/dummy_macros.cfg':
+        '0062b631469367642efa57c72355019f54ea613759d5f99add51af3bc659c74f',
+    'addons/shaketune/graph_creators/__init__.py':
+        '3729d4c32045f0572b82e6a51a0b5100a837db04ec0373241b3f12e820c9f873',
+    'addons/shaketune/graph_creators/axes_map_graph_creator.py':
+        'dc5a298a9f23bc35a479a17f14584fa974d34be84625e9be46934447ec920541',
+    'addons/shaketune/graph_creators/belts_graph_creator.py':
+        '59f0c20535542cc1997ffc86ddac473c615a77c3b6dc930d007dacc30219fba5',
+    'addons/shaketune/graph_creators/graph_creator.py':
+        '75b2b66ee788fc2eb71097a9c629e02af333989d5951448511962e3310b152fc',
+    'addons/shaketune/graph_creators/klippain.png':
+        '62926dea6d047308c35def3f9beef3836e60bf697d52998bee61ac83285c4e9e',
+    'addons/shaketune/graph_creators/shaper_graph_creator.py':
+        '150ccc1f1e8bb374c46620c225fe9d02d2b79e7f274c419fddae453a5907f334',
+    'addons/shaketune/graph_creators/static_graph_creator.py':
+        'aa3b1d8e89049b8c9341cdf4872a912b3ffad0af5e74cc15fe52e0a7e45374d2',
+    'addons/shaketune/graph_creators/vibrations_graph_creator.py':
+        '01e6963efea3cb825f40a83c15abab77dbd73e34d10092f641dfdcdfceeec613',
+    'addons/shaketune/helpers/__init__.py':
+        '01278e9cd7109c010e02f953a8dfac6c76bb3f9b91f1a0e3cb0dd01571fe6da7',
+    'addons/shaketune/helpers/common_func.py':
+        'd304b7ea0bb26483d54a774ac955746720ab4edac008cbc04c134dd4774c5da7',
+    'addons/shaketune/helpers/console_output.py':
+        '0ed9bb3fbee6861d2d972f126c10987d63103059bf0915ed952a0edf5b1540f9',
+    'addons/shaketune/helpers/motors_config_parser.py':
+        'a3071a14096788826caf53b2f08d3430cd5737fb6a276a33cd7b3a9baa0ab22b',
+    'addons/shaketune/helpers/resonance_test.py':
+        'd29fde0ff9d708d60ee119265fb2021b3875e0cf2aeabeda18752b5fdfaa00fe',
+    'addons/shaketune/shaketune.py':
+        'e9570d523485c0944cdb2f089b442b966e6885462f7eb7fab0ecc276fa1c088d',
+    'addons/shaketune/shaketune_config.py':
+        'ae796992af656ddcae65eab3018702291d08a9a2954b12a24c11dec1bee0b803',
+    'addons/shaketune/shaketune_process.py':
+        '6649ed67cc0617f1a6a2ef3a3aec202fe864c1e333559e6eabc6afd13e3fdbc7',
+    'config/Macros/macros_artsy.cfg':
+        '39c99bcfa897ff518e370663fc3ad530eb291120d06b42278e1abfc202ef6d7a',
+    'config/Macros/mainsail.cfg':
+        'af6ab6b10e1e6d8c5ff4bdea84754a07682b309bc88829b58d8156c2e558db65',
+    'config/printer.cfg':
+        'f5fbfd5c194608a5ef7388783a6c55adb14f6843dec0371494da78277e933db8',
+    'klipper/klippy/extras/BDsensor.py':
+        '6e5f53975d51f0c6d774fe641104932c522066a9e2c7a0bfc7faf2816e95033e',
+}
+
+
+class TrialError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise TrialError(message)
+
+
+def command(*args, deadline=12, as_user=False):
+    operation = Path(args[0]).name
+    if operation == "git" and len(args) > 3 and args[1] == "-C":
+        operation = "git " + args[3]
+    if as_user:
+        operation += " as biqu"
+        args = ("/usr/sbin/runuser", "-u", "biqu", "--", *args)
+    try:
+        # Keep raw config, logs and process invocations out of the report.
+        return subprocess.check_output(args, stderr=subprocess.DEVNULL,
+                                       timeout=deadline, text=True).strip()
+    except subprocess.TimeoutExpired as error:
+        raise TrialError(f"{operation} timed out after {deadline}s") from error
+    except (OSError, subprocess.SubprocessError) as error:
+        raise TrialError(f"{operation} failed: {type(error).__name__}") from error
+
+
+def systemctl(*args, deadline=12):
+    return command("/usr/bin/systemctl", *args, deadline=deadline)
+
+
+def property_of(unit, name):
+    return systemctl("show", "-p", name, "--value", unit)
+
+
+def klippy_processes():
+    matches = set()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            args = (entry / "cmdline").read_bytes().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        if any(arg.rsplit(b"/", 1)[-1] == b"klippy.py" for arg in args[1:]):
+            matches.add(int(entry.name))
+    return matches
+
+
+def queued(unit):
+    return any(unit in row.split() for row in
+               systemctl("list-jobs", "--no-legend", "--plain", "--no-pager").splitlines())
+
+
+def stopped(unit):
+    return (property_of(unit, "ActiveState") in {"inactive", "failed"}
+            and property_of(unit, "MainPID") == "0" and not queued(unit))
+
+
+class RPCPending(TrialError):
+    pass
+
+
+def rpc_host(path):
+    return "original" if path == ORIG_SOCK else "candidate"
+
+
+def rpc(path, method, params=None, *, timeout=1.5):
+    return rpc_once(path, method, params, timeout=timeout)
+
+
+def rpc_once(path, method, params=None, *, timeout=1.5):
+    began = time.monotonic()
+    deadline = began + timeout
+    operation = "socket"
+
+    def context(number):
+        label = "none" if number is None else f"{number}/{errno.errorcode.get(number, 'UNKNOWN')}"
+        return (f"{rpc_host(path)} Klippy {method} {operation} errno={label} "
+                f"rpc_elapsed={time.monotonic() - began:.2f}s")
+
+    try:
+        with socket.socket(socket.AF_UNIX) as connection:
+            def remaining(next_operation):
+                nonlocal operation
+                operation = next_operation
+                budget = deadline - time.monotonic()
+                if budget <= 0:
+                    raise socket.timeout("Klippy request deadline expired")
+                connection.settimeout(budget)
+
+            remaining("connect")
+            connection.connect(str(path))
+            remaining("send")
+            connection.sendall(json.dumps({"id": 1, "method": method,
+                                           "params": params or {}}).encode() + b"\x03")
+            buf = bytearray()
+            while b"\x03" not in buf:
+                remaining("receive")
+                chunk = connection.recv(65536)
+                if not chunk:
+                    raise RPCPending(f"{context(None)} peer closed before reply")
+                require(len(buf) + len(chunk) < 2_000_000, "Oversized Klippy reply")
+                buf.extend(chunk)
+    except OSError as error:
+        transient = {
+            "connect": {errno.ENOENT, errno.ECONNREFUSED, errno.EAGAIN,
+                        errno.EINTR, errno.EINPROGRESS, errno.EALREADY, errno.ECONNRESET,
+                        errno.ETIMEDOUT},
+            "send": {errno.EAGAIN, errno.EINTR, errno.EPIPE, errno.ECONNRESET, errno.ETIMEDOUT},
+            "receive": {errno.EAGAIN, errno.EINTR, errno.ECONNRESET, errno.ETIMEDOUT},
+        }
+        pending = isinstance(error, socket.timeout) or error.errno in transient.get(operation, set())
+        error_type = RPCPending if pending else TrialError
+        raise error_type(f"{context(error.errno)} {type(error).__name__}") from error
+    operation = "decode"
+    try:
+        reply = json.loads(buf.partition(b"\x03")[0])
+    except (ValueError, UnicodeError) as error:
+        raise TrialError(f"{context(None)} malformed Klippy reply") from error
+    require(isinstance(reply, dict) and reply.get("id") == 1 and "result" in reply,
+            f"{context(None)} Klippy query failed")
+    return reply["result"]
+
+
+def read_startup_tail(path):
+    # Read from the Klippy account, including when the supervisor runs as root.
+    reader = r"""
+import sys
+with open(sys.argv[1], "rb") as stream:
+    length = stream.seek(0, 2)
+    stream.seek(max(0, length - 262144))
+    print(stream.read(262144).decode("utf-8", errors="replace"), end="")
+"""
+    try:
+        if os.geteuid() == 0:
+            return command("/usr/bin/python3", "-I", "-B", "-c", reader, str(path),
+                           as_user=True, deadline=2)
+        return command("/usr/bin/python3", "-I", "-B", "-c", reader, str(path), deadline=2)
+    except TrialError:
+        return ""
+
+
+def startup_progress(text, since=None):
+    if since is not None:
+        starts = list(re.finditer(r"^Start printer at .* \((\d+\.\d+) [\d.]+\)$", text, re.M))
+        if not starts or float(starts[-1][1]) < since - 0.1:
+            return "waiting for current Klippy log", False, None
+        text = text[starts[-1].start():]
+    loaded, configured = set(), set()
+    milestone = "waiting for Klippy log"
+    in_config = False
+    for line in text.splitlines():
+        if line.startswith("===== Config file ====="):
+            milestone = "reading configuration"
+            in_config = True
+        elif in_config and line == "=======================":
+            in_config = False
+            milestone = "configuration dumped; loading modules"
+        elif not in_config:
+            if line.startswith(("Config error", "Protocol error", "MCU error during connect",
+                                "Unhandled exception during", "Transition to shutdown state:",
+                                "Traceback (most recent call last):")):
+                return milestone, False, line
+            if line.startswith(("Starting Klippy", "Start printer at")):
+                milestone = "Klippy process starting"
+            if line.startswith("mcu ") and "Starting " in line and " connect" in line:
+                milestone = "connecting to MCUs"
+            match = re.match(r"^(Loaded|Configured) MCU '([^']+)'", line)
+            if match:
+                (loaded if match[1] == "Loaded" else configured).add(match[2])
+                milestone = f"MCUs identified={len(loaded)}/4 configured={len(configured)}/4"
+    required = {"mcu", "CB1", "EBB36", "HBB"}
+    return milestone, required <= configured, None
+
+
+def ready(unit, src, python, config, api, seconds, *, log=None, since=None, began=None):
+    began = time.monotonic() if began is None else began
+    end = began + seconds
+    last = "no process reported"
+    milestone = "API readiness"
+    while time.monotonic() < end:
+        pid = int(property_of(unit, "MainPID"))
+        state = property_of(unit, "ActiveState") if not pid else "running"
+        if log is not None:
+            current, poll_api, error = startup_progress(read_startup_tail(log), since)
+            elapsed = time.monotonic() - began
+            if current != milestone:
+                print(f"{unit}: startup_elapsed={elapsed:.2f}s {current}", flush=True)
+            milestone = current
+            require(error is None, f"{unit}: startup_elapsed={elapsed:.2f}s {current}: {error}")
+            if not poll_api:
+                last = "waiting for MCU configuration before polling the API"
+        else:
+            poll_api = True
+        if not pid and state in {"failed", "inactive"}:
+            last = f"unit {state}"
+            break
+        budget = end - time.monotonic()
+        if pid and poll_api and budget > 0:
+            try:
+                # A single longer in-flight startup probe limits queued
+                # connections while Klippy is finishing its callbacks.
+                info = (rpc(api, "info", timeout=min(4, budget)) if log is not None
+                        else rpc(api, "info"))
+            except TrialError as error:
+                message = (f"{unit}: startup_elapsed={time.monotonic() - began:.2f}s "
+                           f"{milestone}; {error}")
+                if not isinstance(error, RPCPending):
+                    raise TrialError(message) from error
+                last = str(error)
+                print(message, flush=True)
+            else:
+                require(info["process_id"] == pid
+                        and info["klipper_path"] == str(src)
+                        and info["python_path"] == str(python)
+                        and info["config_file"] == str(config), "Unexpected Klippy identity")
+                require(info["state"] in {"startup", "ready"},
+                        f"{unit}: startup_elapsed={time.monotonic() - began:.2f}s "
+                        f"{milestone}; Klippy state={info['state']}")
+                last = "Klippy reported startup"
+                if info["state"] == "ready":
+                    require(klippy_processes() == {pid}, "Klippy process exclusivity failed")
+                    return pid
+        time.sleep(min(1.0, max(0, end - time.monotonic())))
+    raise TrialError(f"{unit}: readiness ended at {time.monotonic() - began:.2f}s "
+                     f"({milestone}; {last})")
+
+
+BUTTON_ACTIONS = (
+    "emergency stop", "firmware restart", "home Z", "home axes",
+    "disable motors", "heat extruder", "heat bed",
+)
+COUNTERS = ("bytes_invalid", "bytes_retransmit", "ready_bytes", "upcoming_bytes",
+            "send_seq", "receive_seq")
+
+
+# Manufacturer HBB V1.0 is active-low. These exact Artsy inputs omit inversion
+# and put actions on logical release, so a physically idle key reports PRESSED.
+HBB_PROFILE = "039bc02c1fdc7057c386b755a9f86afc60684f72db6b332b0806acce2781c6f9"
+EBB36 = "mcu EBB36"
+ORIG_LOG = HOME / "printer_data/logs/klippy.log"
+
+
+def audited_hbb(config):
+    if not isinstance(config, dict):
+        return False
+    sections = {key: value for key, value in config.items() if key.startswith("gcode_button ")}
+    if set(sections) != set(BUTTONS) or not all(isinstance(value, dict) for value in sections.values()):
+        return False
+    profile = {}
+    for key, options in sections.items():
+        if not all(isinstance(value, str) for value in options.values()):
+            return False
+        profile[key] = {name: [line.strip() for line in value.splitlines() if line.strip()]
+                        for name, value in options.items()}
+    return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest() == HBB_PROFILE
+
+
+class TelemetryPending(TrialError):
+    pass
+
+
+def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False):
+    keys = {name: ["mcu_version", "mcu_build_versions", "mcu_constants", "last_stats"]
+            for name in MCUS}
+    keys.update({name: ["run_current", "hold_current"] for name in DRIVERS})
+    keys.update({name: ["target"] for name in HEATERS})
+    keys.update({name: ["state"] for name in BUTTONS})
+    keys.update({"print_stats": ["state"], "idle_timeout": ["state"],
+                 "virtual_sdcard": ["is_active"], "toolhead": ["homed_axes"]})
+    keys["configfile"] = ["config", "settings"] if candidate else ["config"]
+    status = rpc(api, "objects/query", {"objects": keys})["status"]
+    issues, pending = [], []
+    result = {"identity": {}, "comms": {}, "current": {}, "buttons": {}}
+
+    def field(name, key):
+        item = status.get(name)
+        return item.get(key) if isinstance(item, dict) else None
+
+    def known(value, choices):
+        return value if isinstance(value, str) and value in choices else "UNAVAILABLE"
+
+    for name in HEATERS:
+        target = field(name, "target")
+        if type(target) not in (int, float) or target != 0:
+            issues.append(f"{name}: heater target is not confirmed zero")
+    if not audited_hbb(field("configfile", "config")):
+        issues.append("Effective HBB pins or callback templates differ from the audited profile")
+    result["buttons"] = {name: known(field(name, "state"), {"PRESSED", "RELEASED"})
+                         for name in BUTTONS}
+    new_host = ((fresh_rollback and api == ORIG_SOCK and not candidate)
+                or (fresh_observer and api != ORIG_SOCK and candidate))
+    hbb_pending = new_host and set(result["buttons"].values()) == {"RELEASED"}
+    for name, action in zip(BUTTONS, BUTTON_ACTIONS):
+        state = result["buttons"][name]
+        if state != "PRESSED" and not hbb_pending:
+            issues.append(f"{name}: expected idle-high PRESSED, got {state} (low action: {action})")
+    print("Controller button states:", json.dumps(result["buttons"], sort_keys=True), flush=True)
+    print("Audited HBB idle is logical PRESSED. Keep the keys untouched.", flush=True)
+    if (known(field("print_stats", "state"), {"standby", "complete", "cancelled", "error"})
+            == "UNAVAILABLE" or known(field("idle_timeout", "state"), {"Ready", "Idle"})
+            == "UNAVAILABLE" or field("virtual_sdcard", "is_active") is not False):
+        issues.append("Printer idle state is not confirmed")
+    if candidate:
+        if field("toolhead", "homed_axes") != "":
+            issues.append("Candidate unhomed state is not confirmed")
+        settings = field("configfile", "settings")
+        if not isinstance(settings, dict) or not {"bdsensor", "shaketune"} <= {
+                key.lower() for key in settings}:
+            issues.append("Required candidate add-ons are missing")
+    for name in MCUS:
+        version = field(name, "mcu_version")
+        build = field(name, "mcu_build_versions")
+        constants = field(name, "mcu_constants")
+        if not version or build is None or not isinstance(constants, dict) or not constants.get("MCU"):
+            issues.append(f"{name}: controller identity is missing")
+        result["identity"][name] = [version, build, constants]
+        stats = field(name, "last_stats")
+        if stats is None or stats == {}:
+            pending.append(name)
+            continue
+        values = {key: stats.get(key) for key in COUNTERS} if isinstance(stats, dict) else {}
+        if len(values) != len(COUNTERS) or not all(type(v) is int and v >= 0 for v in values.values()):
+            issues.append(f"{name}: controller counters are invalid or incomplete")
+            continue
+        historical = api == ORIG_SOCK and not candidate and not fresh_rollback and (
+            (historical_ebb and name == EBB36) or (historical_primary and name == "mcu"))
+        if values["bytes_invalid"] and not historical:
+            issues.append(f"{name}: invalid communication bytes = {values['bytes_invalid']}")
+        result["comms"][name] = values
+    for name in DRIVERS:
+        values = [field(name, "run_current"), field(name, "hold_current")]
+        result["current"][name] = values
+        if not all(type(value) in (int, float) and math.isclose(value, BASE_CURRENT, rel_tol=0,
+                                                               abs_tol=0.001) for value in values):
+            issues.append(f"{name}: runtime current is outside the reviewed baseline or unavailable")
+    if issues:
+        for issue in issues:
+            print("Stationary gate:", issue, flush=True)
+        if pending:
+            print("MCU statistics still pending:", ", ".join(pending), flush=True)
+        raise TrialError("Stationary status checks failed")
+    if hbb_pending:
+        raise TelemetryPending("Fresh host HBB states still match the initialization default")
+    if pending:
+        raise TelemetryPending("MCU statistics still pending: " + ", ".join(pending))
+    return result
+
+
+def settled_snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False):
+    # Klippy may report ready before the first periodic MCU stats callback.
+    # Retry absent stats or a socket timeout; a reported unsafe status stops immediately.
+    deadline = time.monotonic() + 4
+    while True:
+        try:
+            if fresh_rollback or fresh_observer or historical_primary:
+                return snapshot(api, candidate, historical_ebb, fresh_rollback=fresh_rollback,
+                                fresh_observer=fresh_observer, historical_primary=historical_primary)
+            return snapshot(api, candidate, historical_ebb)
+        except (TelemetryPending, RPCPending) as error:
+            if time.monotonic() >= deadline:
+                raise
+            print(str(error), flush=True)
+            time.sleep(0.5)
+
+
+def compare(first, second, *, same_connection, defer_ready=False):
+    issues = []
+    ready_queues = set()
+    for name in MCUS:
+        if first["identity"][name] != second["identity"][name]:
+            issues.append(f"{name}: MCU identity changed")
+        before, after = first["comms"][name], second["comms"][name]
+        if same_connection:
+            if after["bytes_invalid"] != before["bytes_invalid"]:
+                issues.append(f"{name}: invalid bytes changed from {before['bytes_invalid']} "
+                              f"to {after['bytes_invalid']}")
+            if (after["bytes_retransmit"] != before["bytes_retransmit"]
+                    or after["send_seq"] < before["send_seq"]
+                    or after["receive_seq"] < before["receive_seq"]):
+                issues.append(f"{name}: communication counters changed unexpectedly")
+            if before["upcoming_bytes"] and after["upcoming_bytes"]:
+                issues.append(f"{name}: persistent upcoming_bytes send backlog")
+            if before["ready_bytes"] and after["ready_bytes"]:
+                ready_queues.add(name)
+                if not defer_ready:
+                    issues.append(f"{name}: persistent ready_bytes send backlog")
+            if all(sample["send_seq"] != sample["receive_seq"] for sample in (before, after)):
+                issues.append(f"{name}: persistent unacknowledged controller messages")
+    for name in DRIVERS:
+        if not all(math.isclose(left, right, rel_tol=0, abs_tol=0.001)
+                   for left, right in zip(first["current"][name], second["current"][name])):
+            issues.append(f"{name}: XY runtime current changed")
+    if issues:
+        for issue in issues:
+            print("Stationary comparison:", issue, flush=True)
+        raise TrialError("Stationary comparison failed: " + "; ".join(issues))
+
+    return ready_queues
+
+
+def verify_stationary_pair(first, second, api, *, candidate=False, historical_ebb=False,
+                           historical_primary=False):
+    pending = compare(first, second, same_connection=True, defer_ready=True)
+    if not pending:
+        return second
+    print("Ready queue occupied in adjacent samples; checking for drain:", ", ".join(sorted(pending)),
+          flush=True)
+    anchor = second
+    for delay in (0.6, 0.9, 1.3, 1.7):
+        time.sleep(delay)
+        previous = second
+        options = {"historical_primary": True} if historical_primary else {}
+        second = snapshot(api, candidate, historical_ebb, **options)
+        report_snapshot("Queue drain sample:", second)
+        pending.update(compare(previous, second, same_connection=True, defer_ready=True))
+        require(all(second["comms"][name]["ready_bytes"]
+                    <= max(anchor["comms"][name]["ready_bytes"], previous["comms"][name]["ready_bytes"])
+                    for name in pending), "Ready queue grew during the drain check")
+        if all(second["comms"][name]["ready_bytes"] == 0
+               and second["comms"][name]["send_seq"] == second["comms"][name]["receive_seq"]
+               and second["comms"][name]["receive_seq"] > anchor["comms"][name]["receive_seq"]
+               for name in pending):
+            print("PASS: ready queue drain observed with fresh acknowledged traffic.", flush=True)
+            return second
+    raise TrialError("Ready queue drain was not observed within the budget: " + ", ".join(sorted(pending)))
+
+
+def report_snapshot(label, data):
+    print(label, json.dumps({"comms": data["comms"], "xy_run_hold_amps": data["current"]},
+                            sort_keys=True), flush=True)
+
+
+def check_moonraker(original_pid, seconds):
+    end = time.monotonic() + seconds
+    http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    while time.monotonic() < end:
+        try:
+            with http.open("http://127.0.0.1:7125/server/info", timeout=1.5) as reply:
+                server = json.load(reply)["result"]
+            with http.open("http://127.0.0.1:7125/printer/info", timeout=1.5) as reply:
+                printer = json.load(reply)["result"]
+            if (server["klippy_connected"] and server["klippy_state"] == "ready"
+                    and printer["process_id"] == original_pid
+                    and printer["config_file"] == str(ORIG_CFG)):
+                return
+        except OSError:
+            pass
+        time.sleep(0.5)
+    raise TrialError("Moonraker original-host reconnection was not confirmed")
+
+
+def check_manifest():
+    config = STAGED / "config"
+    shake = STAGED / "addons/shaketune"
+    actual = {}
+    issues = []
+
+    def collect(path, boundary):
+        name = path.relative_to(STAGED).as_posix()
+        require(path.is_relative_to(boundary) and path.resolve().is_relative_to(boundary),
+                f"Input outside staged subtree: {name}")
+        if not path.is_file():
+            issues.append(f"Required file missing or nonregular: {name}")
+            return None
+        data = path.read_bytes()
+        actual[name] = hashlib.sha256(data).hexdigest()
+        return data
+
+    def includes(path, active):
+        path = Path(os.path.abspath(path))
+        require(path.is_relative_to(config), "Include outside staged config")
+        require(path not in active, f"Recursive config include: {path.relative_to(STAGED)}")
+        data = collect(path, config)
+        if data is None:
+            return
+        for line in data.decode().split("\n"):
+            section = RawConfigParser.SECTCRE.match(line.split("#", 1)[0])
+            if not section or not section["header"].startswith("include "):
+                continue
+            pattern = os.path.abspath(path.parent / section["header"][8:].strip())
+            require(Path(pattern).is_relative_to(config), "Include outside staged config")
+            matches = sorted(glob.glob(pattern))
+            if not matches and not glob.has_magic(pattern):
+                issues.append(f"Missing include: {Path(pattern).relative_to(STAGED)}")
+            for item in matches:
+                includes(Path(item), active | {path})
+
+    includes(NEW_CFG, set())
+    require((NEW_SRC / "klippy/extras/shaketune").resolve() == shake,
+            "Candidate ShakeTune link changed")
+    for parent, directories, files in os.walk(shake):
+        directories[:] = sorted(set(directories) - {"__pycache__", ".git"})
+        require(not any((Path(parent) / name).is_symlink() for name in directories),
+                "Unreviewed ShakeTune directory link")
+        for name in sorted(files):
+            path = Path(parent) / name
+            if path.suffix != ".pyc":
+                collect(path, shake)
+    collect(NEW_SRC / "klippy/extras/BDsensor.py", NEW_SRC / "klippy/extras")
+
+    for name in sorted(INPUTS.keys() | actual.keys()):
+        expected, observed = INPUTS.get(name), actual.get(name)
+        if expected != observed:
+            kind = "Missing" if observed is None else "Unexpected" if expected is None else "Modified"
+            issues.append(f"{kind}: {name!r} expected={expected or '<absent>'} "
+                          f"actual={observed or '<absent>'}")
+    if issues:
+        for issue in issues:
+            print("Manifest:", issue, flush=True)
+        raise TrialError("Reviewed staged manifest differs")
+
+
+def candidate_tracked_changes():
+    # Compare working files directly with the pinned tree. Git diff can stall
+    # while refreshing the index or running configured working-tree helpers.
+    tree = command("/usr/bin/git", "-C", str(NEW_SRC), "ls-tree", "-r", "-z", REVISION,
+                   as_user=True)
+    require(tree.endswith("\0"), "Candidate pinned tree is empty or incomplete")
+    end = time.monotonic() + 60
+    changes = []
+    root = NEW_SRC.resolve(strict=True)
+    require(root == NEW_SRC, "Candidate source directory is redirected")
+    checked_dirs = {root}
+    for record in tree[:-1].split("\0"):
+        require(time.monotonic() < end, "Candidate tracked-file verification exceeded 60s")
+        metadata, name = record.split("\t", 1)
+        mode, kind, expected = metadata.split()
+        relative = Path(name)
+        require(not relative.is_absolute() and ".." not in relative.parts
+                and kind == "blob" and mode in {"100644", "100755"},
+                "Unsupported candidate tracked tree entry")
+        path = root / relative
+        if path.parent not in checked_dirs:
+            require(path.parent.resolve() == path.parent,
+                    f"Candidate tracked directory is redirected: {relative.parent}")
+            checked_dirs.add(path.parent)
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            changes.append(name)
+            continue
+        if (not stat.S_ISREG(info.st_mode)
+                or bool(info.st_mode & stat.S_IXUSR) != (mode == "100755")):
+            changes.append(name)
+            continue
+        digest = hashlib.sha1(f"blob {info.st_size}\0".encode("ascii"))
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(256 * 1024), b""):
+                require(time.monotonic() < end, "Candidate tracked-file verification exceeded 60s")
+                digest.update(chunk)
+        if digest.hexdigest() != expected:
+            changes.append(name)
+    return changes
+
+
+def check_inputs():
+    require(command("/usr/bin/git", "-C", str(NEW_SRC), "rev-parse", "HEAD",
+                    as_user=True) == REVISION, "Candidate Klipper revision changed")
+    changes = candidate_tracked_changes()
+    require(not changes, f"Candidate tracked source changed: {', '.join(changes[:8])}")
+    check_manifest()
+    require(NEW_SOCK.parent.resolve() == NEW_SOCK.parent, "Candidate comms path is redirected")
+    require(not any((STAGED / "gcodes").iterdir()), "Candidate virtual SD is not empty")
+    for path in (NEW_PY, NEW_CFG):
+        command("/usr/bin/test", "-r", str(path), as_user=True)
+    for folder in ("comms", "logs"):
+        command("/usr/bin/test", "-w", str(STAGED / folder), as_user=True)
+
+
+def check_core_hashes():
+    for name, expected in PHASE4A_CORE.items():
+        path = NEW_SRC / name
+        require(path.resolve() == path, f"Observer core source redirected: {name}")
+        actual = command("/usr/bin/sha256sum", "--", str(path), as_user=True).split()[0]
+        require(actual == expected, f"Observer core hash mismatch: {name}: {actual}")
+
+
+def fence_original():
+    ARMED.touch(exist_ok=False)
+    DROPIN.parent.mkdir(exist_ok=True)
+    with DROPIN.open("x") as output:
+        output.write(f"[Unit]\nConditionPathExists=!{FENCE}\n")
+    systemctl("daemon-reload")
+    require(str(DROPIN) in property_of(ORIGINAL, "DropInPaths").split()
+            and f"ConditionPathExists=!{FENCE}" in systemctl("cat", ORIGINAL),
+            "Original-service fence did not load")
+    FENCE.touch(exist_ok=False)
+
+
+
+def ebb_log_summary():
+    # Recent log history may span sessions. Only live samples decide the gate.
+    field = re.compile(r"(?:^|\s)EBB36:\s+([^:]*?)(?=\s+[\w-]+:\s|$)")
+    count = re.compile(r"(?:^|\s)bytes_invalid=(\d+)(?:\s|$)")
+    try:
+        with ORIG_LOG.open("rb") as stream:
+            stream.seek(max(0, ORIG_LOG.stat().st_size - 512 * 1024))
+            lines = stream.read(512 * 1024).decode(errors="replace").splitlines()
+    except OSError:
+        print("EBB36 recent Klippy log: unavailable", flush=True)
+        return
+    samples = []
+    for line in lines:
+        if not line.startswith("Stats "):
+            continue
+        match = field.search(line)
+        if match:
+            value = count.search(match[1])
+            if value:
+                samples.append(int(value[1]))
+    changes = [pair for pair in zip(samples, samples[1:]) if pair[0] != pair[1]]
+    print("EBB36 recent log (may span sessions):",
+          json.dumps({"samples": len(samples), "first": samples[0] if samples else None,
+                      "last": samples[-1] if samples else None, "recent_changes": changes[-8:]}),
+          flush=True)
+
+
+def observe_original(original_pid):
+    ebb_log_summary()
+    first = settled_snapshot(ORIG_SOCK, False, True)
+    report_snapshot("Original initial sample:", first)
+    current = first
+    for _ in range(2):
+        time.sleep(5)
+        previous, current = current, snapshot(ORIG_SOCK, False, True)
+        report_snapshot("Original follow-up sample:", current)
+        current = verify_stationary_pair(previous, current, ORIG_SOCK, historical_ebb=True)
+        require(current["comms"][EBB36]["receive_seq"] > previous["comms"][EBB36]["receive_seq"],
+                "EBB36 samples did not show fresh received traffic")
+    require(ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 3) == original_pid,
+            "Original PID changed during stationary observation")
+    print("PASS: EBB36 connected window showed zero new invalid bytes or retransmits.", flush=True)
+    return current
+
+
+def development_original_snapshot(original_pid):
+    # A cumulative count alone cannot show whether the link is still corrupting
+    # bytes. Qualify affected original-host counters on the same connection.
+    first = settled_snapshot(ORIG_SOCK, historical_ebb=True, historical_primary=True)
+    affected = {name for name in ("mcu", EBB36) if first["comms"][name]["bytes_invalid"]}
+    if not affected:
+        return first
+    report_snapshot("Original cumulative counters:", first)
+    current = first
+    for _ in range(2):
+        time.sleep(3)
+        previous = current
+        current = snapshot(ORIG_SOCK, historical_ebb=True, historical_primary=True)
+        report_snapshot("Original qualification sample:", current)
+        current = verify_stationary_pair(previous, current, ORIG_SOCK, historical_ebb=True,
+                                         historical_primary=True)
+        require(all(current["comms"][name]["receive_seq"] > previous["comms"][name]["receive_seq"]
+                    for name in affected), "Original qualification did not show fresh received traffic")
+    require(ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 3) == original_pid,
+            "Original PID changed during communication qualification")
+    print("PASS: original-host window showed fresh traffic and no new invalid bytes or retransmits.",
+          flush=True)
+    return current
+
+
+
+def candidate_log(stamp):
+    return STAGED / "logs" / f"phase3c-{stamp}.log"
+
+
+def failure_evidence():
+    receipt = STATE / "candidate-start"
+    if not receipt.is_file():
+        return
+    stamp = int(receipt.read_text())
+    path = candidate_log(stamp)
+    # Klippy user owns these logs. Read with that account, never through an
+    # owner-writable path as root. Capture the beginning and end if needed.
+    reader = r"""
+import sys
+with open(sys.argv[1], "rb") as stream:
+    first = stream.read(96 * 1024)
+    if stream.read(1):
+        stream.seek(max(len(first), stream.seek(0, 2) - 32 * 1024))
+        first += b"\n[Startup log clipped between head and tail]\n" + stream.read(32 * 1024)
+print(first.decode("utf-8", errors="replace"), end="")
+"""
+    print("Candidate Klippy log for this attempt:", flush=True)
+    try:
+        log = command("/usr/bin/python3", "-I", "-B", "-c", reader, str(path),
+                      as_user=True, deadline=3)
+        print(log or "(empty log)", flush=True)
+    except TrialError as error:
+        print("Candidate startup log unavailable:", error, flush=True)
+    print("Trial service journal:", flush=True)
+    try:
+        output = command("/usr/bin/journalctl", "--no-pager", "-o", "short-iso",
+                         "--since", f"@{stamp // 1_000_000_000}", "-n", "80",
+                         "-u", ORIGINAL, "-u", CANDIDATE, "-u", SUPERVISOR, deadline=3)
+        print(output or "(no journal entries)", flush=True)
+    except TrialError as error:
+        print("Trial journal unavailable:", error, flush=True)
+
+
+def phase4a_launcher():
+    require(isinstance(PHASE4A_PAYLOAD, dict)
+            and set(PHASE4A_PAYLOAD) == {"observer.py", "verified_homing.py", "legacy.patch"},
+            "Reviewed Phase 4A payload unavailable")
+    for name, data in PHASE4A_PAYLOAD.items():
+        path = STATE / name
+        with path.open("xb") as stream:
+            stream.write(base64.b64decode(data, validate=True))
+        path.chmod(0o644)
+    patch = STATE / "legacy.patch"
+    command("/usr/bin/git", "-C", str(NEW_SRC), "apply", "--check", str(patch), as_user=True)
+    (STATE / "observer-patch-armed").touch(exist_ok=False)
+    command("/usr/bin/git", "-C", str(NEW_SRC), "apply", str(patch), as_user=True)
+    check_core_hashes()
+    return STATE / "observer.py"
+
+
+def restore_observer_source():
+    receipt = STATE / "observer-patch-armed"
+    if not receipt.exists():
+        return
+    tracked_diff = candidate_tracked_changes()
+    if tracked_diff:
+        check_core_hashes()
+        command("/usr/bin/git", "-C", str(NEW_SRC), "apply", "--reverse",
+                str(STATE / "legacy.patch"), as_user=True)
+        require(not candidate_tracked_changes(), "Candidate source rollback differs from the reviewed base")
+    receipt.unlink()
+
+
+def protected_motion_rpc(api, method, params=None):
+    receipt = STATE / "motion-pending"
+    receipt.touch(exist_ok=False)
+    try:
+        # Never replay a mutating RPC after an ambiguous send or reply.
+        if params is None:
+            result = rpc_once(api, method, timeout=18)
+        else:
+            result = rpc_once(api, method, params, timeout=18)
+    except TrialError:
+        try:
+            rpc_once(api, "emergency_stop", timeout=2)
+        except TrialError as error:
+            print("Emergency stop RPC unconfirmed:", error, flush=True)
+        raise
+    require(isinstance(result, dict), "Invalid motion RPC reply")
+    return result
+
+
+def endpoint_observation(api, budget=None):
+    params = None if budget is None else {"budget": budget}
+    result = protected_motion_rpc(api, "kvh/observe_artsy_y", params)
+    print("Physical endpoint observation:", json.dumps(result, sort_keys=True), flush=True)
+    require(result.get("safe_to_rollback") is True
+            and result.get("reference_accepted") is False,
+            "Physical endpoint stop or cleanup unconfirmed")
+    (STATE / "motion-pending").unlink()
+    if budget is not None:
+        require(result.get("outcome") in {"trigger", "no_trigger"}
+                and result.get("y_untrusted") is True and result.get("budget") == budget,
+                "Physical endpoint observation failed")
+        return result
+    require(result.get("pass") is True, "Physical endpoint observation failed")
+    (STATE / "measurement-pass").touch()
+    return result
+
+
+def read_session_input(prompt, api, pid, motion_deadline):
+    print(prompt, end="", flush=True)
+    while time.monotonic() < motion_deadline:
+        readable, _, _ = select.select([sys.stdin], [], [], 5)
+        if readable:
+            return input()
+        check_session_candidate(api, pid)
+    raise TrialError("Development motion window expired")
+
+
+def check_session_candidate(api, pid):
+    require(FENCE.exists() and stopped(ORIGINAL) and klippy_processes() == {pid},
+            "Development session lost exclusive Klippy ownership")
+    status = rpc(api, "info")
+    require(status["process_id"] == pid and status["state"] == "ready",
+            "Development candidate is no longer ready")
+
+
+def development_session(api, pid, motion_deadline):
+    from observer import BUDGET, CURRENT, SPEED, THRESHOLD
+
+    budget = BUDGET
+    latest = None
+    can_release = False
+    while True:
+        print(f"Y+ settings: {budget:g} mm, {SPEED:g} mm/s, {CURRENT:g} A, SGTHRS {THRESHOLD}")
+        print("1 Observe Y+  2 Set search ceiling  3 Release XY  4 Latest  5 Status  6 End session")
+        try:
+            choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
+        except EOFError:
+            print("Attendance channel closed. Ending session.", flush=True)
+            return
+        if choice == "6":
+            return
+        if choice == "2":
+            try:
+                requested = float(read_session_input(f"Search ceiling in mm (up to {BUDGET:g}): ",
+                                                     api, pid, motion_deadline))
+            except ValueError:
+                print("Enter a finite positive distance within the approved ceiling.")
+                continue
+            except EOFError:
+                return
+            if math.isfinite(requested) and 0 < requested <= BUDGET:
+                budget = requested
+                print(f"Search ceiling set to {budget:g} mm.", flush=True)
+            else:
+                print("Search ceiling unchanged.", flush=True)
+            continue
+        if choice == "4":
+            print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
+            continue
+        if choice not in {"1", "3", "5"}:
+            print("Select a menu number.")
+            continue
+        check_session_candidate(api, pid)
+        if choice != "5":
+            require(time.monotonic() < motion_deadline, "Development motion window expired")
+        if choice == "5":
+            print("Candidate ready. Original fenced. Y reference remains untrusted.", flush=True)
+        elif choice == "3":
+            if not can_release:
+                print("XY release is available after a healthy observation.")
+                continue
+            result = protected_motion_rpc(api, "kvh/release_artsy_xy")
+            require(result.get("released") is True, "XY release unconfirmed")
+            (STATE / "motion-pending").unlink()
+            can_release = False
+            print("Native XY disable completed. Confirm both motors are free before repositioning by hand. Preserve Z.", flush=True)
+        else:
+            # One cheap admission snapshot per seek, without a manifest scan.
+            settled_snapshot(api, True)
+            latest = endpoint_observation(api, budget)
+            can_release = True
+
+
+def switch(phase4a=False, development=False):
+    motion_deadline = time.monotonic() + 19 * 60 if development else None
+    require(not any(p.exists() for p in (DROPIN, FENCE, ARMED)), "An earlier trial fence exists")
+    require(property_of(CANDIDATE, "LoadState") == "not-found" and not queued(CANDIDATE),
+            "Candidate unit already exists")
+    require(not property_of(ORIGINAL, "DropInPaths"), "Original service drop-ins changed")
+    print("Preflight: checking the staged Klipper revision, source and manifest.", flush=True)
+    check_inputs()
+    launcher = ["-I", "-B", str(phase4a_launcher())] if phase4a else []
+    print("Reviewed staged manifest verified; checking original host status.", flush=True)
+    original_pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
+    check_moonraker(original_pid, 5)
+    if development:
+        original = development_original_snapshot(original_pid)
+    elif phase4a:
+        original = settled_snapshot(ORIG_SOCK, historical_ebb=True)
+    else:
+        original = observe_original(original_pid)
+    stamp = time.time_ns()
+    # Keep endpoints from a terminated prior attempt intact for diagnosis.
+    candidate_socket = NEW_SOCK.with_name(f"phase3c-{stamp}.sock")
+    candidate_pty = NEW_PTY.with_name(f"phase3c-{stamp}.serial")
+    require(len(os.fsencode(candidate_socket)) < 108
+            and not any(os.path.lexists(path) for path in (candidate_socket, candidate_pty)),
+            "Candidate attempt endpoints are unavailable")
+    (STATE / "baseline").write_text(json.dumps(original))
+    fence_original()
+    systemctl("stop", ORIGINAL, deadline=35)
+    require(FENCE.exists() and stopped(ORIGINAL) and not klippy_processes(),
+            "Original Klippy teardown could not be established")
+    # Keep the existing transition marker for prior-attempt recovery.
+    print("Original fenced and stopped. Starting one bounded stationary candidate.", flush=True)
+    (STATE / "candidate-start").write_text(str(stamp) + "\n")
+    began = time.monotonic()
+    candidate_runtime = "21min" if development else "55s"
+    session_env = ["--setenv=KVH_ARTSY_SESSION=1"] if development else []
+    command("/usr/bin/systemd-run", "--quiet", f"--unit={CANDIDATE}",
+            "--property=Type=exec", "--property=Restart=no",
+            f"--property=RuntimeMaxSec={candidate_runtime}", *session_env,
+            "--property=TimeoutStopSec=8s", "--property=KillMode=control-group",
+            "--property=UMask=0077", "--property=User=biqu",
+            f"--property=WorkingDirectory={NEW_SRC}", f"--setenv=HOME={HOME}",
+            str(NEW_PY), *launcher, str(NEW_SRC / "klippy/klippy.py"), str(NEW_CFG),
+            "-I", str(candidate_pty), "-l", str(candidate_log(stamp)), "-a", str(candidate_socket))
+    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 24,
+                log=candidate_log(stamp), began=began)
+    if phase4a:
+        compare(original, settled_snapshot(candidate_socket, True, fresh_observer=True),
+                same_connection=False)
+        require(klippy_processes() == {pid} and FENCE.exists() and stopped(ORIGINAL),
+                "Physical observation process isolation changed")
+        if development:
+            development_session(candidate_socket, pid, motion_deadline)
+            (STATE / "session-complete").touch()
+        else:
+            endpoint_observation(candidate_socket)
+        return
+    first = settled_snapshot(candidate_socket, True)
+    report_snapshot("Candidate first sample:", first)
+    compare(original, first, same_connection=False)
+    time.sleep(4)
+    require(ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 3) == pid
+            and FENCE.exists() and stopped(ORIGINAL), "Stationary process isolation changed")
+    second = snapshot(candidate_socket, True)
+    report_snapshot("Candidate second sample:", second)
+    if verify_stationary_pair(first, second, candidate_socket, candidate=True) is not second:
+        require(ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 3) == pid
+                and FENCE.exists() and stopped(ORIGINAL), "Stationary process isolation changed")
+    print("PASS: stationary host checks. Owner physical observation still required.", flush=True)
+    (STATE / "measurement-pass").touch()
+
+
+def rollback():
+    if not ARMED.exists():
+        restore_observer_source()
+        print("Rollback: preflight ended before service changes.", flush=True)
+        return
+    if property_of(CANDIDATE, "LoadState") != "not-found" or queued(CANDIDATE):
+        systemctl("stop", CANDIDATE, deadline=16)
+    require(stopped(CANDIDATE), "Candidate stop unconfirmed; original remains fenced")
+    print("Rollback: candidate unit stopped. Checking Klippy process exclusivity.", flush=True)
+    restore_observer_source()
+    require(not (STATE / "motion-pending").exists(),
+            "Native observation stop or restoration unconfirmed; original remains fenced")
+    original_pid = int(property_of(ORIGINAL, "MainPID"))
+    allowed = {original_pid} if original_pid else set()
+    require(klippy_processes() == allowed and not queued(ORIGINAL),
+            "Unconfirmed Klippy teardown; original remains fenced")
+    # Keep the sentinel in place until the loaded drop-in has been removed.
+    DROPIN.unlink(missing_ok=True)
+    systemctl("daemon-reload")
+    require(str(DROPIN) not in property_of(ORIGINAL, "DropInPaths").split(),
+            "Runtime fence removal unconfirmed")
+    FENCE.unlink(missing_ok=True)
+    startup = {}
+    if not original_pid:
+        startup = {"log": ORIG_LOG, "since": time.time(), "began": time.monotonic()}
+        systemctl("start", ORIGINAL, deadline=20)
+    print("Rollback: original unit start completed; checking readiness and measurements.", flush=True)
+    restored = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 30, **startup)
+    baseline = json.loads((STATE / "baseline").read_text())
+    actual = settled_snapshot(ORIG_SOCK, fresh_rollback=bool(startup))
+    report_snapshot("Restored original:", actual)
+    compare(baseline, actual, same_connection=False)
+    check_moonraker(restored, 20)
+    print("PASS: original Klippy ready alone and Moonraker reconnected.", flush=True)
+
+
+def archive_prior_attempt():
+    require(not STATE.is_symlink() and STATE.is_dir() and STATE.stat().st_uid == os.geteuid(),
+            "Prior trial directory is not trusted")
+    require(not os.path.lexists(DROPIN) and not os.path.lexists(FENCE),
+            "Prior trial left a service fence or job")
+    files = {path.name for path in STATE.iterdir()}
+    require(all(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.geteuid()
+                for path in STATE.iterdir()), "Prior trial files are not trusted")
+    basic = {"worker.py", "report", "result"}
+    allowed = basic | {"attempt", "baseline", "rollback-armed", "candidate-start", "measurement-pass", "session-complete"}
+    observer_files = {"phase4a", "observer.py", "verified_homing.py", "legacy.patch", "development-session"}
+    require(basic <= files <= allowed | observer_files, "Prior trial has unexpected or missing evidence")
+    result = (STATE / "result").read_text().strip()
+    report = (STATE / "report").read_text().splitlines()
+    preflight_only = (files <= basic | {"attempt"} | observer_files and result == "trial-failed"
+                      and "Rollback: preflight ended before service changes." in report)
+    ran_candidate = ({"baseline", "rollback-armed"} <= files
+                     and result in {"pass", "session-complete", "trial-failed", "rollback-unconfirmed"}
+                     and "Original fenced and stopped. Starting one bounded stationary candidate." in report)
+    require(preflight_only or ran_candidate, "Prior trial outcome is not eligible for archival")
+    require(not queued(SUPERVISOR) and (property_of(SUPERVISOR, "LoadState") == "not-found"
+            or (stopped(SUPERVISOR) and property_of(SUPERVISOR, "ControlPID") == "0")),
+            "Prior supervisor still has work")
+    require(property_of(CANDIDATE, "LoadState") == "not-found" and not queued(CANDIDATE)
+            and not queued(ORIGINAL), "Prior trial left a service fence or job")
+    original_pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
+    if ran_candidate:
+        check_moonraker(original_pid, 8)
+    if property_of(SUPERVISOR, "ActiveState") == "failed":
+        try:
+            systemctl("reset-failed", SUPERVISOR)
+        except TrialError:
+            if property_of(SUPERVISOR, "LoadState") != "not-found":
+                raise
+    end = time.monotonic() + 5
+    while property_of(SUPERVISOR, "LoadState") != "not-found":
+        require(time.monotonic() < end, "Prior supervisor could not unload")
+        time.sleep(0.25)
+    STATE.rename(STATE.with_name(f"{STATE.name}.archived-{time.time_ns()}"))
+    print("Verified original host alone and archived previous attempt.", flush=True)
+
+
+def submit(payload, attempt, phase4a=False, development=False):
+    require(len(attempt) <= 64 and attempt.isalnum(), "Invalid trial identifier")
+    lock = STATE.with_name(f"{STATE.name}.submit.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as handle:
+        metadata = os.fstat(handle.fileno())
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
+                and not metadata.st_mode & 0o077, "Unsafe trial submission lock")
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if development:
+            start_supervisor(payload, attempt, phase4a=True, development=True)
+        elif phase4a:
+            start_supervisor(payload, attempt, phase4a=True)
+        else:
+            start_supervisor(payload, attempt)
+
+
+def start_supervisor(payload, attempt, phase4a=False, development=False):
+    if os.path.lexists(STATE):
+        archive_prior_attempt()
+    STATE.mkdir(mode=0o750)  # Existence blocks duplicate submissions.
+    account = pwd.getpwnam("biqu")
+    os.chown(STATE, 0, account.pw_gid)
+    STATE.chmod(0o750)
+    (STATE / "attempt").write_text(attempt + "\n")
+    if phase4a:
+        (STATE / "phase4a").touch(exist_ok=False)
+    if development:
+        (STATE / "development-session").touch(exist_ok=False)
+    worker = STATE / "worker.py"
+    worker.write_bytes(base64.b64decode(payload, validate=True))
+    worker.chmod(0o600)
+    log = STATE / "report"
+    log.touch(mode=0o640)
+    os.chown(log, 0, account.pw_gid)
+    python = "/usr/bin/python3"
+    if development:
+        # PID 1 retains ExecStopPost even if the SSH client or worker exits.
+        subprocess.run(["/usr/bin/systemd-run", "--quiet", "--pipe", "--wait",
+                        f"--unit={SUPERVISOR}", "--property=Type=exec",
+                        "--property=RuntimeMaxSec=20min", "--property=TimeoutStopSec=120s",
+                        "--property=KillMode=control-group",
+                        f"--property=ExecStopPost={python} -I -B {worker} rollback-session",
+                        python, "-I", "-B", str(worker), "development-session"], check=True)
+        return
+    command("/usr/bin/systemd-run", "--quiet", "--no-block", f"--unit={SUPERVISOR}",
+            "--property=Type=exec", "--property=RuntimeMaxSec=110s",
+            "--property=TimeoutStopSec=120s", "--property=KillMode=control-group",
+            f"--property=StandardOutput=append:{log}", f"--property=StandardError=append:{log}",
+            f"--property=ExecStopPost={python} -I -B {worker} rollback",
+            python, "-I", "-B", str(worker), "switch-phase4a" if phase4a else "switch")
+
+
+def inspect_recovery():
+    print("\nCurrent recovery status (read-only):", flush=True)
+    for unit in (ORIGINAL, CANDIDATE, SUPERVISOR):
+        print(unit, systemctl("show", "-p", "LoadState", "-p", "ActiveState",
+                              "-p", "MainPID", "-p", "ControlPID", unit), flush=True)
+    print("Runtime fence present:", os.path.lexists(FENCE), flush=True)
+    print("Runtime drop-in present:", os.path.lexists(DROPIN), flush=True)
+    require(not os.path.lexists(FENCE) and not os.path.lexists(DROPIN)
+            and stopped(CANDIDATE), "Current recovery remains unconfirmed")
+    pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
+    check_moonraker(pid, 8)
+    print("PASS: original Klippy is ready alone and Moonraker is connected.",
+          flush=True)
+
+
+class SessionReport:
+    def __init__(self, path, terminal):
+        self.log = path.open("a", buffering=1)
+        self.terminal = terminal
+
+    def write(self, text):
+        self.log.write(text)
+        if self.terminal is not None:
+            try:
+                self.terminal.write(text)
+            except OSError:
+                self.terminal = None
+
+    def flush(self):
+        self.log.flush()
+        if self.terminal is not None:
+            try:
+                self.terminal.flush()
+            except OSError:
+                self.terminal = None
+
+
+
+def main():
+    mode = sys.argv[1]
+    if mode == "inspect":
+        inspect_recovery()
+        return
+    if mode == "observe":
+        pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
+        observe_original(pid)
+        print("Read-only observation finished. No services changed.", flush=True)
+        return
+    require(os.geteuid() == 0, "The supervisor requires root")
+    if mode in {"development-session", "rollback-session"}:
+        sys.stdout = sys.stderr = SessionReport(STATE / "report", sys.stdout)
+    if mode == "submit-session":
+        submit(sys.argv[2], sys.argv[3], development=True)
+    elif mode == "development-session":
+        # -I drops the script directory. Import only the recorded observer
+        # bundle from the trusted, root-owned trial directory.
+        sys.path.insert(0, str(STATE))
+        switch(phase4a=True, development=True)
+    elif mode == "submit":
+        submit(sys.argv[2], sys.argv[3])
+    elif mode == "submit-phase4a":
+        submit(sys.argv[2], sys.argv[3], phase4a=True)
+    elif mode == "switch":
+        switch()
+    elif mode == "switch-phase4a":
+        switch(phase4a=True)
+    elif mode in {"rollback", "rollback-session"}:
+        # ExecStopPost is managed by PID 1 and runs after the worker cgroup stops.
+        try:
+            rollback()
+        except Exception as error:
+            print("ROLLBACK UNCONFIRMED:", safe_error(error), flush=True)
+            result = "rollback-unconfirmed"
+        else:
+            success = os.environ.get("SERVICE_RESULT") == "success"
+            if success and (STATE / "session-complete").exists():
+                result = "session-complete"
+            else:
+                result = "pass" if success and (STATE / "measurement-pass").exists() else "trial-failed"
+        if result not in {"pass", "session-complete"}:
+            try:
+                failure_evidence()
+            except Exception as error:
+                print("Startup evidence collection failed:", safe_error(error), flush=True)
+        done = STATE / "result.tmp"
+        done.write_text(result + "\n")
+        done.chmod(0o644)
+        print("FINAL:", result, flush=True)
+        done.rename(STATE / "result")
+        sys.exit(0 if result in {"pass", "session-complete"} else 1)
+    else:
+        raise TrialError("Unsupported mode")
+
+
+def safe_error(error):
+    return str(error) if isinstance(error, TrialError) else type(error).__name__
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        print("STOP:", safe_error(error), flush=True)
+        sys.exit(1)
