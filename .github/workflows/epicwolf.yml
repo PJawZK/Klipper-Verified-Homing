@@ -179,4 +179,5 @@ jobs:
           timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-observation-only --readiness
           timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-observer-wrapper --readiness
           timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-observer-no-trigger --readiness
+          timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-development-session --readiness
           timeout 60 python -B tests/native/run_host.py klipper-pin "$dictionary" --expect-cleanup

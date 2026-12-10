@@ -9,6 +9,7 @@ desktop=$(xdg-user-dir DESKTOP 2>/dev/null || true)
 desktop=${desktop:-"$HOME/Desktop"}
 test -d "$desktop"
 phase4a=false
+development=false
 label='Phase 3C stationary Artsy trial'
 report="$desktop/Artsy-Phase-3C-Stationary.txt"
 if (( $# == 4 )); then
@@ -18,12 +19,29 @@ if (( $# == 4 )); then
 elif (( $# != 1 )); then
     exit 2
 fi
+if [[ ${KVH_ARTSY_SESSION:-0} == 1 ]]; then
+    $phase4a || exit 2
+    development=true
+    label='Artsy attended homing development session'
+    report="$desktop/Artsy-Development-Session.txt"
+fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 ssh_args=(-o StrictHostKeyChecking=yes -o ConnectTimeout=5 -o ServerAliveInterval=5
           -o ServerAliveCountMax=2 -o ControlMaster=auto -o ControlPersist=90
           -o "ControlPath=$work/ssh")
-if $phase4a; then
+if $development; then
+    ssh_args+=(-o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no)
+    action='DEVELOPMENT SESSION'
+    if [[ ${KVH_ARTSY_COLLECT:-0} == 1 ]]; then
+        action=COLLECT
+    else
+        printf '%s\n' \
+          'Enter your SSH password only when beside Artsy with the power cutoff within reach.' \
+          'Keep heaters off and the printer idle. Leave the controller buttons untouched.' \
+          'Before selecting each seek, confirm the Y+ swept path and missed-trigger containment for the displayed limit.'
+    fi
+elif $phase4a; then
     read -r -p 'Type START Y ENDPOINT to proceed, or COLLECT for the prior result: ' action
     [[ $action == 'START Y ENDPOINT' || $action == COLLECT ]] || exit 1
 else
@@ -40,11 +58,13 @@ case "$action" in
     exit "$rc"
     ;;
 
-  'START STATIONARY TRIAL'|'START Y ENDPOINT')
+  'START STATIONARY TRIAL'|'START Y ENDPOINT'|'DEVELOPMENT SESSION')
     printf '%s\n' 'Confirm Artsy is idle with heaters off, no controller buttons held, and the independent emergency stop attended.'
     printf '%s\n' 'Confirm the reviewed BIGTREETECH HBB wiring is unchanged and no one will touch its keys.'
     printf '%s\n' 'The original service will be interrupted. Normal candidate startup can configure MCUs and write driver registers.'
-    if $phase4a; then
+    if $development; then
+      : # Session SSH authentication is the readiness step.
+    elif $phase4a; then
       printf '%s\n' 'Confirm the reviewed Y+ swept path and no-trigger containment for up to 119.25 mm of commanded travel.'
       printf '%s\n' 'One Y+ seek may begin automatically on readiness. Keep the power switch attended.'
       read -r -p 'Type I AM AT ARTSY AND APPROVE ONE Y PLUS SEEK to authorize motion: ' approval
@@ -60,6 +80,7 @@ case "$action" in
     mode=submit
     if $phase4a; then
       mode=submit-phase4a
+      if $development; then mode=submit-session; fi
       python3 -I - "$worker" "$2" "$3" "$4" >"$work/worker.py" <<'PYTHON'
 import base64
 from pathlib import Path
@@ -73,12 +94,18 @@ print(source.replace("PHASE4A_PAYLOAD = None", "PHASE4A_PAYLOAD = " + repr(paylo
 PYTHON
       worker="$work/worker.py"
     fi
-    payload=$(base64 -w0 -- "$worker")
-    # Module contents are also passed as argv for the supervisor to persist.
-    bootstrap='import base64,sys; p,attempt,mode=sys.argv[1:]; sys.argv=["worker",mode,p,attempt]; exec(compile(base64.b64decode(p,validate=True),"worker","exec"))'
+    # Compress before passing the bundle as one argument to SSH. The
+    # uncompressed development bundle can exceed Linux's per-argument limit.
+    payload=$(gzip -c -- "$worker" | base64 -w0)
+    bootstrap='import base64,gzip,sys; p,attempt,mode=sys.argv[1:]; worker=gzip.decompress(base64.b64decode(p,validate=True)); sys.argv=["worker",mode,base64.b64encode(worker).decode("ascii"),attempt]; exec(compile(worker,"worker","exec"))'
     printf -v remote 'sudo /usr/bin/python3 -I -B -c %q %q %q %q' "$bootstrap" "$payload" "$attempt" "$mode"
+    if $development; then
+      printf -v remote 'sudo -n /usr/bin/python3 -I -B -c %q %q %q %q' "$bootstrap" "$payload" "$attempt" "$mode"
+    fi
     if ssh "${ssh_args[@]}" -tt -- "$target" "$remote" 2>&1 | tee -a "$report"; then
-      printf '%s\n' 'Supervisor submitted. Stay beside Artsy and observe it until rollback completes.'
+      if ! $development; then
+        printf '%s\n' 'Supervisor submitted. Stay beside Artsy and observe it until rollback completes.'
+      fi
     else
       printf '%s\n' 'SSH submission unconfirmed. Checking for the server-side result without resubmitting.'
       printf '%s\n' 'SSH submission unconfirmed.' >>"$report"
@@ -93,12 +120,15 @@ PYTHON
   *) exit 1 ;;
 esac
 collect='r=/run/kvh-artsy-phase3c; '
-if $phase4a; then
+if $development; then
+    collect+='test -f "$r/development-session" || exit 3; '
+elif $phase4a; then
+    collect+='test ! -f "$r/development-session" || exit 3; '
     collect+='test -f "$r/phase4a" || exit 3; '
 else
     collect+='test ! -f "$r/phase4a" || exit 3; '
 fi
-if [[ $action == 'START STATIONARY TRIAL' || $action == 'START Y ENDPOINT' ]]; then
+if [[ $action == 'START STATIONARY TRIAL' || $action == 'START Y ENDPOINT' || $action == 'DEVELOPMENT SESSION' ]]; then
     collect+="test \"\$(cat \"\$r/attempt\" 2>/dev/null)\" = '$attempt' || exit 3; "
 fi
 collect+='test -r "$r/result" || exit 3; cat "$r/report"; printf "\nSupervisor result: "; cat "$r/result"'
@@ -110,7 +140,7 @@ for ((poll=0; poll<38; poll++)); do
     if ssh "${ssh_args[@]}" "${options[@]}" -T -- "$target" "$collect" >"$work/result" 2>/dev/null; then
         # The supervisor result replaces any earlier pending copy.
         { printf '%s private report\nRetrieved UTC: %s\n' "$label" "$(date -u +%FT%TZ)"; cat "$work/result"; } >"$report"
-        if [[ $(tail -n 1 -- "$work/result") == 'Supervisor result: pass' ]]; then
+        if ! $development && [[ $(tail -n 1 -- "$work/result") == 'Supervisor result: pass' ]]; then
             if $phase4a; then
                 read -r -p 'Did you observe the intended Y+ contact and stop, with no unexpected motion, heating or actuation? Type OBSERVED, or enter anything else: ' observed
             else

@@ -160,7 +160,7 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
     if scenario == "artsy-observation-only":
         check_artsy_core_observation(printer, toolhead, gcode, fixture)
         return
-    if scenario in ("artsy-observer-wrapper", "artsy-observer-no-trigger"):
+    if scenario in ("artsy-observer-wrapper", "artsy-observer-no-trigger", "artsy-development-session"):
         check_artsy_observer_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -418,6 +418,7 @@ def check_artsy_observer_wrapper(printer, toolhead, gcode, scenario):
     enables.motor_off()
     assert not any(enables.lookup_enable(motor).is_motor_enabled() for motor in observer.MOTORS)
     token = printer._artsy_y_observation = object()
+    printer._artsy_dev_session = scenario == "artsy-development-session"
     origin = toolhead.get_position()
     report = {"uart": []}
     admission_checks = iter((False, False, False))
@@ -473,12 +474,27 @@ def check_artsy_observer_wrapper(printer, toolhead, gcode, scenario):
                 return 0.
 
             stack.enter_context(patch.object(endstop, "home_wait", side_effect=missing_trigger))
-            expect_error(printer, "No trigger within", lambda: observer.observe(printer, token, report))
-            assert report["trigger"] is None
+            observer.observe(printer, token, report)
+            assert report["outcome"] == "no_trigger" and report["trigger"] is None
             assert report["commanded_halt_xy"] == [0., observer.BUDGET]
         else:
             observer.observe(printer, token, report)
             assert report["trigger"] == report["halt"] and report["commanded_overrun_xy"] == [0., 0.]
+        if scenario == "artsy-development-session":
+            order.clear()
+            z_enable = enables.lookup_enable("stepper_z")
+            z_before = z_enable.is_motor_enabled()
+            observer.release_xy(printer)
+            assert not any(enables.lookup_enable(motor).is_motor_enabled() for motor in observer.MOTORS)
+            assert z_enable.is_motor_enabled() == z_before
+            for motor in observer.MOTORS:
+                driver = printer.lookup_object("tmc2209 " + motor)
+                assert driver.get_status.__self__.mcu_phase_offset is None
+            admission_checks = iter((False, False, False))
+            repeat = {"uart": []}
+            observer.observe(printer, token, repeat, 80.)
+            assert repeat["outcome"] == "trigger" and repeat["safe_to_rollback"]
+            assert repeat["commanded_halt_xy"] == [0., 80.]
     assert report["safe_to_rollback"] and report["y_untrusted"]
     assert order[-1] == "drip"
     assert report["current_before"] == report["current_after"]

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import select
 import socket
 import stat
 import subprocess
@@ -45,10 +46,10 @@ BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 # Exact patched files from patches/artsy-phase4a-legacy.patch.
 PHASE4A_CORE = {
-    "klippy/toolhead.py": "3b209d84b63ebfa83ead93af9a5f951b3057263d258427cbcdf27717582b24e4",
+    "klippy/toolhead.py": "f7e3a60e59a09ecd624a11a3129cf58d6c9462d966f325661b095c3e53112f92",
     "klippy/extras/homing.py": "4a404c828014418d7b3788f33314f86d49f7636153d17876915554da5a59c2ee",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
-    "klippy/extras/tmc.py": "377f74de790fab1937550cc9a17843849db1d302346c6a2789ec86528e91deaf",
+    "klippy/extras/tmc.py": "7e0b3a9dff6d395accf7ebb95f64cc2ab03e7240e2f35c247d2e8c1d87e1d419",
     "klippy/extras/tmc_uart.py": "c7d10d1fae27712a66c96110fad9da200ada44db2b0590b9c26b2234964534f1",
 }
 # Populated by the independently reviewed owner launcher, never by stationary mode.
@@ -777,28 +778,121 @@ def restore_observer_source():
     receipt.unlink()
 
 
-def endpoint_observation(api):
+def protected_motion_rpc(api, method, params=None):
     receipt = STATE / "motion-pending"
     receipt.touch(exist_ok=False)
     try:
         # Never replay a mutating RPC after an ambiguous send or reply.
-        result = rpc_once(api, "kvh/observe_artsy_y", timeout=18)
+        if params is None:
+            result = rpc_once(api, method, timeout=18)
+        else:
+            result = rpc_once(api, method, params, timeout=18)
     except TrialError:
         try:
             rpc_once(api, "emergency_stop", timeout=2)
         except TrialError as error:
             print("Emergency stop RPC unconfirmed:", error, flush=True)
         raise
+    require(isinstance(result, dict), "Invalid motion RPC reply")
+    return result
+
+
+def endpoint_observation(api, budget=None):
+    params = None if budget is None else {"budget": budget}
+    result = protected_motion_rpc(api, "kvh/observe_artsy_y", params)
     print("Physical endpoint observation:", json.dumps(result, sort_keys=True), flush=True)
-    require(isinstance(result, dict) and result.get("safe_to_rollback") is True
+    require(result.get("safe_to_rollback") is True
             and result.get("reference_accepted") is False,
             "Physical endpoint stop or cleanup unconfirmed")
-    receipt.unlink()
+    (STATE / "motion-pending").unlink()
+    if budget is not None:
+        require(result.get("outcome") in {"trigger", "no_trigger"}
+                and result.get("y_untrusted") is True and result.get("budget") == budget,
+                "Physical endpoint observation failed")
+        return result
     require(result.get("pass") is True, "Physical endpoint observation failed")
     (STATE / "measurement-pass").touch()
+    return result
 
 
-def switch(phase4a=False):
+def read_session_input(prompt, api, pid, motion_deadline):
+    print(prompt, end="", flush=True)
+    while time.monotonic() < motion_deadline:
+        readable, _, _ = select.select([sys.stdin], [], [], 5)
+        if readable:
+            return input()
+        check_session_candidate(api, pid)
+    raise TrialError("Development motion window expired")
+
+
+def check_session_candidate(api, pid):
+    require(FENCE.exists() and stopped(ORIGINAL) and klippy_processes() == {pid},
+            "Development session lost exclusive Klippy ownership")
+    status = rpc(api, "info")
+    require(status["process_id"] == pid and status["state"] == "ready",
+            "Development candidate is no longer ready")
+
+
+def development_session(api, pid, motion_deadline):
+    from observer import BUDGET, CURRENT, SPEED, THRESHOLD
+
+    budget = BUDGET
+    latest = None
+    can_release = False
+    while True:
+        print(f"Y+ settings: {budget:g} mm, {SPEED:g} mm/s, {CURRENT:g} A, SGTHRS {THRESHOLD}")
+        print("1 Observe Y+  2 Set search ceiling  3 Release XY  4 Latest  5 Status  6 End session")
+        try:
+            choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
+        except EOFError:
+            print("Attendance channel closed. Ending session.", flush=True)
+            return
+        if choice == "6":
+            return
+        if choice == "2":
+            try:
+                requested = float(read_session_input(f"Search ceiling in mm (up to {BUDGET:g}): ",
+                                                     api, pid, motion_deadline))
+            except ValueError:
+                print("Enter a finite positive distance within the approved ceiling.")
+                continue
+            except EOFError:
+                return
+            if math.isfinite(requested) and 0 < requested <= BUDGET:
+                budget = requested
+                print(f"Search ceiling set to {budget:g} mm.", flush=True)
+            else:
+                print("Search ceiling unchanged.", flush=True)
+            continue
+        if choice == "4":
+            print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
+            continue
+        if choice not in {"1", "3", "5"}:
+            print("Select a menu number.")
+            continue
+        check_session_candidate(api, pid)
+        if choice != "5":
+            require(time.monotonic() < motion_deadline, "Development motion window expired")
+        if choice == "5":
+            print("Candidate ready. Original fenced. Y reference remains untrusted.", flush=True)
+        elif choice == "3":
+            if not can_release:
+                print("XY release is available after a healthy observation.")
+                continue
+            result = protected_motion_rpc(api, "kvh/release_artsy_xy")
+            require(result.get("released") is True, "XY release unconfirmed")
+            (STATE / "motion-pending").unlink()
+            can_release = False
+            print("Native XY disable completed. Confirm both motors are free before repositioning by hand. Preserve Z.", flush=True)
+        else:
+            # One cheap admission snapshot per seek, without a manifest scan.
+            settled_snapshot(api, True)
+            latest = endpoint_observation(api, budget)
+            can_release = True
+
+
+def switch(phase4a=False, development=False):
+    motion_deadline = time.monotonic() + 19 * 60 if development else None
     require(not any(p.exists() for p in (DROPIN, FENCE, ARMED)), "An earlier trial fence exists")
     require(property_of(CANDIDATE, "LoadState") == "not-found" and not queued(CANDIDATE),
             "Candidate unit already exists")
@@ -827,8 +921,11 @@ def switch(phase4a=False):
     print("Original fenced and stopped. Starting one bounded stationary candidate.", flush=True)
     (STATE / "candidate-start").write_text(str(stamp) + "\n")
     began = time.monotonic()
+    candidate_runtime = "21min" if development else "55s"
+    session_env = ["--setenv=KVH_ARTSY_SESSION=1"] if development else []
     command("/usr/bin/systemd-run", "--quiet", f"--unit={CANDIDATE}",
-            "--property=Type=exec", "--property=Restart=no", "--property=RuntimeMaxSec=55s",
+            "--property=Type=exec", "--property=Restart=no",
+            f"--property=RuntimeMaxSec={candidate_runtime}", *session_env,
             "--property=TimeoutStopSec=8s", "--property=KillMode=control-group",
             "--property=UMask=0077", "--property=User=biqu",
             f"--property=WorkingDirectory={NEW_SRC}", f"--setenv=HOME={HOME}",
@@ -841,7 +938,11 @@ def switch(phase4a=False):
                 same_connection=False)
         require(klippy_processes() == {pid} and FENCE.exists() and stopped(ORIGINAL),
                 "Physical observation process isolation changed")
-        endpoint_observation(candidate_socket)
+        if development:
+            development_session(candidate_socket, pid, motion_deadline)
+            (STATE / "session-complete").touch()
+        else:
+            endpoint_observation(candidate_socket)
         return
     first = settled_snapshot(candidate_socket, True)
     report_snapshot("Candidate first sample:", first)
@@ -903,15 +1004,15 @@ def archive_prior_attempt():
     require(all(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.geteuid()
                 for path in STATE.iterdir()), "Prior trial files are not trusted")
     basic = {"worker.py", "report", "result"}
-    allowed = basic | {"attempt", "baseline", "rollback-armed", "candidate-start", "measurement-pass"}
-    observer_files = {"phase4a", "observer.py", "verified_homing.py", "legacy.patch"}
+    allowed = basic | {"attempt", "baseline", "rollback-armed", "candidate-start", "measurement-pass", "session-complete"}
+    observer_files = {"phase4a", "observer.py", "verified_homing.py", "legacy.patch", "development-session"}
     require(basic <= files <= allowed | observer_files, "Prior trial has unexpected or missing evidence")
     result = (STATE / "result").read_text().strip()
     report = (STATE / "report").read_text().splitlines()
     preflight_only = (files <= basic | {"attempt"} | observer_files and result == "trial-failed"
                       and "Rollback: preflight ended before service changes." in report)
     ran_candidate = ({"baseline", "rollback-armed"} <= files
-                     and result in {"pass", "trial-failed", "rollback-unconfirmed"}
+                     and result in {"pass", "session-complete", "trial-failed", "rollback-unconfirmed"}
                      and "Original fenced and stopped. Starting one bounded stationary candidate." in report)
     require(preflight_only or ran_candidate, "Prior trial outcome is not eligible for archival")
     require(not queued(SUPERVISOR) and (property_of(SUPERVISOR, "LoadState") == "not-found"
@@ -936,7 +1037,7 @@ def archive_prior_attempt():
     print("Verified original host alone and archived previous attempt.", flush=True)
 
 
-def submit(payload, attempt, phase4a=False):
+def submit(payload, attempt, phase4a=False, development=False):
     require(len(attempt) <= 64 and attempt.isalnum(), "Invalid trial identifier")
     lock = STATE.with_name(f"{STATE.name}.submit.lock")
     fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -945,13 +1046,15 @@ def submit(payload, attempt, phase4a=False):
         require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
                 and not metadata.st_mode & 0o077, "Unsafe trial submission lock")
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if phase4a:
+        if development:
+            start_supervisor(payload, attempt, phase4a=True, development=True)
+        elif phase4a:
             start_supervisor(payload, attempt, phase4a=True)
         else:
             start_supervisor(payload, attempt)
 
 
-def start_supervisor(payload, attempt, phase4a=False):
+def start_supervisor(payload, attempt, phase4a=False, development=False):
     if os.path.lexists(STATE):
         archive_prior_attempt()
     STATE.mkdir(mode=0o750)  # Existence blocks duplicate submissions.
@@ -961,6 +1064,8 @@ def start_supervisor(payload, attempt, phase4a=False):
     (STATE / "attempt").write_text(attempt + "\n")
     if phase4a:
         (STATE / "phase4a").touch(exist_ok=False)
+    if development:
+        (STATE / "development-session").touch(exist_ok=False)
     worker = STATE / "worker.py"
     worker.write_bytes(base64.b64decode(payload, validate=True))
     worker.chmod(0o600)
@@ -968,6 +1073,15 @@ def start_supervisor(payload, attempt, phase4a=False):
     log.touch(mode=0o640)
     os.chown(log, 0, account.pw_gid)
     python = "/usr/bin/python3"
+    if development:
+        # PID 1 retains ExecStopPost even if the SSH client or worker exits.
+        subprocess.run(["/usr/bin/systemd-run", "--quiet", "--pipe", "--wait",
+                        f"--unit={SUPERVISOR}", "--property=Type=exec",
+                        "--property=RuntimeMaxSec=20min", "--property=TimeoutStopSec=120s",
+                        "--property=KillMode=control-group",
+                        f"--property=ExecStopPost={python} -I -B {worker} rollback-session",
+                        python, "-I", "-B", str(worker), "development-session"], check=True)
+        return
     command("/usr/bin/systemd-run", "--quiet", "--no-block", f"--unit={SUPERVISOR}",
             "--property=Type=exec", "--property=RuntimeMaxSec=110s",
             "--property=TimeoutStopSec=120s", "--property=KillMode=control-group",
@@ -991,6 +1105,29 @@ def inspect_recovery():
           flush=True)
 
 
+class SessionReport:
+    def __init__(self, path, terminal):
+        self.log = path.open("a", buffering=1)
+        self.terminal = terminal
+
+    def write(self, text):
+        self.log.write(text)
+        if self.terminal is not None:
+            try:
+                self.terminal.write(text)
+            except OSError:
+                self.terminal = None
+
+    def flush(self):
+        self.log.flush()
+        if self.terminal is not None:
+            try:
+                self.terminal.flush()
+            except OSError:
+                self.terminal = None
+
+
+
 def main():
     mode = sys.argv[1]
     if mode == "inspect":
@@ -1002,7 +1139,16 @@ def main():
         print("Read-only observation finished. No services changed.", flush=True)
         return
     require(os.geteuid() == 0, "The supervisor requires root")
-    if mode == "submit":
+    if mode in {"development-session", "rollback-session"}:
+        sys.stdout = sys.stderr = SessionReport(STATE / "report", sys.stdout)
+    if mode == "submit-session":
+        submit(sys.argv[2], sys.argv[3], development=True)
+    elif mode == "development-session":
+        # -I drops the script directory. Import only the recorded observer
+        # bundle from the trusted, root-owned trial directory.
+        sys.path.insert(0, str(STATE))
+        switch(phase4a=True, development=True)
+    elif mode == "submit":
         submit(sys.argv[2], sys.argv[3])
     elif mode == "submit-phase4a":
         submit(sys.argv[2], sys.argv[3], phase4a=True)
@@ -1010,7 +1156,7 @@ def main():
         switch()
     elif mode == "switch-phase4a":
         switch(phase4a=True)
-    elif mode == "rollback":
+    elif mode in {"rollback", "rollback-session"}:
         # ExecStopPost is managed by PID 1 and runs after the worker cgroup stops.
         try:
             rollback()
@@ -1019,8 +1165,11 @@ def main():
             result = "rollback-unconfirmed"
         else:
             success = os.environ.get("SERVICE_RESULT") == "success"
-            result = "pass" if success and (STATE / "measurement-pass").exists() else "trial-failed"
-        if result != "pass":
+            if success and (STATE / "session-complete").exists():
+                result = "session-complete"
+            else:
+                result = "pass" if success and (STATE / "measurement-pass").exists() else "trial-failed"
+        if result not in {"pass", "session-complete"}:
             try:
                 failure_evidence()
             except Exception as error:
@@ -1030,7 +1179,7 @@ def main():
         done.chmod(0o644)
         print("FINAL:", result, flush=True)
         done.rename(STATE / "result")
-        sys.exit(0 if result == "pass" else 1)
+        sys.exit(0 if result in {"pass", "session-complete"} else 1)
     else:
         raise TrialError("Unsupported mode")
 

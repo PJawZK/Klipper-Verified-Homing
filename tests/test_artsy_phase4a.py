@@ -101,6 +101,7 @@ class Phase4ATest(unittest.TestCase):
 
     def test_webhook_consumed_even_on_failed_first_request(self):
         printer = Mock(command_error=ValueError)
+        printer.is_shutdown.return_value = False
         observer.install(printer)
         endpoint, handler = printer.lookup_object.return_value.register_endpoint.call_args.args
         self.assertEqual(endpoint, observer.ENDPOINT)
@@ -112,6 +113,42 @@ class Phase4ATest(unittest.TestCase):
                 handler(Mock())
         seek.assert_called_once()
         self.assertFalse(first.send.call_args.args[0]["pass"])
+        printer.invoke_shutdown.assert_called_once()
+
+    def test_development_rearms_only_after_valid_outcomes(self):
+        printer = Mock(command_error=ValueError)
+        printer.is_shutdown.return_value = False
+        observer.install(printer, development=True)
+        methods = dict(item.args for item in
+                       printer.lookup_object.return_value.register_endpoint.call_args_list)
+        handle = methods[observer.ENDPOINT]
+        release = methods["kvh/release_artsy_xy"]
+        with self.assertRaisesRegex(ValueError, "healthy completed"):
+            release(Mock())
+
+        def observe(printer, capability, report, budget):
+            report.update(outcome="no_trigger", safe_to_rollback=True, y_untrusted=True)
+
+        first, second = Mock(), Mock()
+        first.get_float.return_value = 119.25
+        second.get_float.return_value = 80.
+        with (patch.object(observer, "observe", side_effect=observe) as seek,
+              patch.object(observer, "release_xy") as native_release,
+              self.assertLogs(level="INFO")):
+            handle(first)
+            released = Mock()
+            release(released)
+            native_release.assert_called_once_with(printer)
+            released.send.assert_called_once_with({"released": True})
+            handle(second)
+        self.assertEqual([entry.args[-1] for entry in seek.call_args_list], [119.25, 80.])
+        self.assertEqual(first.send.call_args.args[0]["outcome"], "no_trigger")
+
+        with (patch.object(observer, "observe", side_effect=ValueError("uncertain stop")),
+              self.assertLogs(level="INFO")):
+            handle(first)
+        with self.assertRaisesRegex(ValueError, "already consumed"):
+            handle(second)
         printer.invoke_shutdown.assert_called_once()
 
     def test_pending_rpc_is_not_replayed_and_leaves_rollback_fenced(self):

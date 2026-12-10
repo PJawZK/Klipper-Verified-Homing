@@ -1,7 +1,9 @@
-"""Single-use Artsy Y+ observation, loaded only by the detached trial."""
+"""Artsy Y+ observation, loaded only by the trial or development session."""
 
 import json
 import logging
+import math
+import os
 import sys
 from pathlib import Path
 
@@ -85,7 +87,7 @@ def prepare_motor_enable(printer, drivers, move):
             raise printer.command_error(f"Native {motor} enable did not complete")
 
 
-def observe(printer, capability, report):
+def observe(printer, capability, report, budget=BUDGET):
     from extras.homing import HomingMove
     from extras.tmc2209 import TMC2209
     from mcu import MCU_endstop, MCU_trsync
@@ -110,6 +112,8 @@ def observe(printer, capability, report):
     if (set(motors) != MOTORS or endstop.get_mcu() is not toolhead.mcu
             or any(s.get_mcu() is not toolhead.mcu for s in motors.values())):
         raise printer.command_error("Unexpected Artsy Y endstop participants")
+    if not math.isfinite(budget) or not max(s.get_step_dist() for s in motors.values()) <= budget <= BUDGET:
+        raise printer.command_error("Search distance outside the authorized Y+ envelope")
     drivers = {motor: printer.lookup_object("tmc2209 " + motor) for motor in sorted(motors)}
     if any(not isinstance(d, TMC2209) or d.fields.get_field("sgthrs") != THRESHOLD
            for d in drivers.values()):
@@ -120,7 +124,7 @@ def observe(printer, capability, report):
 
     start_y = toolhead.get_position()[1]
     report["safe_to_rollback"] = False
-    ref = toolhead.begin_homing_reference(1, (start_y, start_y + BUDGET), observation=capability)
+    ref = toolhead.begin_homing_reference(1, (start_y, start_y + budget), observation=capability)
     move = None
     before = None
     native_completed = False
@@ -138,7 +142,7 @@ def observe(printer, capability, report):
             for motor, driver in drivers.items():
                 report["current_applied"][motor] = prepare_current(driver, move, report["uart"])
             target = toolhead.get_position(homing_ref=ref)
-            target[1] += BUDGET
+            target[1] += budget
             move.homing_move(target, SPEED, probe_pos=True, check_triggered=False)
             native_completed = True
         finally:
@@ -151,15 +155,23 @@ def observe(printer, capability, report):
         halt = {sp.stepper_name: sp.halt_pos for sp in move.stepper_positions}
         stopped = xy_displacement(kin, distances, start, halt)
         report["commanded_halt_xy"] = stopped
-        if not (0 < stopped[1] <= BUDGET + 1.e-9 and abs(stopped[0]) <= 1.e-9):
+        quantization = max(distances.values())
+        if not (0 <= stopped[1] <= budget + 1.e-9 and abs(stopped[0]) <= 1.e-9):
             raise printer.command_error("Observation halt counters outside the authorized travel")
         if name not in move.confirmed_triggers:
-            raise printer.command_error("No trigger within the authorized travel")
-        trigger = {sp.stepper_name: sp.trig_pos for sp in move.stepper_positions}
-        travel = xy_displacement(kin, distances, start, trigger)
-        if not (0 < travel[1] <= stopped[1] and abs(travel[0]) <= 1.e-9):
-            raise printer.command_error("Observation trigger counters outside the authorized travel")
-        report["commanded_overrun_xy"] = xy_displacement(kin, distances, trigger, halt)
+            if budget - stopped[1] > quantization + 1.e-9:
+                raise printer.command_error("No trigger and commanded halt short of the search limit")
+            outcome = "no_trigger"
+        else:
+            trigger = {sp.stepper_name: sp.trig_pos for sp in move.stepper_positions}
+            travel = xy_displacement(kin, distances, start, trigger)
+            if travel[1] == 0 and abs(travel[0]) <= 1.e-9:
+                report["outcome"] = "premature_trigger"
+                raise printer.command_error("Trigger registered before positive Y travel")
+            if not (0 < travel[1] <= stopped[1] and abs(travel[0]) <= 1.e-9):
+                raise printer.command_error("Observation trigger counters outside the authorized travel")
+            report["commanded_overrun_xy"] = xy_displacement(kin, distances, trigger, halt)
+            outcome = "trigger"
     finally:
         try:
             toolhead.finish_homing_reference(ref)
@@ -191,22 +203,74 @@ def observe(printer, capability, report):
         raise printer.command_error("Native stop, driver restoration or Y invalidation unconfirmed")
 
 
-def install(printer):
+    report["outcome"] = outcome
+
+
+def release_xy(printer):
+    from mcu import RetryAsyncCommand
+
+    toolhead = printer.lookup_object("toolhead")
+    if toolhead._homing_reference is not None or printer.is_shutdown():
+        raise printer.command_error("XY release requires idle development motion")
+    sd = printer.lookup_object("virtual_sdcard", None)
+    if sd is not None and (sd.is_active() or sd.current_file is not None):
+        raise printer.command_error("XY release requires no queued or active print")
+    toolhead.wait_moves()
+    enables = printer.lookup_object("stepper_enable")
+    lines = {name: enables.lookup_enable(name) for name in sorted(MOTORS)}
+    if not all(line.has_dedicated_enable() for line in lines.values()):
+        raise printer.command_error("XY release requires dedicated XY enable pins")
+    reactor = printer.get_reactor()
+    deadline = reactor.monotonic() + RetryAsyncCommand.TIMEOUT_TIME
+    pending = object()
+    print_time = toolhead.get_last_move_time()
+    completions = []
+    helpers = {name: printer.lookup_object("tmc2209 " + name).get_status.__self__
+               for name in lines}
+    for name, line in lines.items():
+        if line.is_motor_enabled():
+            line.motor_disable(print_time)
+            helper = helpers[name]
+            callback = getattr(helper, "_artsy_enable_completion", None)
+            if callback is None:
+                raise printer.command_error(f"{name} disable callback not scheduled")
+            completions.append(callback)
+    for callback in completions:
+        if callback.wait(deadline, pending) is pending:
+            raise printer.command_error("XY disable callback timed out")
+    toolhead.wait_moves()
+    if (reactor.monotonic() >= deadline or printer.is_shutdown()
+            or any(line.is_motor_enabled() for line in lines.values())):
+        raise printer.command_error("XY release could not be confirmed")
+    # Hand repositioning can change the motor phase relative to the counters.
+    for helper in helpers.values():
+        helper.mcu_phase_offset = None
+
+
+def install(printer, development=False):
     capability = printer._artsy_y_observation = object()
-    consumed = False
+    printer._artsy_dev_session = development
+    available = True
+    healthy = False
 
     def request(web_request):
-        nonlocal consumed
-        if consumed:
-            raise printer.command_error("Artsy observation already consumed")
-        consumed = True
-        report = {"axis": "y", "direction": 1, "budget": BUDGET, "speed": SPEED,
+        nonlocal available, healthy
+        if not available or printer.is_shutdown():
+            raise printer.command_error("Artsy observation unavailable or already consumed")
+        budget = web_request.get_float("budget", BUDGET) if development else BUDGET
+        available = healthy = False
+        report = {"axis": "y", "direction": 1, "budget": budget, "speed": SPEED,
                   "requested_run_current": CURRENT, "configured_sgthrs": THRESHOLD,
                   "reference_accepted": False, "uart": [], "pass": False}
         try:
-            observe(printer, capability, report)
-            report["pass"] = True
+            observe(printer, capability, report, budget)
+            report["pass"] = report["outcome"] == "trigger"
+            healthy = True
+            available = development
+            if not development and not report["pass"]:
+                report["error"] = "No trigger within the authorized travel"
         except Exception as error:
+            report.setdefault("outcome", "failure")
             report["error"] = str(error)
             if not report.get("safe_to_rollback"):
                 printer.invoke_shutdown("Artsy Y+ observation failed")
@@ -215,7 +279,23 @@ def install(printer):
             logging.info("Artsy Y+ observation: %s", json.dumps(report, sort_keys=True))
         web_request.send(report)
 
-    printer.lookup_object("webhooks").register_endpoint(ENDPOINT, request)
+    def release(web_request):
+        nonlocal available, healthy
+        if not available or not healthy:
+            raise printer.command_error("XY release requires a healthy completed observation")
+        available = healthy = False
+        try:
+            release_xy(printer)
+        except Exception:
+            printer.invoke_shutdown("Artsy XY release unconfirmed")
+            raise
+        available = True
+        web_request.send({"released": True})
+
+    webhooks = printer.lookup_object("webhooks")
+    webhooks.register_endpoint(ENDPOINT, request)
+    if development:
+        webhooks.register_endpoint("kvh/release_artsy_xy", release)
 
 
 def main():
@@ -229,7 +309,7 @@ def main():
             super().__init__(*args, **kwargs)
             if self.get_start_args()["start_reason"] != "startup":
                 raise RuntimeError("The Artsy observer cannot restart")
-            install(self)
+            install(self, development=os.environ.get("KVH_ARTSY_SESSION") == "1")
 
     klippy.Printer = ObservationPrinter
     klippy.main()

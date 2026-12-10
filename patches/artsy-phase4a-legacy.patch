@@ -8,7 +8,7 @@
 
      def check_position(self, pos):
          axis = self.axis
-@@ -496,18 +497,26 @@
+@@ -496,18 +497,29 @@
          raise self.printer.command_error("Private homing reference blocks motion")
 
      def check_homing_command(self, command):
@@ -25,22 +25,26 @@
          self.check_homing_reference()
 
 -    def begin_homing_reference(self, axis, limits):
-+    def begin_homing_reference(self, axis, limits, *, observation=None):
-         self.check_homing_reference()
+-        self.check_homing_reference()
 -        # This experimental interface is restricted to MCU file output.
 -        if (not self.mcu.is_fileoutput() or self.printer.is_shutdown()
 -                or self.printer.get_start_args().get("apiserver")
++    def begin_homing_reference(self, axis, limits, *, observation=None):
 +        live_observation = (
 +            observation is not None and axis == 1
 +            and not self.mcu.is_fileoutput()
 +            and observation is getattr(self.printer, "_artsy_y_observation", None))
++        rearm_observation = (live_observation and self._homing_reference is None
++                             and getattr(self.printer, "_artsy_dev_session", False))
++        if not rearm_observation:
++            self.check_homing_reference()
 +        isolated_fixture = (self.mcu.is_fileoutput()
 +                            and not self.printer.get_start_args().get("apiserver"))
 +        if (not (isolated_fixture or live_observation) or self.printer.is_shutdown()
                  or self.kin.__class__.__module__ != "kinematics.corexy"
                  or axis not in (0, 1)):
              raise self.printer.command_error("Unsupported private homing reference")
-@@ -519,6 +528,7 @@
+@@ -519,6 +531,7 @@
                  or not lo <= self.commanded_pos[axis] <= hi or not lo < hi):
              raise self.printer.command_error("Invalid private homing limits")
          ref = HomingReference(self, axis, (lo, hi))
@@ -48,7 +52,7 @@
          self._homing_reference = ref
          try:
              self.wait_moves()
-@@ -533,7 +543,7 @@
+@@ -533,7 +546,7 @@
          if (ref is None or ref is not self._homing_reference
                  or ref.closing or ref.in_move):
              raise self.printer.command_error("Private homing reference is busy or unknown")
@@ -57,7 +61,7 @@
              raise self.printer.command_error("Private homing requires two completed seeks")
          ref.closing = True
          previous = ref.published
-@@ -570,7 +580,7 @@
+@@ -570,7 +583,7 @@
 
      def release_homing_reference(self, ref, distance, budget):
          self.check_homing_reference(ref)
@@ -119,7 +123,7 @@
 -        self.printer.get_reactor().register_callback(cb)
 +        completion = self.printer.get_reactor().register_callback(cb)
 +        if getattr(self.printer, "_artsy_y_observation", None) is not None:
-+            self._artsy_enable_completion = completion if is_enable else None
++            self._artsy_enable_completion = completion
      def _handle_connect(self):
          # Check if using step on both edges optimization
          pulse_duration, step_both_edge = self.stepper.get_pulse_duration()

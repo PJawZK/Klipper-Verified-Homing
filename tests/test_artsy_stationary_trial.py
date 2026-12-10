@@ -164,6 +164,58 @@ class StationaryTrialTest(unittest.TestCase):
         self.assertTrue(trial.FENCE.exists())
         self.evidence.assert_called_once()
 
+    def test_development_session_runs_two_observations_in_one_host_switch(self):
+        from types import SimpleNamespace
+        settings = SimpleNamespace(BUDGET=119.25, CURRENT=0.7, SPEED=75, THRESHOLD=130)
+        clean = {"safe_to_rollback": True, "reference_accepted": False, "y_untrusted": True}
+        status = {"process_id": 2323, "state": "ready"}
+        replies = [status, {**clean, "budget": 119.25, "outcome": "no_trigger"}, status,
+                   {"released": True}, status, {**clean, "budget": 80., "outcome": "trigger"}]
+        with (patch.dict(trial.sys.modules, {"observer": settings}),
+              patch.object(trial, "phase4a_launcher", return_value=trial.STATE / "observer.py"),
+              patch.object(trial, "read_session_input", side_effect=["1", "3", "2", "80", "1", "6"]),
+              patch.object(trial, "rpc_once", side_effect=replies) as request):
+            trial.switch(phase4a=True, development=True)
+        self.assertEqual(self.events, [("stop", trial.ORIGINAL), ("launch", trial.CANDIDATE)])
+        trial.check_inputs.assert_called_once()
+        self.assertEqual([call.args[1] for call in request.call_args_list],
+                         ["info", "kvh/observe_artsy_y", "info", "kvh/release_artsy_xy",
+                          "info", "kvh/observe_artsy_y"])
+        self.assertEqual([call.args[2] for call in request.call_args_list
+                          if call.args[1] == "kvh/observe_artsy_y"],
+                         [{"budget": 119.25}, {"budget": 80.}])
+        self.finish("session-complete")
+        self.assertEqual(self.original, 2222)
+
+    def test_development_session_does_not_seek_on_start_or_attendance_eof(self):
+        from types import SimpleNamespace
+        settings = SimpleNamespace(BUDGET=119.25, CURRENT=0.7, SPEED=75, THRESHOLD=130)
+        with (patch.dict(trial.sys.modules, {"observer": settings}),
+              patch.object(trial, "phase4a_launcher", return_value=trial.STATE / "observer.py"),
+              patch.object(trial, "read_session_input", side_effect=EOFError),
+              patch.object(trial, "rpc_once") as request):
+            trial.switch(phase4a=True, development=True)
+        request.assert_not_called()
+        self.finish("session-complete")
+        self.assertEqual(self.original, 2222)
+
+    def test_development_disconnect_after_seek_submission_keeps_fence(self):
+        from types import SimpleNamespace
+        settings = SimpleNamespace(BUDGET=119.25, CURRENT=0.7, SPEED=75, THRESHOLD=130)
+        with (patch.dict(trial.sys.modules, {"observer": settings}),
+              patch.object(trial, "phase4a_launcher", return_value=trial.STATE / "observer.py"),
+              patch.object(trial, "read_session_input", return_value="1"),
+              patch.object(trial, "rpc_once", side_effect=[
+                  {"process_id": 2323, "state": "ready"}, trial.RPCPending("lost reply"), {}]) as request,
+              self.assertRaisesRegex(trial.RPCPending, "lost reply")):
+            trial.switch(phase4a=True, development=True)
+        self.assertEqual([call.args[1] for call in request.call_args_list],
+                         ["info", "kvh/observe_artsy_y", "emergency_stop"])
+        self.finish("rollback-unconfirmed")
+        self.assertEqual(self.candidate, 0)
+        self.assertEqual(self.original, 0)
+        self.assertTrue(trial.FENCE.exists())
+
     def test_partial_candidate_start_is_rolled_back(self):
         self.fail_start = True
         with self.assertRaisesRegex(trial.TrialError, "partial start"):
