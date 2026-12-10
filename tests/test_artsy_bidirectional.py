@@ -53,9 +53,14 @@ class PairTest(unittest.TestCase):
             "mcu": SimpleNamespace(MCU_trsync=SimpleNamespace(REASON_ENDSTOP_HIT=1)),
         }))
         stack.enter_context(patch.object(observer, "observation_context", return_value=self.context))
-        def seek(printer, capability, report, budget, *, ref):
+        def seek(printer, capability, report, budget, *, ref, expected_start=None,
+                 expected_provenance=None):
             self.assertIs(ref, self.ref)
             self.calls.append(report["direction"])
+            if report["direction"] < 0:
+                self.assertEqual(expected_start, self.release["end"])
+                self.assertEqual(expected_provenance, self.first["counter_provenance_after"])
+                report["pair_start_verified"] = True
             report.update(self.first if report["direction"] > 0 else self.second)
         self.seek = stack.enter_context(patch.object(observer, "observe", side_effect=seek))
         self.backoff = stack.enter_context(patch.object(observer, "_release_pair", return_value=self.release))
@@ -147,6 +152,34 @@ class PairTest(unittest.TestCase):
         self.toolhead.release_homing_reference.assert_called_once_with(
             self.ref, -5., 5., speed=20.)
         self.toolhead.dwell.assert_called_once_with(1.)
+
+    def test_prearm_counter_mismatch_and_disabled_motor_are_rejected(self):
+        enables = self.printer.lookup_object.return_value
+        enables.lookup_enable.return_value.is_motor_enabled.return_value = True
+        for name, motor in self.motors.items():
+            motor.get_counter_provenance.return_value = self.epoch[name]
+            motor.get_mcu_position.return_value = self.release["end"][name]
+        observer._assert_pair_start(self.printer, self.toolhead, self.ref, self.motors,
+                                    self.release["end"], self.epoch)
+        self.motors["stepper_x"].get_mcu_position.return_value += 1
+        with self.assertRaisesRegex(ValueError, "Counter continuity lost before opposite seek"):
+            observer._assert_pair_start(self.printer, self.toolhead, self.ref, self.motors,
+                                        self.release["end"], self.epoch)
+        enables.lookup_enable.return_value.is_motor_enabled.return_value = False
+        with self.assertRaisesRegex(ValueError, "motor disabled before opposite seek"):
+            observer._assert_pair_start(self.printer, self.toolhead, self.ref, self.motors,
+                                        self.release["end"], self.epoch)
+        self.toolhead.release_homing_reference.assert_not_called()
+
+    def test_opposite_seek_never_reenables_a_disabled_motor(self):
+        enables = self.printer.lookup_object.return_value
+        enables.lookup_enable.return_value.is_motor_enabled.return_value = False
+        move = Mock()
+        move.preparation_deadline.return_value = 10.
+        with self.assertRaisesRegex(ValueError, "disabled between combined seeks"):
+            observer.prepare_motor_enable(self.printer, {"stepper_x": Mock()}, move,
+                                          allow_enable=False)
+        enables.motor_debug_enable.assert_not_called()
 
     def test_excessive_overrun_is_rejected_before_release_motion(self):
         self.printer.lookup_object.return_value = self.toolhead
