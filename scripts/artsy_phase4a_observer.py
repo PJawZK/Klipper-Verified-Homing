@@ -1,4 +1,4 @@
-"""Artsy Y+ observation, loaded only by the trial or development session."""
+"""Artsy directional observations, loaded only by the trial or development session."""
 
 import json
 import logging
@@ -8,11 +8,20 @@ import sys
 from pathlib import Path
 
 BUDGET = 119.25
+# Proposed experimental ceilings, not physical containment measurements.
+# Independent Y- uses the same maximum as Y+. The opposite pair leg
+# requires its own explicitly selected ceiling and prior Y- observation.
+PAIR_BUDGET = 238.5
+RELEASE_DISTANCE = 5.
+RELEASE_SPEED = 20.
+RELEASE_SETTLE = 1.
 SPEED = 75.
 CURRENT = 0.7
 THRESHOLD = 130
 MOTORS = {"stepper_x", "stepper_y"}
 ENDPOINT = "kvh/observe_artsy_y"
+ENDPOINT_NEGATIVE = "kvh/observe_artsy_y_negative"
+ENDPOINT_PAIR = "kvh/observe_artsy_y_pair"
 
 
 def prepare_current(driver, move, report):
@@ -87,16 +96,21 @@ def prepare_motor_enable(printer, drivers, move):
             raise printer.command_error(f"Native {motor} enable did not complete")
 
 
-def observe(printer, capability, report, budget=BUDGET):
-    from extras.homing import HomingMove
-    from extras.tmc2209 import TMC2209
-    from mcu import MCU_endstop, MCU_trsync
-    from verified_homing import xy_displacement
+def _is_live_host(toolhead):
+    return not toolhead.mcu.is_fileoutput()
 
-    report["safe_to_rollback"] = True  # Admission below is read-only.
+
+def observation_context(printer, direction, budget, paired=False):
+    from extras.tmc2209 import TMC2209
+    from mcu import MCU_endstop
+
+    if (type(direction) is not int or direction not in (-1, 1)
+            or ((direction < 0 or paired)
+                and not getattr(printer, "_artsy_dev_session", False))):
+        raise printer.command_error("Unsupported Artsy observation direction or mode")
     toolhead = printer.lookup_object("toolhead")
     kin = toolhead.get_kinematics()
-    if (kin.__class__.__module__ != "kinematics.corexy" or toolhead.mcu.is_fileoutput()
+    if (kin.__class__.__module__ != "kinematics.corexy" or not _is_live_host(toolhead)
             or printer.get_state_message()[1] != "ready"
             or toolhead.max_velocity < SPEED or not 0 < toolhead.max_accel <= 50000):
         raise printer.command_error("Unexpected Artsy motion settings")
@@ -112,19 +126,44 @@ def observe(printer, capability, report, budget=BUDGET):
     if (set(motors) != MOTORS or endstop.get_mcu() is not toolhead.mcu
             or any(s.get_mcu() is not toolhead.mcu for s in motors.values())):
         raise printer.command_error("Unexpected Artsy Y endstop participants")
-    if not math.isfinite(budget) or not max(s.get_step_dist() for s in motors.values()) <= budget <= BUDGET:
-        raise printer.command_error("Search distance outside the authorized Y+ envelope")
+    ceiling = PAIR_BUDGET if paired and direction < 0 else BUDGET
+    if not math.isfinite(budget) or not max(s.get_step_dist() for s in motors.values()) <= budget <= ceiling:
+        raise printer.command_error("Search distance outside the authorized directional envelope")
     drivers = {motor: printer.lookup_object("tmc2209 " + motor) for motor in sorted(motors)}
     if any(not isinstance(d, TMC2209) or d.fields.get_field("sgthrs") != THRESHOLD
            for d in drivers.values()):
         raise printer.command_error("Unexpected Artsy StallGuard settings")
+    return toolhead, kin, rail, endstop, name, motors, drivers
+
+
+def observe(printer, capability, report, budget=BUDGET, *, ref=None):
+    from extras.homing import HomingMove
+    from mcu import MCU_trsync
+    from verified_homing import xy_displacement
+
+    own_reference = ref is None
+    direction = report.setdefault("direction", 1)
+    report["safe_to_rollback"] = own_reference  # Admission below is read-only.
+    report["leg_confirmed"] = False
+    toolhead, kin, rail, endstop, name, motors, drivers = observation_context(
+        printer, direction, budget, paired=not own_reference)
+    endstops = rail.get_endstops()
+    if not own_reference:
+        toolhead.check_homing_reference(ref)
+        if not (ref.observation_only and ref.observation_pair):
+            raise printer.command_error("Shared reference is not an Artsy observation pair")
 
     def provenance():
         return {name: motor.get_counter_provenance() for name, motor in motors.items()}
 
-    start_y = toolhead.get_position()[1]
     report["safe_to_rollback"] = False
-    ref = toolhead.begin_homing_reference(1, (start_y, start_y + budget), observation=capability)
+    if own_reference:
+        start_y = toolhead.get_position()[1]
+        limits = tuple(sorted((start_y, start_y + direction * budget)))
+        kwargs = {"observation": capability}
+        if direction < 0:
+            kwargs["observation_direction"] = direction
+        ref = toolhead.begin_homing_reference(1, limits, **kwargs)
     move = None
     before = None
     native_completed = False
@@ -142,7 +181,7 @@ def observe(printer, capability, report, budget=BUDGET):
             for motor, driver in drivers.items():
                 report["current_applied"][motor] = prepare_current(driver, move, report["uart"])
             target = toolhead.get_position(homing_ref=ref)
-            target[1] += budget
+            target[1] += direction * budget
             move.homing_move(target, SPEED, probe_pos=True, check_triggered=False)
             native_completed = True
         finally:
@@ -156,10 +195,11 @@ def observe(printer, capability, report, budget=BUDGET):
         stopped = xy_displacement(kin, distances, start, halt)
         report["commanded_halt_xy"] = stopped
         quantization = max(distances.values())
-        if not (0 <= stopped[1] <= budget + 1.e-9 and abs(stopped[0]) <= 1.e-9):
+        signed_halt = direction * stopped[1]
+        if not (0 <= signed_halt <= budget + 1.e-9 and abs(stopped[0]) <= 1.e-9):
             raise printer.command_error("Observation halt counters outside the authorized travel")
         if name not in move.confirmed_triggers:
-            if budget - stopped[1] > quantization + 1.e-9:
+            if budget - signed_halt > quantization + 1.e-9:
                 raise printer.command_error("No trigger and commanded halt short of the search limit")
             outcome = "no_trigger"
         else:
@@ -167,14 +207,15 @@ def observe(printer, capability, report, budget=BUDGET):
             travel = xy_displacement(kin, distances, start, trigger)
             if travel[1] == 0 and abs(travel[0]) <= 1.e-9:
                 report["outcome"] = "premature_trigger"
-                raise printer.command_error("Trigger registered before positive Y travel")
-            if not (0 < travel[1] <= stopped[1] and abs(travel[0]) <= 1.e-9):
+                raise printer.command_error("Trigger registered before commanded Y travel")
+            if not (0 < direction * travel[1] <= signed_halt and abs(travel[0]) <= 1.e-9):
                 raise printer.command_error("Observation trigger counters outside the authorized travel")
             report["commanded_overrun_xy"] = xy_displacement(kin, distances, trigger, halt)
             outcome = "trigger"
     finally:
         try:
-            toolhead.finish_homing_reference(ref)
+            if own_reference:
+                toolhead.finish_homing_reference(ref)
         finally:
             if move is not None:
                 report.update(
@@ -185,7 +226,7 @@ def observe(printer, capability, report, budget=BUDGET):
                     mcu_stop=endstop._dispatch.stop_results,
                     homing_uart=getattr(move, "driver_cleanup_results", []),
                     counter_provenance_after=provenance())
-        stop = report["mcu_stop"]
+        stop = report.get("mcu_stop", ())
         confirmed_reasons = (MCU_trsync.REASON_ENDSTOP_HIT, MCU_trsync.REASON_HOST_REQUEST,
                              MCU_trsync.REASON_PAST_END_TIME)
         report["current_after"] = {
@@ -193,17 +234,125 @@ def observe(printer, capability, report, budget=BUDGET):
             for motor, d in drivers.items()}
         y_untrusted = "y" not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
         report["y_untrusted"] = y_untrusted
-        report["safe_to_rollback"] = (
+        report["leg_confirmed"] = (
             native_completed and not printer.is_shutdown() and y_untrusted
             and before == report["counter_provenance_after"]
             and report["current_before"] == report["current_after"]
             and len(stop) == 1 and stop[0][0] == toolhead.mcu.get_name()
             and stop[0][1] in confirmed_reasons and stop[0][2] is None)
-    if not report["safe_to_rollback"]:
+        report["safe_to_rollback"] = own_reference and report["leg_confirmed"]
+    if not report["leg_confirmed"]:
         raise printer.command_error("Native stop, driver restoration or Y invalidation unconfirmed")
 
-
     report["outcome"] = outcome
+
+
+def _release_pair(printer, ref, first, motors, kin, distances):
+    """Use one private reference and keep motor counters continuous."""
+    from verified_homing import xy_displacement
+
+    toolhead = printer.lookup_object("toolhead")
+    enables = printer.lookup_object("stepper_enable")
+
+    def sample():
+        toolhead.check_homing_reference(ref)
+        toolhead.flush_step_generation()
+        if not all(enables.lookup_enable(name).is_motor_enabled() for name in motors):
+            raise printer.command_error("XY enable state changed during combined observation")
+        provenance = {name: motor.get_counter_provenance() for name, motor in motors.items()}
+        if provenance != first["counter_provenance_after"]:
+            raise printer.command_error("Counter provenance changed during release")
+        return {name: motor.get_mcu_position() for name, motor in motors.items()}
+
+    start = sample()
+    if start != first["halt"]:
+        raise printer.command_error("Counter continuity lost before release")
+    ref.observation_release_authorized = True
+    toolhead.release_homing_reference(ref, -RELEASE_DISTANCE, RELEASE_DISTANCE,
+                                      speed=RELEASE_SPEED)
+    toolhead.wait_moves()
+    toolhead.dwell(RELEASE_SETTLE)
+    toolhead.wait_moves()
+    end = sample()
+    delta = xy_displacement(kin, distances, start, end)
+    quantization = max(distances.values())
+    if (abs(delta[0]) > 1.e-9 or not 0 < -delta[1] <= RELEASE_DISTANCE + 1.e-9
+            or RELEASE_DISTANCE + delta[1] > quantization + 1.e-9
+            or first["commanded_overrun_xy"][1] + delta[1] >= 0):
+        raise printer.command_error("Commanded release outside the reviewed inward movement")
+    return {"start": start, "end": end, "commanded_xy": delta,
+            "speed": RELEASE_SPEED, "settle_seconds": RELEASE_SETTLE}
+
+
+def observe_pair(printer, capability, report, first_budget, second_budget):
+    """Observe Y+ / release / Y- without publishing a homed coordinate."""
+    from mcu import MCU_trsync
+    from verified_homing import xy_displacement
+
+    report["safe_to_rollback"] = True
+    toolhead, kin, rail, _, _, motors, _ = observation_context(
+        printer, 1, first_budget, paired=True)
+    observation_context(printer, -1, second_budget, paired=True)
+    distances = {name: motor.get_step_dist() for name, motor in motors.items()}
+    lo, hi = rail.get_range()
+    report.update(expected_span=hi - lo, legs=[], reference_accepted=False,
+                  release_distance=RELEASE_DISTANCE, release_speed=RELEASE_SPEED)
+    origin = toolhead.get_position()[1]
+    report["safe_to_rollback"] = False
+    ref = toolhead.begin_homing_reference(
+        1, (origin - RELEASE_DISTANCE - second_budget, origin + first_budget),
+        observation=capability, observation_direction=1, observation_pair=True)
+    completed = False
+    try:
+        first = {"direction": 1, "budget": first_budget, "uart": []}
+        report["legs"].append(first)
+        report["stage"] = "first"
+        observe(printer, capability, first, first_budget, ref=ref)
+        if not first["leg_confirmed"]:
+            raise printer.command_error("First seek stop or cleanup unconfirmed")
+        if first["outcome"] == "no_trigger":
+            report["outcome"] = "no_trigger"
+            completed = True
+            return
+        if first["outcome"] != "trigger" or first["mcu_stop"][0][1] != MCU_trsync.REASON_ENDSTOP_HIT:
+            raise printer.command_error("First seek has no confirmed native endpoint trigger")
+        report["stage"] = "release"
+        release = report["release"] = _release_pair(printer, ref, first, motors, kin, distances)
+        second = {"direction": -1, "budget": second_budget, "uart": []}
+        report["legs"].append(second)
+        report["stage"] = "second"
+        observe(printer, capability, second, second_budget, ref=ref)
+        if (not second["leg_confirmed"]
+                or second["start"] != release["end"]
+                or second["counter_provenance_before"] != first["counter_provenance_after"]
+                or second["counter_provenance_after"] != first["counter_provenance_after"]):
+            raise printer.command_error("Counter continuity or stop lost in opposite seek")
+        if second["outcome"] == "no_trigger":
+            report["outcome"] = "no_trigger"
+            completed = True
+            return
+        if second["outcome"] != "trigger" or second["mcu_stop"][0][1] != MCU_trsync.REASON_ENDSTOP_HIT:
+            raise printer.command_error("Opposite seek has no confirmed native endpoint trigger")
+        span = xy_displacement(kin, distances, first["trigger"], second["trigger"])
+        approach = xy_displacement(kin, distances, second["start"], second["trigger"])
+        segments = (first["commanded_overrun_xy"], release["commanded_xy"], approach)
+        if (abs(span[0]) > 1.e-9 or span[1] >= 0
+                or any(abs(sum(segment[i] for segment in segments) - span[i]) > 1.e-8
+                       for i in range(2))):
+            raise printer.command_error("Combined commanded displacement is inconsistent")
+        report.update(outcome="pair_observed", stage="complete",
+                      trigger_to_trigger_xy=span, commanded_span=-span[1],
+                      span_error=-span[1] - report["expected_span"])
+        # A completed observation is not acceptance, even if the span matches.
+        completed = True
+    finally:
+        toolhead.finish_homing_reference(ref)
+        report["y_untrusted"] = (
+            "y" not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"])
+        report["safe_to_rollback"] = (
+            completed and not printer.is_shutdown() and report["y_untrusted"])
+        if completed and not report["safe_to_rollback"]:
+            raise printer.command_error("Combined reference invalidation unconfirmed")
 
 
 def release_xy(printer):
@@ -252,19 +401,22 @@ def install(printer, development=False):
     printer._artsy_dev_session = development
     available = True
     healthy = False
+    negative_observed = False
 
-    def request(web_request):
-        nonlocal available, healthy
+    def request(web_request, direction=1):
+        nonlocal available, healthy, negative_observed
         if not available or printer.is_shutdown():
             raise printer.command_error("Artsy observation unavailable or already consumed")
         budget = web_request.get_float("budget", BUDGET) if development else BUDGET
         available = healthy = False
-        report = {"axis": "y", "direction": 1, "budget": budget, "speed": SPEED,
+        report = {"axis": "y", "direction": direction, "budget": budget, "speed": SPEED,
                   "requested_run_current": CURRENT, "configured_sgthrs": THRESHOLD,
                   "reference_accepted": False, "uart": [], "pass": False}
         try:
             observe(printer, capability, report, budget)
             report["pass"] = report["outcome"] == "trigger"
+            if direction < 0 and report["pass"]:
+                negative_observed = True
             healthy = True
             available = development
             if not development and not report["pass"]:
@@ -273,10 +425,36 @@ def install(printer, development=False):
             report.setdefault("outcome", "failure")
             report["error"] = str(error)
             if not report.get("safe_to_rollback"):
-                printer.invoke_shutdown("Artsy Y+ observation failed")
-            logging.exception("Artsy Y+ observation failed")
+                printer.invoke_shutdown("Artsy directional observation failed")
+            logging.exception("Artsy directional observation failed")
         finally:
-            logging.info("Artsy Y+ observation: %s", json.dumps(report, sort_keys=True))
+            logging.info("Artsy Y%s observation: %s", "+" if direction > 0 else "-",
+                         json.dumps(report, sort_keys=True))
+        web_request.send(report)
+
+    def request_pair(web_request):
+        nonlocal available, healthy
+        if not available or not negative_observed or printer.is_shutdown():
+            raise printer.command_error("Combined observation requires a healthy independent Y- trigger")
+        first_budget = web_request.get_float("first_budget")
+        second_budget = web_request.get_float("second_budget")
+        available = healthy = False
+        report = {"axis": "y", "kind": "bidirectional", "first_budget": first_budget,
+                  "second_budget": second_budget, "reference_accepted": False,
+                  "speed": SPEED, "requested_run_current": CURRENT,
+                  "configured_sgthrs": THRESHOLD, "pass": False}
+        try:
+            observe_pair(printer, capability, report, first_budget, second_budget)
+            report["pass"] = report["outcome"] == "pair_observed"
+            available = healthy = report["pass"]
+        except Exception as error:
+            report.setdefault("outcome", "failure")
+            report["error"] = str(error)
+            if not report.get("safe_to_rollback"):
+                printer.invoke_shutdown("Artsy combined observation failed")
+            logging.exception("Artsy combined observation failed")
+        finally:
+            logging.info("Artsy combined observation: %s", json.dumps(report, sort_keys=True))
         web_request.send(report)
 
     def release(web_request):
@@ -296,6 +474,8 @@ def install(printer, development=False):
     webhooks.register_endpoint(ENDPOINT, request)
     if development:
         webhooks.register_endpoint("kvh/release_artsy_xy", release)
+        webhooks.register_endpoint(ENDPOINT_NEGATIVE, lambda request_: request(request_, -1))
+        webhooks.register_endpoint(ENDPOINT_PAIR, request_pair)
 
 
 def main():
