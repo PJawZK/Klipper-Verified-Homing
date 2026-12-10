@@ -66,6 +66,25 @@ def prepare_current(driver, move, report):
     return helper.get_current()[:2]
 
 
+def prepare_motor_enable(printer, drivers, move):
+    # Native first-step activation normally schedules a TMC callback that
+    # can call wait_moves(). Drain those callbacks with an empty motion queue.
+    enables = printer.lookup_object("stepper_enable")
+    reactor = printer.get_reactor()
+    deadline = move.preparation_deadline()
+    pending = object()
+    for motor, driver in drivers.items():
+        line = enables.lookup_enable(motor)
+        if not line.is_motor_enabled():
+            enables.motor_debug_enable(motor, True)
+        helper = driver.get_status.__self__
+        completion = getattr(helper, "_artsy_enable_completion", None)
+        if (completion is None or completion.wait(deadline, pending) is pending
+                or reactor.monotonic() >= deadline or printer.is_shutdown()
+                or not line.is_motor_enabled() or helper.mcu_phase_offset is None):
+            raise printer.command_error(f"Native {motor} enable did not complete")
+
+
 def observe(printer, capability, report):
     from extras.homing import HomingMove
     from extras.tmc2209 import TMC2209
@@ -107,6 +126,9 @@ def observe(printer, capability, report):
     native_completed = False
     try:
         move = HomingMove(printer, endstops, homing_ref=ref)
+        prepare_motor_enable(printer, drivers, move)
+        toolhead.check_homing_reference(ref)
+        report["motor_enable"] = "native_callbacks_completed"
         report["counter_provenance_before"] = before = provenance()
         report["current_before"] = {
             motor: [d.get_status()[key] for key in ("run_current", "hold_current")]
@@ -122,17 +144,21 @@ def observe(printer, capability, report):
         finally:
             # Native HomingMove can reject before entering its cleanup scope.
             move._finish_cleanup()
-        if name not in move.confirmed_triggers or before != provenance():
-            raise printer.command_error("Trigger or counter provenance unconfirmed")
+        if before != provenance():
+            raise printer.command_error("Counter provenance changed during observation")
         distances = {name: motor.get_step_dist() for name, motor in motors.items()}
-        trigger = {sp.stepper_name: sp.trig_pos for sp in move.stepper_positions}
         start = {sp.stepper_name: sp.start_pos for sp in move.stepper_positions}
         halt = {sp.stepper_name: sp.halt_pos for sp in move.stepper_positions}
-        travel = xy_displacement(kin, distances, start, trigger)
         stopped = xy_displacement(kin, distances, start, halt)
-        if not (0 < travel[1] <= stopped[1] <= BUDGET + 1.e-9
-                and all(abs(delta[0]) <= 1.e-9 for delta in (travel, stopped))):
-            raise printer.command_error("Observation counters outside the authorized travel")
+        report["commanded_halt_xy"] = stopped
+        if not (0 < stopped[1] <= BUDGET + 1.e-9 and abs(stopped[0]) <= 1.e-9):
+            raise printer.command_error("Observation halt counters outside the authorized travel")
+        if name not in move.confirmed_triggers:
+            raise printer.command_error("No trigger within the authorized travel")
+        trigger = {sp.stepper_name: sp.trig_pos for sp in move.stepper_positions}
+        travel = xy_displacement(kin, distances, start, trigger)
+        if not (0 < travel[1] <= stopped[1] and abs(travel[0]) <= 1.e-9):
+            raise printer.command_error("Observation trigger counters outside the authorized travel")
         report["commanded_overrun_xy"] = xy_displacement(kin, distances, trigger, halt)
     finally:
         try:

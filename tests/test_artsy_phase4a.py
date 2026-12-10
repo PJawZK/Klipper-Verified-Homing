@@ -52,6 +52,23 @@ class Phase4ATest(unittest.TestCase):
         move.cleanup_deadline.return_value = 20
         return driver, fields, move
 
+    def test_enable_completion_timeout_stops_before_preparing_other_motor(self):
+        printer = Mock(command_error=ValueError)
+        printer.get_reactor.return_value.monotonic.return_value = 1.
+        enables = printer.lookup_object.return_value
+        line = enables.lookup_enable.return_value
+        line.is_motor_enabled.return_value = False
+        completion = Mock()
+        completion.wait.side_effect = lambda deadline, pending: pending
+        helper = SimpleNamespace(_artsy_enable_completion=completion, mcu_phase_offset=None)
+        driver = SimpleNamespace(get_status=SimpleNamespace(__self__=helper))
+        move = Mock()
+        move.preparation_deadline.return_value = 5.
+        with self.assertRaisesRegex(ValueError, "stepper_x enable did not complete"):
+            observer.prepare_motor_enable(printer, {"stepper_x": driver, "stepper_y": driver}, move)
+        enables.motor_debug_enable.assert_called_once_with("stepper_x", True)
+        self.assertEqual(completion.wait.call_args.args[0], 5.)
+
     def test_exact_restore_uses_existing_transport_and_shared_deadlines(self):
         driver, fields, move = self.driver_fixture()
         uart = driver.mcu_tmc

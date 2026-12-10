@@ -110,3 +110,16 @@
          template = self.press_template
          if not state:
              template = self.release_template
+--- a/klippy/extras/tmc.py
++++ b/klippy/extras/tmc.py
+@@ -387,7 +387,9 @@
+             cb = (lambda ev: self._do_enable(print_time))
+         else:
+             cb = (lambda ev: self._do_disable(print_time))
+-        self.printer.get_reactor().register_callback(cb)
++        completion = self.printer.get_reactor().register_callback(cb)
++        if getattr(self.printer, "_artsy_y_observation", None) is not None:
++            self._artsy_enable_completion = completion if is_enable else None
+     def _handle_connect(self):
+         # Check if using step on both edges optimization
+         pulse_duration, step_both_edge = self.stepper.get_pulse_duration()

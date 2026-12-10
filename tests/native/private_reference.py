@@ -160,8 +160,8 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
     if scenario == "artsy-observation-only":
         check_artsy_core_observation(printer, toolhead, gcode, fixture)
         return
-    if scenario == "artsy-observer-wrapper":
-        check_artsy_observer_wrapper(printer, toolhead, gcode)
+    if scenario in ("artsy-observer-wrapper", "artsy-observer-no-trigger"):
+        check_artsy_observer_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
         def check_sd(command):
@@ -409,32 +409,78 @@ def check_artsy_core_observation(printer, toolhead, gcode, fixture):
     finish(printer, gcode)
 
 
-def check_artsy_observer_wrapper(printer, toolhead, gcode):
+def check_artsy_observer_wrapper(printer, toolhead, gcode, scenario):
     import sys
     from offline import verified_homing
     from scripts import artsy_phase4a_observer as observer
 
+    enables = printer.lookup_object("stepper_enable")
+    enables.motor_off()
+    assert not any(enables.lookup_enable(motor).is_motor_enabled() for motor in observer.MOTORS)
     token = printer._artsy_y_observation = object()
     origin = toolhead.get_position()
     report = {"uart": []}
     admission_checks = iter((False, False, False))
+    order = []
+    toolhead_wait = toolhead.wait_moves
+    original_drip = toolhead.drip_move
+
+    def wait_moves():
+        assert "drip" not in order, "Native enable callback entered step generation"
+        return toolhead_wait()
+
+    def drip_move(*args, **kwargs):
+        assert set(order) == observer.MOTORS, order
+        order.append("drip")
+        return original_drip(*args, **kwargs)
+
     with ExitStack() as stack:
         # Exercise the actual observer atop native file-output movement. The
         # first three file-output reads are solely for live admission.
         stack.enter_context(patch.object(toolhead.mcu, "is_fileoutput",
                                         side_effect=lambda: next(admission_checks, True)))
         stack.enter_context(patch.dict(sys.modules, {"verified_homing": verified_homing}))
+        # The fixture runs inside a G-code command. The real observer uses a
+        # webhook and the native callback can acquire the G-code mutex there.
+        stack.enter_context(patch.object(gcode, "get_mutex", return_value=nullcontext()))
+        stack.enter_context(patch.object(toolhead, "wait_moves", side_effect=wait_moves))
+        stack.enter_context(patch.object(toolhead, "drip_move", side_effect=drip_move))
         for motor in ("stepper_x", "stepper_y"):
             driver = printer.lookup_object("tmc2209 " + motor)
+            helper = driver.get_status.__self__
+            helper.mcu_phase_offset = None
+            original_enable = helper._do_enable
+
+            def delayed_enable(print_time, name=motor, enable=original_enable):
+                reactor = printer.get_reactor()
+                reactor.pause(reactor.monotonic() + 0.02)
+                enable(print_time)
+                order.append(name)
+
+            stack.enter_context(patch.object(helper, "_do_enable", side_effect=delayed_enable))
             stack.enter_context(patch.object(driver.mcu_tmc, "read_homing_register",
                                             side_effect=lambda name, deadline, d=driver:
                                             d.fields.registers[name]))
             stack.enter_context(patch.object(driver.mcu_tmc, "write_homing_register",
                                             side_effect=lambda name, value, deadline, mask=0:
                                             "readback_verified" if mask else "write_acknowledged"))
-        observer.observe(printer, token, report)
+        if scenario == "artsy-observer-no-trigger":
+            endstop, _ = toolhead.get_kinematics().rails[1].get_endstops()[0]
+            home_wait = endstop.home_wait
+
+            def missing_trigger(*args):
+                home_wait(*args)
+                return 0.
+
+            stack.enter_context(patch.object(endstop, "home_wait", side_effect=missing_trigger))
+            expect_error(printer, "No trigger within", lambda: observer.observe(printer, token, report))
+            assert report["trigger"] is None
+            assert report["commanded_halt_xy"] == [0., observer.BUDGET]
+        else:
+            observer.observe(printer, token, report)
+            assert report["trigger"] == report["halt"] and report["commanded_overrun_xy"] == [0., 0.]
     assert report["safe_to_rollback"] and report["y_untrusted"]
-    assert report["trigger"] == report["halt"] and report["commanded_overrun_xy"] == [0., 0.]
+    assert order[-1] == "drip"
     assert report["current_before"] == report["current_after"]
     assert {row[0] for row in report["uart"] if row[1] == "restore"} == observer.MOTORS
     assert toolhead.get_position() == origin
