@@ -4,9 +4,10 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Confirm current original service, candidate, fence, and Moonraker state with a read-only Artsy report. No further trial until recovery is verified.
+- Review the existing candidate startup log before authorizing a further stationary trial. Physical proof of concept stays gated on a stationary pass and verified rollback.
 
 ## Context
 
-- Original HBB profile and EBB36 delta checks passed. The owner trial stopped the original host and then recorded timeouts in candidate startup and rollback verification.
-- Fixed Python 3.9 socket timeout handling and added stage-specific evidence. Physical motion stays gated.
+- The separate recovery report confirms the candidate stopped, the fence was removed, and the original Klipper returned to ready with Moonraker connected.
+- Klipper restarted during rollback. The host did not reboot during the trial.
+- Phase 3C remains unpassed. The candidate ran briefly and supplied no verified ready sample.
