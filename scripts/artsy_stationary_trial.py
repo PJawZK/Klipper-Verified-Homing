@@ -47,6 +47,7 @@ REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 PHASE4A_CORE = {
     "klippy/toolhead.py": "3b209d84b63ebfa83ead93af9a5f951b3057263d258427cbcdf27717582b24e4",
     "klippy/extras/homing.py": "4a404c828014418d7b3788f33314f86d49f7636153d17876915554da5a59c2ee",
+    "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
 }
 # Populated by the independently reviewed owner launcher, never by stationary mode.
 PHASE4A_PAYLOAD = None
@@ -369,7 +370,7 @@ class TelemetryPending(TrialError):
     pass
 
 
-def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False):
+def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False):
     keys = {name: ["mcu_version", "mcu_build_versions", "mcu_constants", "last_stats"]
             for name in MCUS}
     keys.update({name: ["run_current", "hold_current"] for name in DRIVERS})
@@ -397,8 +398,9 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
         issues.append("Effective HBB pins or callback templates differ from the audited profile")
     result["buttons"] = {name: known(field(name, "state"), {"PRESSED", "RELEASED"})
                          for name in BUTTONS}
-    hbb_pending = (fresh_rollback and api == ORIG_SOCK and not candidate
-                   and set(result["buttons"].values()) == {"RELEASED"})
+    new_host = ((fresh_rollback and api == ORIG_SOCK and not candidate)
+                or (fresh_observer and api != ORIG_SOCK and candidate))
+    hbb_pending = new_host and set(result["buttons"].values()) == {"RELEASED"}
     for name, action in zip(BUTTONS, BUTTON_ACTIONS):
         state = result["buttons"][name]
         if state != "PRESSED" and not hbb_pending:
@@ -447,20 +449,21 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
             print("MCU statistics still pending:", ", ".join(pending), flush=True)
         raise TrialError("Stationary status checks failed")
     if hbb_pending:
-        raise TelemetryPending("Fresh rollback HBB states still match the initialization default")
+        raise TelemetryPending("Fresh host HBB states still match the initialization default")
     if pending:
         raise TelemetryPending("MCU statistics still pending: " + ", ".join(pending))
     return result
 
 
-def settled_snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False):
+def settled_snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False):
     # Klippy may report ready before the first periodic MCU stats callback.
     # Retry absent stats or a socket timeout; a reported unsafe status stops immediately.
     deadline = time.monotonic() + 4
     while True:
         try:
-            if fresh_rollback:
-                return snapshot(api, candidate, historical_ebb, fresh_rollback=True)
+            if fresh_rollback or fresh_observer:
+                return snapshot(api, candidate, historical_ebb, fresh_rollback=fresh_rollback,
+                                fresh_observer=fresh_observer)
             return snapshot(api, candidate, historical_ebb)
         except (TelemetryPending, RPCPending) as error:
             if time.monotonic() >= deadline:
@@ -822,7 +825,8 @@ def switch(phase4a=False):
     pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 24,
                 log=candidate_log(stamp), began=began)
     if phase4a:
-        compare(original, settled_snapshot(candidate_socket, True), same_connection=False)
+        compare(original, settled_snapshot(candidate_socket, True, fresh_observer=True),
+                same_connection=False)
         require(klippy_processes() == {pid} and FENCE.exists() and stopped(ORIGINAL),
                 "Physical observation process isolation changed")
         endpoint_observation(candidate_socket)

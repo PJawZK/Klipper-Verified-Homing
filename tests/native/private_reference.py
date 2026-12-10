@@ -350,9 +350,20 @@ def check_observation(printer, toolhead, gcode, axis_name, axis, scenario, fixtu
 
 
 def check_artsy_core_observation(printer, toolhead, gcode, fixture):
+    from extras.gcode_button import GCodeButton
     from extras.homing import HomingMove
+    from types import SimpleNamespace
+    from unittest.mock import Mock
 
     token = printer._artsy_y_observation = object()
+    for index in range(1, 8):
+        button = GCodeButton.__new__(GCodeButton)
+        button.printer, button.gcode = printer, gcode
+        button.name = f"key{index}"
+        button.press_template = SimpleNamespace(render=Mock(return_value="SET_LED" if index < 6 else ""))
+        button.button_callback(0., True)
+        assert button.get_status()["state"] == "PRESSED"
+        button.press_template.render.assert_not_called()
     origin = toolhead.get_position()
     target = list(origin)
     target[1] += 119.25
@@ -387,7 +398,12 @@ def check_artsy_core_observation(printer, toolhead, gcode, fixture):
     toolhead.finish_homing_reference(ref)
     assert toolhead.get_position() == origin
     assert "y" not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
-    gcode.run_script_from_command("M112")
+    button.name = "key1"
+    button.release_template = SimpleNamespace(render=lambda: "M112")
+    # The test command already owns the G-code mutex.
+    with patch.object(gcode, "run_script", gcode.run_script_from_command):
+        button.button_callback(0., False)
+    assert button.get_status()["state"] == "RELEASED"
     assert printer.is_shutdown()
     del printer._artsy_y_observation
     finish(printer, gcode)

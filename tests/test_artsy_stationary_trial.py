@@ -429,6 +429,22 @@ class StatusGatesTest(unittest.TestCase):
         pause.assert_called_once_with(0.5)
         self.assertEqual(set(result["buttons"].values()), {"PRESSED"})
 
+    def test_fresh_observer_waits_for_hbb_default_but_rejects_mixed_state(self):
+        boot = json.loads(json.dumps(self.status))
+        for button in trial.BUTTONS:
+            boot[button]["state"] = "RELEASED"
+        with (patch.object(trial, "rpc", side_effect=[{"status": boot}, {"status": self.status}]),
+              patch.object(trial.time, "sleep") as pause, patch("builtins.print")):
+            result = trial.settled_snapshot(trial.NEW_SOCK, True, fresh_observer=True)
+        pause.assert_called_once_with(0.5)
+        self.assertEqual(set(result["buttons"].values()), {"PRESSED"})
+        boot[trial.BUTTONS[0]]["state"] = "PRESSED"
+        with (patch.object(trial, "rpc", return_value={"status": boot}),
+              patch.object(trial.time, "sleep") as pause, patch("builtins.print"),
+              self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed")):
+            trial.settled_snapshot(trial.NEW_SOCK, True, fresh_observer=True)
+        pause.assert_not_called()
+
     def test_rollback_hbb_wait_does_not_ignore_mixed_keys_or_other_fault(self):
         boot = json.loads(json.dumps(self.status))
         for button in trial.BUTTONS:

@@ -96,3 +96,17 @@
          # Determine stepper halt positions
          self.toolhead.flush_step_generation()
          for sp in self.stepper_positions:
+--- a/klippy/extras/gcode_button.py
++++ b/klippy/extras/gcode_button.py
+@@ -34,6 +34,11 @@
+
+     def button_callback(self, eventtime, state):
+         self.last_state = state
++        # Artsy's audited HBB inputs report logical pressed when idle.
++        # Keep release callbacks, including the native M112 path.
++        if (state and getattr(self.printer, "_artsy_y_observation", None) is not None
++                and self.name in ("key1", "key2", "key3", "key4", "key5", "key6", "key7")):
++            return
+         template = self.press_template
+         if not state:
+             template = self.release_template
