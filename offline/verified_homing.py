@@ -174,3 +174,66 @@ def _check_capture(kinematics, distances, capture, axis, direction,
             or abs(tail[1 - axis]) > tolerance):
         raise VerificationError("Trigger-to-halt overrun outside authorized limits")
     return tail
+
+
+@dataclass(frozen=True)
+class AdaptiveSpan:
+    """Offline policy only: configured working range never changes."""
+    low: float
+    high: float
+    extension: float
+    tolerance: float
+    learned: float = None
+
+    def __post_init__(self):
+        values = (self.low, self.high, self.extension, self.tolerance)
+        if not all(isfinite(v) for v in values):
+            raise VerificationError("Nonfinite adaptive configuration")
+        if not self.low < self.high or self.extension < 0:
+            raise VerificationError("Invalid working range or extension")
+        if not isfinite(self.ceiling) or not 0 <= self.tolerance < self.span:
+            raise VerificationError("Invalid search ceiling or tolerance")
+        if self.learned is not None and (
+                not isfinite(self.learned) or not 0 < self.learned <= self.ceiling):
+            raise VerificationError("Learned span outside authorized envelope")
+
+    @property
+    def span(self):
+        return self.high - self.low
+
+    @property
+    def ceiling(self):
+        return self.span + self.extension
+
+    @property
+    def reference(self):
+        return self.span if self.learned is None else self.learned
+
+    def opposite_budget(self, inward_from_trigger):
+        """Debit net inward displacement including first stopping overrun."""
+        if not isfinite(inward_from_trigger) or not 0 < inward_from_trigger < self.ceiling:
+            raise VerificationError("Invalid release displacement")
+        return self.ceiling - inward_from_trigger
+
+    def assess(self, observed, *, complete, cleanup_confirmed,
+               limit_coincident=False):
+        if not complete or not cleanup_confirmed:
+            return "fault"
+        if not isfinite(observed) or not 0 < observed <= self.ceiling + 1e-9:
+            return "fault"
+        if limit_coincident:
+            return "suspect_trigger"
+        if abs(observed - self.reference) > self.tolerance + 1e-9:
+            return "review"
+        return "consistent" if self.learned is not None else "calibration_required"
+
+    def learn(self, observed, *, complete, cleanup_confirmed,
+              limit_coincident=False, inspected=False):
+        """Return a new policy only after separate explicit calibration approval."""
+        verdict = self.assess(observed, complete=complete,
+                              cleanup_confirmed=cleanup_confirmed,
+                              limit_coincident=limit_coincident)
+        if not inspected or verdict in ("fault", "suspect_trigger"):
+            raise VerificationError("Calibration not authorized or evidence invalid")
+        return AdaptiveSpan(self.low, self.high, self.extension,
+                            self.tolerance, observed)
