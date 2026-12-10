@@ -157,7 +157,19 @@ def stopped(unit):
             and property_of(unit, "MainPID") == "0" and not queued(unit))
 
 
+class RPCPending(TrialError):
+    pass
+
+
 def rpc(path, method, params=None):
+    try:
+        return rpc_once(path, method, params)
+    except socket.timeout as error:
+        host = "candidate" if path == NEW_SOCK else "original"
+        raise RPCPending(f"{host} Klippy {method} socket timed out") from error
+
+
+def rpc_once(path, method, params=None):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(1.5)
         connection.connect(str(path))
@@ -175,26 +187,29 @@ def rpc(path, method, params=None):
 
 def ready(unit, src, python, config, api, seconds):
     end = time.monotonic() + seconds
+    last = "no process reported"
     while time.monotonic() < end:
         pid = int(property_of(unit, "MainPID"))
         if pid:
             try:
                 info = rpc(api, "info")
-            except (FileNotFoundError, ConnectionError, TimeoutError):
+            except (FileNotFoundError, ConnectionError, RPCPending) as error:
+                last = str(error) if isinstance(error, RPCPending) else type(error).__name__
                 time.sleep(0.5)
                 continue
             require(info["process_id"] == pid
                     and info["klipper_path"] == str(src)
                     and info["python_path"] == str(python)
                     and info["config_file"] == str(config), "Unexpected Klippy identity")
-            require(info["state"] in {"startup", "ready"}, "Klippy entered an error state")
+            require(info["state"] in {"startup", "ready"}, f"{unit}: Klippy entered an error state")
+            last = "Klippy reported startup"
             if info["state"] == "ready":
                 require(klippy_processes() == {pid}, "Klippy process exclusivity failed")
                 return pid
         elif property_of(unit, "ActiveState") in {"failed", "inactive"}:
             break
         time.sleep(0.5)
-    raise TrialError("Klippy did not reach ready within its budget")
+    raise TrialError(f"{unit}: Klippy did not reach ready within its budget ({last})")
 
 
 BUTTON_ACTIONS = (
@@ -312,12 +327,12 @@ def snapshot(api, candidate=False, historical_ebb=False):
 
 def settled_snapshot(api, candidate=False, historical_ebb=False):
     # Klippy may report ready before the first periodic MCU stats callback.
-    # Retry only absent stats; any reported unsafe status stops immediately.
+    # Retry absent stats or a socket timeout; a reported unsafe status stops immediately.
     deadline = time.monotonic() + 4
     while True:
         try:
             return snapshot(api, candidate, historical_ebb)
-        except TelemetryPending as error:
+        except (TelemetryPending, RPCPending) as error:
             if time.monotonic() >= deadline:
                 raise
             print(str(error), flush=True)
@@ -555,6 +570,7 @@ def rollback():
     if property_of(CANDIDATE, "LoadState") != "not-found" or queued(CANDIDATE):
         systemctl("stop", CANDIDATE, deadline=16)
     require(stopped(CANDIDATE), "Candidate stop unconfirmed; original remains fenced")
+    print("Rollback: candidate unit stopped. Checking Klippy process exclusivity.", flush=True)
     original_pid = int(property_of(ORIGINAL, "MainPID"))
     allowed = {original_pid} if original_pid else set()
     require(klippy_processes() == allowed and not queued(ORIGINAL),
@@ -567,6 +583,7 @@ def rollback():
     FENCE.unlink(missing_ok=True)
     if not original_pid:
         systemctl("start", ORIGINAL, deadline=20)
+    print("Rollback: original unit start completed; checking readiness and measurements.", flush=True)
     restored = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 30)
     baseline = json.loads((STATE / "baseline").read_text())
     actual = settled_snapshot(ORIG_SOCK)

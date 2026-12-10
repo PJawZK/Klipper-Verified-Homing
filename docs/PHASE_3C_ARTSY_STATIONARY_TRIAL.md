@@ -48,3 +48,9 @@ The single Bash input offers `OBSERVE` for the combined read-only checks and des
 ## Follow-on gate
 
 After a confirmed stationary pass, prioritize a separately approved first sensorless homing experiment. Retain the file-output restriction until that experiment's physical bounds and abort criteria have been reviewed. Phase 3C authorizes neither a motion command nor any physical movement.
+
+## 13:43 UTC trial and recovery gate
+
+The original host passed the HBB and transport checks. EBB36's invalid byte count held at 30 with receive sequence 22773 → 22779 → 22785, no retransmits and no backlog. The original host was fenced and stopped. The report then recorded a candidate timeout and a rollback-verification timeout. It did not establish a full host reboot, candidate readiness or original recovery. Do not retry until read-only status confirms the original is ready alone and Moonraker has reconnected.
+
+Python 3.9 uses a distinct `socket.timeout` exception that the earlier readiness loop did not recognize as retryable. The supervisor now handles it within the existing readiness or first telemetry deadline, identifies the affected host and RPC method, and records rollback milestones. This fixes premature timeout handling. The report lacks enough detail to establish why either socket timed out during the actual trial.

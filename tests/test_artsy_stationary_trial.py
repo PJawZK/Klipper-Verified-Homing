@@ -395,3 +395,26 @@ class StatusGatesTest(unittest.TestCase):
                 trial.ebb_log_summary()
         summary = json.loads(report.call_args.args[1])
         self.assertEqual(summary, {"samples": 3, "first": 0, "last": 30, "recent_changes": [[0, 30]]})
+
+
+class KlippyTimeoutTest(unittest.TestCase):
+    def test_ready_retries_legacy_socket_timeout_and_checks_identity(self):
+        class LegacySocketTimeout(OSError):
+            pass
+
+        info = {"process_id": 25, "klipper_path": str(trial.NEW_SRC),
+                "python_path": str(trial.NEW_PY), "config_file": str(trial.NEW_CFG),
+                "state": "ready"}
+        with (patch.object(trial.socket, "timeout", LegacySocketTimeout),
+              patch.object(trial, "rpc_once", side_effect=[LegacySocketTimeout(), info]) as call,
+              patch.object(trial, "property_of", return_value="25"),
+              patch.object(trial, "klippy_processes", return_value={25}),
+              patch.object(trial.time, "sleep")):
+            self.assertEqual(trial.ready(trial.CANDIDATE, trial.NEW_SRC, trial.NEW_PY,
+                                         trial.NEW_CFG, trial.NEW_SOCK, 3), 25)
+        self.assertEqual(call.call_count, 2)
+
+    def test_socket_timeout_includes_host_and_rpc_method(self):
+        with patch.object(trial, "rpc_once", side_effect=trial.socket.timeout):
+            with self.assertRaisesRegex(trial.RPCPending, "original Klippy objects/query"):
+                trial.rpc(trial.ORIG_SOCK, "objects/query")
