@@ -22,6 +22,11 @@ MOTORS = {"stepper_x", "stepper_y"}
 ENDPOINT = "kvh/observe_artsy_y"
 ENDPOINT_NEGATIVE = "kvh/observe_artsy_y_negative"
 ENDPOINT_PAIR = "kvh/observe_artsy_y_pair"
+ENDPOINT_ADAPTIVE = "kvh/observe_artsy_y_adaptive"
+ENDPOINT_ADAPTIVE_CONFIG = "kvh/artsy_adaptive_config"
+# Experimental fixture cap, independent of learned spans. Not a generic default.
+ADAPTIVE_EXTENSION_CAP = 5.
+LIMIT_GUARD = 0.25
 
 
 def prepare_current(driver, move, report):
@@ -102,7 +107,7 @@ def _is_live_host(toolhead):
     return not toolhead.mcu.is_fileoutput()
 
 
-def observation_context(printer, direction, budget, paired=False):
+def observation_context(printer, direction, budget, paired=False, *, adaptive=None):
     from extras.tmc2209 import TMC2209
     from mcu import MCU_endstop
 
@@ -114,13 +119,18 @@ def observation_context(printer, direction, budget, paired=False):
     kin = toolhead.get_kinematics()
     if (kin.__class__.__module__ != "kinematics.corexy" or not _is_live_host(toolhead)
             or printer.get_state_message()[1] != "ready"
-            or toolhead.max_velocity < SPEED or not 0 < toolhead.max_accel <= 50000):
+            or not 0 < toolhead.max_accel <= 50000):
         raise printer.command_error("Unexpected Artsy motion settings")
     rail = kin.rails[1]
     info = rail.get_homing_info()
     endstops = rail.get_endstops()
-    if (not info.positive_dir or info.speed != SPEED or info.retract_dist != 0
-            or rail.get_range() != (0., 238.5) or info.position_endstop != 238.5
+    lo, hi = rail.get_range()
+    speed = info.speed if adaptive is not None else SPEED
+    if (not info.positive_dir or not math.isfinite(speed) or not 0 < speed <= SPEED
+            or toolhead.max_velocity < speed or info.retract_dist != 0
+            or info.position_endstop != hi
+            or (adaptive is None and (info.speed != SPEED or (lo, hi) != (0., 238.5)))
+            or (adaptive is not None and (lo, hi) != (adaptive.low, adaptive.high))
             or len(endstops) != 1 or not isinstance(endstops[0][0], MCU_endstop)):
         raise printer.command_error("Unexpected Artsy Y endstop settings")
     endstop, name = endstops[0]
@@ -128,11 +138,12 @@ def observation_context(printer, direction, budget, paired=False):
     if (set(motors) != MOTORS or endstop.get_mcu() is not toolhead.mcu
             or any(s.get_mcu() is not toolhead.mcu for s in motors.values())):
         raise printer.command_error("Unexpected Artsy Y endstop participants")
-    ceiling = PAIR_BUDGET if paired and direction < 0 else BUDGET
+    ceiling = (adaptive.ceiling if adaptive is not None else
+               PAIR_BUDGET if paired and direction < 0 else BUDGET)
     if not math.isfinite(budget) or not max(s.get_step_dist() for s in motors.values()) <= budget <= ceiling:
         raise printer.command_error("Search distance outside the authorized directional envelope")
     drivers = {motor: printer.lookup_object("tmc2209 " + motor) for motor in sorted(motors)}
-    if any(not isinstance(d, TMC2209) or d.fields.get_field("sgthrs") != THRESHOLD
+    if any(not isinstance(d, TMC2209) or (adaptive is None and d.fields.get_field("sgthrs") != THRESHOLD)
            for d in drivers.values()):
         raise printer.command_error("Unexpected Artsy StallGuard settings")
     return toolhead, kin, rail, endstop, name, motors, drivers
@@ -151,7 +162,7 @@ def _assert_pair_start(printer, toolhead, ref, motors, expected_start, expected_
 
 
 def observe(printer, capability, report, budget=BUDGET, *, ref=None,
-            expected_start=None, expected_provenance=None):
+            expected_start=None, expected_provenance=None, adaptive=None):
     from extras.homing import HomingMove
     from mcu import MCU_trsync
     from verified_homing import xy_displacement
@@ -161,8 +172,13 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
     opposite_leg = not own_reference and direction < 0
     report["safe_to_rollback"] = own_reference  # Admission below is read-only.
     report["leg_confirmed"] = False
+    kwargs = {} if adaptive is None else {"adaptive": adaptive}
     toolhead, kin, rail, endstop, name, motors, drivers = observation_context(
-        printer, direction, budget, paired=not own_reference)
+        printer, direction, budget, paired=not own_reference, **kwargs)
+    speed = SPEED if adaptive is None else rail.get_homing_info().speed
+    if adaptive is not None:
+        report["speed"] = speed
+        report["configured_sgthrs"] = {name: d.fields.get_field("sgthrs") for name, d in drivers.items()}
     endstops = rail.get_endstops()
     if not own_reference:
         toolhead.check_homing_reference(ref)
@@ -210,7 +226,7 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
                 report["pair_start_verified"] = True
             target = toolhead.get_position(homing_ref=ref)
             target[1] += direction * budget
-            move.homing_move(target, SPEED, probe_pos=True, check_triggered=False)
+            move.homing_move(target, speed, probe_pos=True, check_triggered=False)
             native_completed = True
         finally:
             # Native HomingMove can reject before entering its cleanup scope.
@@ -239,6 +255,10 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
             if not (0 < direction * travel[1] <= signed_halt and abs(travel[0]) <= 1.e-9):
                 raise printer.command_error("Observation trigger counters outside the authorized travel")
             report["commanded_overrun_xy"] = xy_displacement(kin, distances, trigger, halt)
+            if adaptive is not None:
+                report["trigger_distance"] = direction * travel[1]
+                report["limit_coincident"] = adaptive.limit_coincident(
+                    budget, report["trigger_distance"], max(LIMIT_GUARD, quantization))
             outcome = "trigger"
     finally:
         try:
@@ -315,15 +335,16 @@ def _release_pair(printer, ref, first, motors, kin, distances):
             "speed": RELEASE_SPEED, "settle_seconds": RELEASE_SETTLE}
 
 
-def observe_pair(printer, capability, report, first_budget, second_budget):
+def observe_pair(printer, capability, report, first_budget, second_budget, *, adaptive=None):
     """Observe Y+ / release / Y- without publishing a homed coordinate."""
     from mcu import MCU_trsync
     from verified_homing import xy_displacement
 
     report["safe_to_rollback"] = True
+    kwargs = {} if adaptive is None else {"adaptive": adaptive}
     toolhead, kin, rail, _, _, motors, _ = observation_context(
-        printer, 1, first_budget, paired=True)
-    observation_context(printer, -1, second_budget, paired=True)
+        printer, 1, first_budget, paired=True, **kwargs)
+    observation_context(printer, -1, second_budget, paired=True, **kwargs)
     distances = {name: motor.get_step_dist() for name, motor in motors.items()}
     lo, hi = rail.get_range()
     report.update(expected_span=hi - lo, legs=[], reference_accepted=False,
@@ -338,7 +359,7 @@ def observe_pair(printer, capability, report, first_budget, second_budget):
         first = {"direction": 1, "budget": first_budget, "uart": []}
         report["legs"].append(first)
         report["stage"] = "first"
-        observe(printer, capability, first, first_budget, ref=ref)
+        observe(printer, capability, first, first_budget, ref=ref, **kwargs)
         if not first["leg_confirmed"]:
             raise printer.command_error("First seek stop or cleanup unconfirmed")
         if first["outcome"] == "no_trigger":
@@ -347,14 +368,24 @@ def observe_pair(printer, capability, report, first_budget, second_budget):
             return
         if first["outcome"] != "trigger" or first["mcu_stop"][0][1] != MCU_trsync.REASON_ENDSTOP_HIT:
             raise printer.command_error("First seek has no confirmed native endpoint trigger")
+        if adaptive is not None and first.get("limit_coincident") is not False:
+            report["outcome"] = "suspect_trigger"
+            completed = True
+            return
         report["stage"] = "release"
         release = report["release"] = _release_pair(printer, ref, first, motors, kin, distances)
+        if adaptive is not None:
+            inward = -(first["commanded_overrun_xy"][1] + release["commanded_xy"][1])
+            # Round down to the coarsest motor step to avoid rounding beyond the hard envelope.
+            step = max(distances.values())
+            second_budget = math.floor(adaptive.opposite_budget(inward) / step) * step
+            report.update(second_budget=second_budget, inward_from_first_trigger=inward)
         second = {"direction": -1, "budget": second_budget, "uart": []}
         report["legs"].append(second)
         report["stage"] = "second"
         observe(printer, capability, second, second_budget, ref=ref,
                 expected_start=release["end"],
-                expected_provenance=first["counter_provenance_after"])
+                expected_provenance=first["counter_provenance_after"], **kwargs)
         if (not second["leg_confirmed"] or not second.get("pair_start_verified")
                 or second["start"] != release["end"]
                 or second["counter_provenance_before"] != first["counter_provenance_after"]
@@ -376,6 +407,12 @@ def observe_pair(printer, capability, report, first_budget, second_budget):
         report.update(outcome="pair_observed", stage="complete",
                       trigger_to_trigger_xy=span, commanded_span=-span[1],
                       span_error=-span[1] - report["expected_span"])
+        if adaptive is not None:
+            halt_span = -xy_displacement(kin, distances, first["trigger"], second["halt"])[1]
+            if halt_span > adaptive.ceiling + 1.e-9:
+                raise printer.command_error("Combined halt exceeded adaptive travel envelope")
+            report["commanded_halt_span"] = halt_span
+            report["limit_coincident"] = second.get("limit_coincident") is not False
         # A completed observation is not acceptance, even if the span matches.
         completed = True
     finally:
@@ -427,6 +464,24 @@ def release_xy(printer):
     # Hand repositioning can change the motor phase relative to the counters.
     for helper in helpers.values():
         helper.mcu_phase_offset = None
+
+
+def adaptive_policy(printer, extension, tolerance, learned=None):
+    """Read parsed rail values; the experimental fixture remains Y+ first."""
+    from verified_homing import AdaptiveSpan
+    if not getattr(printer, "_artsy_dev_session", False):
+        raise printer.command_error("Adaptive observation requires attended development")
+    if not math.isfinite(extension) or not 0 <= extension <= ADAPTIVE_EXTENSION_CAP:
+        raise printer.command_error("Extension exceeds reviewed experimental cap")
+    rail = printer.lookup_object("toolhead").get_kinematics().rails[1]
+    lo, hi = rail.get_range()
+    policy = AdaptiveSpan(lo, hi, extension, tolerance, learned)
+    # This branch's physical fixture is qualified only up to the reviewed
+    # pair envelope plus the proposed extension. No learned value raises it.
+    if policy.ceiling > PAIR_BUDGET + ADAPTIVE_EXTENSION_CAP:
+        raise printer.command_error("Active range exceeds experimental fixture cap")
+    observation_context(printer, 1, policy.ceiling, paired=True, adaptive=policy)
+    return policy
 
 
 def install(printer, development=False):
@@ -490,6 +545,44 @@ def install(printer, development=False):
             logging.info("Artsy combined observation: %s", json.dumps(report, sort_keys=True))
         web_request.send(report)
 
+    def adaptive_config(web_request):
+        policy = adaptive_policy(printer, web_request.get_float("extension"),
+                                 web_request.get_float("tolerance"))
+        rail = printer.lookup_object("toolhead").get_kinematics().rails[1]
+        web_request.send({"low": policy.low, "high": policy.high,
+                          "ceiling": policy.ceiling, "speed": rail.get_homing_info().speed,
+                          "extension": policy.extension, "tolerance": policy.tolerance})
+
+    def adaptive_request(web_request):
+        nonlocal available, healthy
+        if not available or printer.is_shutdown():
+            raise printer.command_error("Adaptive observation unavailable")
+        extension = web_request.get_float("extension")
+        tolerance = web_request.get_float("tolerance")
+        policy = adaptive_policy(printer, extension, tolerance)
+        if (web_request.get_float("low") != policy.low
+                or web_request.get_float("high") != policy.high):
+            raise printer.command_error("Active rail changed after owner preview")
+        available = healthy = False
+        report = {"axis": "y", "kind": "adaptive", "first_budget": policy.ceiling,
+                  "second_budget": policy.ceiling, "reference_accepted": False,
+                  "extension": extension, "tolerance": tolerance,
+                  "low": policy.low, "high": policy.high, "pass": False}
+        try:
+            observe_pair(printer, capability, report, policy.ceiling, policy.ceiling,
+                         adaptive=policy)
+            report["pass"] = report["outcome"] == "pair_observed" and not report.get("limit_coincident")
+            available = healthy = report.get("safe_to_rollback") is True
+        except Exception as error:
+            report.setdefault("outcome", "failure")
+            report["error"] = str(error)
+            if not report.get("safe_to_rollback"):
+                printer.invoke_shutdown("Artsy adaptive observation failed")
+            logging.exception("Artsy adaptive observation failed")
+        finally:
+            logging.info("Artsy adaptive observation: %s", json.dumps(report, sort_keys=True))
+        web_request.send(report)
+
     def release(web_request):
         nonlocal available, healthy
         if not available or not healthy:
@@ -509,6 +602,8 @@ def install(printer, development=False):
         webhooks.register_endpoint("kvh/release_artsy_xy", release)
         webhooks.register_endpoint(ENDPOINT_NEGATIVE, lambda request_: request(request_, -1))
         webhooks.register_endpoint(ENDPOINT_PAIR, request_pair)
+        webhooks.register_endpoint(ENDPOINT_ADAPTIVE_CONFIG, adaptive_config)
+        webhooks.register_endpoint(ENDPOINT_ADAPTIVE, adaptive_request)
 
 
 def main():
