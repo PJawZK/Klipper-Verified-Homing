@@ -1,7 +1,7 @@
 name: EpicWolf checks
 on:
   push:
-    branches: [development, main]
+    branches: [development, main, chatgpt/artsy-bidirectional-observation]
   pull_request:
 permissions:
   contents: read
@@ -174,10 +174,21 @@ jobs:
         if: ${{ matrix.artsy_protocol }}
         run: |
           git -C klipper-pin apply "$GITHUB_WORKSPACE/patches/artsy-phase4a-legacy.patch"
+          python -B - <<'PY'
+          import hashlib
+          import runpy
+          from pathlib import Path
+          pins = runpy.run_path("scripts/artsy_stationary_trial.py")["PHASE4A_CORE"]
+          for name, expected in pins.items():
+              actual = hashlib.sha256((Path("klipper-pin") / name).read_bytes()).hexdigest()
+              assert actual == expected, (name, actual, expected)
+          print("All five patched core fingerprints matched.")
+          PY
           python -B tests/native/test_transport.py klipper-pin -v
           dictionary="$RUNNER_TEMP/kvh-mcu/klipper.dict"
           timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-observation-only --readiness
           timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-observer-wrapper --readiness
           timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-observer-no-trigger --readiness
           timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-development-session --readiness
+          timeout 45 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-bidirectional-session --readiness
           timeout 60 python -B tests/native/run_host.py klipper-pin "$dictionary" --expect-cleanup
