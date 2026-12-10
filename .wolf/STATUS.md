@@ -4,9 +4,10 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Prepare approval for the first single-endpoint physical observation toward autonomous bidirectional homing. Use docs/PHASE_4A_ARTSY_PHYSICAL_PROOF.md to establish a safe as-is pose, contact clearance, search/stopping bounds and live admission. No motion is authorized.
+- Phase 4A positive Y is prepared. Establish independent contact distance, safe clearance/loading and stopping bounds from the owner-confirmed centered pose, then review live enablement and the single owner-run motion approval.
 
 ## Context
 
-- Candidate passed both stationary checks and the owner independently confirmed no unexpected actuation. Original host recovery was confirmed later. The recorded supervisor result remains rollback-unconfirmed because its first HBB snapshot showed the initial default.
-- The rollback verifier now waits within the existing telemetry deadline for a just-started original host's HBB initial state to settle. The live-motion restriction is unchanged.
+- Candidate passed stationary checks with owner observation. Original-host recovery was independently confirmed. Repeat stationary validation is unnecessary.
+- The owner selected positive Y and plans visual recentering only between independent runs. The combined bidirectional run must need no manual repositioning between seeks.
+- No live motion or configuration changes. The 75 mm/s, SGTHRS 130 and 0.7 A settings are audited references. Numeric movement bounds remain open.

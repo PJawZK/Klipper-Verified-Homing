@@ -4,14 +4,46 @@ The product goal is autonomous bidirectional homing without manual printhead rep
 
 ## First physical step
 
-Start with one supervised single-endpoint observation. Prefer Artsy's configured positive Y homing direction if the independently observed as-is pose and the entire intended swept path are clear at the present X and Z. This avoids entering Artsy's restricted left X geometry during the first trial. The X < −14 mm area remains forbidden outside the independently confirmed Y59–176 corridor. Defer X if any part of that clearance is uncertain. An unsafe or unknown starting position blocks this specific observation. Manual repositioning is outside the proposed experiment.
+The owner reports the toolhead is approximately centered and has remained there during preparation. Positive Y is the selected first axis. Use the as-is position. Confirm the full positive-Y swept path at the current X and Z, including nozzle, bed, cable and toolhead clearance through the intended contact. Artsy's X < −14 mm restricted area remains permitted only inside the independently confirmed Y59–176 corridor. Keep X and Z stationary.
 
-Before preparing a live build, record the selected axis, physically observed start pose, clear travel to a verified contact, independently justified maximum search distance and stopping allowance, and approved speed and current. The configured Y range of 238.5 mm and existing 75 mm/s macro are configuration references. Neither establishes the actual contact distance or a safe first-test budget. Confirm accessible independent emergency stop and a recovery plan with the operator. Validate the existing holding and driver restoration assumptions against exact hardware and keep the original service rollback available.
+The owner may manually return the toolhead to approximately center **between independent experiments** after the supervised safe recovery procedure. A visual recenter is a new starting condition. Its uncertainty must fit the approved bounds before another seek. No manual repositioning is part of the combined two-seek operation.
 
-Design the smallest supervised live observation around the existing file-output `KVH_OBSERVE_ENDPOINT` flow. Use the reviewed native transport and private reference, one configured virtual endstop, one explicitly bounded axis and no coordinate acceptance. Keep the existing file-output limit until the live variant, its bounds and operator admission are reviewed and authorized together. Avoid G28 replacement, adaptive recovery, retries and automatic release. Do not use the reported position as a trusted coordinate after the seek.
+### Reviewed settings and live implementation boundary
+
+The current Artsy references are positive Y, `homing_speed: 75 mm/s`, `driver_SGTHRS: 130` on both CoreXY TMC2209 drivers, 0.7 A homing current on both motors in the original macro, and 1.3 A configured run current. The observed pre-trial run and hold currents were about 1.3054 A. The 238.5 mm configured span is a software range. Retain the audited settings as reference inputs for the first live review. Each effective speed, current and threshold must match the approved first-test setup, with readback or transport evidence appropriate to each field. Restore the actual pre-seek driver state rather than a hard-coded nominal current. [Configuration references](ARTSY_COMPATIBILITY.md)
+
+The existing file-output `KVH_OBSERVE_ENDPOINT` flow uses one observed virtual endstop, a private reference and both CoreXY motor counters. It leaves the axis unhomed. It reports driver currents and file-output cleanup evidence, while hardware UART acknowledgement and readback remain unavailable in that mode. The live review must specifically approve a one-shot positive-Y operation, independently supplied bounds, bounded transport cleanup and physical containment. Keep the current file-output admission restriction until that review and separate motion authorization. Do not call the ordinary G28 macro for this observation. Its subsequent moves and coordinate publication are outside the approved observation.
+
+### Establish the bounds independently
+
+Record lengths along the physical positive-Y travel direction using a frame-fixed reference and the head's observed position. Include measurement uncertainty and pose variation. Use the actual positive mechanical contact surface, not a bed edge or the configured endstop coordinate. A visual center does not justify using half of 238.5 mm.
+
+| Required evidence | Meaning | Current status |
+| --- | --- | --- |
+| `D_near`, `D_far` | Lower and upper distance from the admitted starting pose to the intended contact, including measurement uncertainty | Open |
+| `T` | Conservative bound on commanded travel from first contact to a valid sensorless indication at the reviewed settings | Open |
+| `O_trigger` | Bound on additional commanded travel after a trigger, including delayed halt | Open |
+| `O_limit` | Bound on continued commanded travel after reaching the seek limit without a trigger | Open |
+| `C` and contact loading limit | Independently approved clearance and beyond-contact command/load limits, including no-trigger load or dwell that the contact can safely tolerate | Open |
+
+Propose a finite seek cap `S` only if `D_far + T ≤ S` and both `D_far + T + O_trigger` and `S + O_limit` fit the approved envelope `C`. The no-trigger path must also meet the independently approved contact-load limit from the earliest possible contact at `D_near`. Where the allowance is stated as equivalent commanded travel after contact, check `S + O_limit − D_near` against that allowance. At a rigid stop, unexecuted commanded travel can still load the mechanism. A short hard-stop dwell, driver current, and contact force are distinct from physical clearance. Do not substitute one for the other. If there is no feasible interval, or any bound is unknown, the seek remains blocked.
+
+Establish the stop budget from evidence appropriate to this hardware and reviewed speed, drive current, acceleration and contact setup. A firmware sample interval, network timeout, operator reaction time, or configured deceleration alone does not bound the combined StallGuard response, command pipeline and mechanical stop. Splitting commanded trigger-to-halt overrun from independent mechanical containment is required. No numeric search distance, stopping allowance or movement is approved in this document.
+
+### Execution contract after approval
+
+Use one owner-confirmed Fedora Bash input on JZ-Main. Reuse the reviewed candidate paths and the detached stationary supervisor's exclusive-host fence, UTC-scoped evidence collection, rollback and desktop report. Admit exactly one seek with an explicit positive Y envelope and independent emergency stop attended. Loss of SSH does not cancel server-side stop and rollback. Never restart the original host until the candidate and outstanding motion are confirmed stopped. If that cannot be established, retain the fence and report the failure for supervised recovery. Do not repeat stationary validation.
 
 ## Pass criteria and next step
 
 Record selected axis/direction, approved envelope, initial trusted-state treatment, effective run/hold current, trigger/halt counters, commanded overrun, per-participant stop and masked UART restoration, counter provenance and final invalidation. The operator verifies the actual contact and no unintended movement or excessive overtravel. Stop and keep trust invalid on premature/missing trigger, excessive overrun, disagreement with observed contact, uncertain cleanup, communication loss or unexpected state publication. Do not issue an automatic recovery move.
 
 A successful one-endpoint observation informs a separately approved bounded release and opposite seek from the observed stopped pose, without manual repositioning between legs. Verify signed endpoint travel before accepting machine coordinates. Commanded displacement cannot independently establish contact distance. Retain the directional geometry guard and fail-closed behavior.
+
+
+## Separately authorized progression
+
+1. **Positive Y observation.** Qualify the first endpoint from the admitted centered pose with no acceptance or automatic release.
+2. **Negative Y observation.** Establish and approve a separate negative-direction contact, starting pose, search limit and stop envelope. An independent run may start after the owner's safe visual recenter. Positive-direction evidence does not authorize the negative seek.
+3. **Combined bidirectional Y.** Review an independently bounded release and opposite seek from the observed stopped pose, with no manual intervention between legs. Require transport cleanup and signed travel validation before reference acceptance.
+4. **Different initial positions.** Expand the verified starting envelope only after the combined run succeeds. Keep each new movement separately authorized until its safety and behaviour are demonstrated.
