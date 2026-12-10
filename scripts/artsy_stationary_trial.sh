@@ -39,7 +39,7 @@ if $development; then
         printf '%s\n' \
           'Enter your SSH password only when beside Artsy with the power cutoff within reach.' \
           'Keep heaters off and the printer idle. Leave the controller buttons untouched.' \
-          'Before selecting each seek, confirm the Y+ swept path and missed-trigger containment for the displayed limit.'
+          'Before each seek, confirm its directional swept path and missed-trigger containment for the displayed limit. For a combined sequence, confirm both directions and the release.'
     fi
 elif $phase4a; then
     read -r -p 'Type START Y ENDPOINT to proceed, or COLLECT for the prior result: ' action
