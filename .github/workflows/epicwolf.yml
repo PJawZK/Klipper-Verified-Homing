@@ -1,7 +1,7 @@
 name: EpicWolf checks
 on:
   push:
-    branches: [development, main, chatgpt/artsy-bidirectional-observation]
+    branches: [development, main, chatgpt/artsy-bidirectional-observation, chatgpt/artsy-adaptive-homing]
   pull_request:
 permissions:
   contents: read
