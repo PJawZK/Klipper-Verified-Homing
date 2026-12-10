@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import time
+import tempfile
 import urllib.request
 
 STATE = Path("/run/kvh-artsy-phase3c")
@@ -907,6 +908,76 @@ def pair_observation(api, first_budget, second_budget):
     return result
 
 
+def adaptive_store_path():
+    # Keep calibration outside the transient rollback directory and config tree.
+    return STAGED.parent / "adaptive-y-reference.json"
+
+
+def load_adaptive_policy(profile, path):
+    from verified_homing import AdaptiveSpan
+    policy = AdaptiveSpan(profile["low"], profile["high"],
+                          profile["extension"], profile["tolerance"])
+    try:
+        record = json.loads(path.read_text())
+    except FileNotFoundError:
+        return policy
+    require(isinstance(record, dict) and record.get("version") == 1,
+            "Unsupported adaptive calibration record")
+    require(record.get("profile") == profile,
+            "Calibration profile changed; inspect and archive old reference before recalibration")
+    return AdaptiveSpan(policy.low, policy.high, policy.extension,
+                        policy.tolerance, record["learned"])
+
+
+def save_adaptive_policy(profile, policy, path):
+    require(policy.learned is not None, "No approved learned span")
+    # Atomic replacement, private mode, durable file and directory.
+    fd, temporary = tempfile.mkstemp(prefix=".adaptive-y-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump({"version": 1, "profile": profile, "learned": policy.learned}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def adaptive_observation(api, profile, policy):
+    from observer import ENDPOINT_ADAPTIVE
+    params = {key: profile[key] for key in ("extension", "tolerance", "low", "high")}
+    result = protected_motion_rpc(api, ENDPOINT_ADAPTIVE, params, timeout=40)
+    print("Physical adaptive Y observation:", json.dumps(result, sort_keys=True), flush=True)
+    require(result.get("safe_to_rollback") is True
+            and result.get("reference_accepted") is False
+            and result.get("y_untrusted") is True
+            and result.get("kind") == "adaptive"
+            and all(result.get(key) == value for key, value in params.items())
+            and result.get("first_budget") == policy.ceiling,
+            "Adaptive endpoint stop or cleanup unconfirmed")
+    (STATE / "motion-pending").unlink()
+    outcome = result.get("outcome")
+    require(outcome in {"pair_observed", "no_trigger", "suspect_trigger"}
+            and "error" not in result, "Adaptive observation failed")
+    verdict = "suspect_trigger" if outcome == "suspect_trigger" else "fault"
+    if outcome == "pair_observed":
+        require(result.get("commanded_halt_span", float("inf")) <= policy.ceiling + 1e-9,
+                "Adaptive halt outside envelope")
+        verdict = policy.assess(result["commanded_span"], complete=True,
+                                cleanup_confirmed=True,
+                                limit_coincident=result.get("limit_coincident") is not False)
+    result["validation"] = verdict
+    result["learned_reference"] = policy.learned
+    print("Adaptive validation:", json.dumps(result, sort_keys=True), flush=True)
+    return result
+
+
 def read_session_input(prompt, api, pid, motion_deadline):
     print(prompt, end="", flush=True)
     while time.monotonic() < motion_deadline:
@@ -933,10 +1004,13 @@ def development_session(api, pid, motion_deadline):
     latest = None
     can_release = False
     negative_observed = False
+    adaptive_profile = None
+    adaptive_policy = None
     while True:
         print(f"Independent Y+ / Y- settings: {budget:g} mm, {SPEED:g} mm/s, {CURRENT:g} A, SGTHRS {THRESHOLD}")
         print("1 Observe Y+  2 Set independent search ceiling  3 Release XY  4 Latest  5 Status  6 End session")
         print("7 Observe Y-  8 Observe combined Y+ / release / Y- (requires independent Y- trigger)")
+        print("9 Configure adaptive Y  10 Observe adaptive Y  11 Learn latest inspected span")
         try:
             choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
         except EOFError:
@@ -962,7 +1036,7 @@ def development_session(api, pid, motion_deadline):
         if choice == "4":
             print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
             continue
-        if choice not in {"1", "3", "5", "7", "8"}:
+        if choice not in {"1", "3", "5", "7", "8", "9", "10", "11"}:
             print("Select a menu number.")
             continue
         check_session_candidate(api, pid)
@@ -979,6 +1053,60 @@ def development_session(api, pid, motion_deadline):
             (STATE / "motion-pending").unlink()
             can_release = False
             print("Native XY disable completed. Confirm both motors are free before repositioning by hand. Preserve Z.", flush=True)
+        elif choice == "9":
+            from observer import ENDPOINT_ADAPTIVE_CONFIG
+            try:
+                extension = float(read_session_input("Authorized extension (mm, blank cancels): ",
+                                                     api, pid, motion_deadline))
+                tolerance = float(read_session_input("Span tolerance (mm): ", api, pid, motion_deadline))
+            except ValueError:
+                print("Adaptive setup cancelled.")
+                continue
+            except EOFError:
+                return
+            if not (math.isfinite(extension) and math.isfinite(tolerance)
+                    and 0 <= extension <= 5 and tolerance >= 0):
+                print("Invalid adaptive settings.")
+                continue
+            adaptive_profile = rpc(api, ENDPOINT_ADAPTIVE_CONFIG,
+                                   {"extension": extension, "tolerance": tolerance})
+            adaptive_policy = load_adaptive_policy(adaptive_profile, adaptive_store_path())
+            latest = None
+            print("Adaptive active rail:", json.dumps(adaptive_profile, sort_keys=True), flush=True)
+            print("Learned span:", adaptive_policy.learned, flush=True)
+        elif choice == "10":
+            if adaptive_policy is None:
+                print("Configure adaptive Y with option 9 first.")
+                continue
+            print("Confirm both intended contacts, fixed X/Z clearance, and missed-trigger containment.")
+            print(f"Maximum first search {adaptive_policy.ceiling:g} mm; opposite envelope includes release.")
+            print("Do not touch the toolhead during movement.")
+            if read_session_input("1 Execute adaptive observation / anything else cancels: ",
+                                  api, pid, motion_deadline).strip() != "1":
+                continue
+            check_session_candidate(api, pid)
+            require(time.monotonic() < motion_deadline, "Development motion window expired")
+            settled_snapshot(api, True)
+            latest = adaptive_observation(api, adaptive_profile, adaptive_policy)
+            can_release = True
+            if latest["validation"] in {"fault", "suspect_trigger"}:
+                print("Untrusted observation: inspect before any further movement; ending session.")
+                return
+        elif choice == "11":
+            if (adaptive_policy is None or latest is None or latest.get("kind") != "adaptive"
+                    or latest.get("validation") not in {"consistent", "review", "calibration_required"}):
+                print("No eligible adaptive observation.")
+                continue
+            print(f"Store inspected span {latest['commanded_span']:g} mm as calibration reference?")
+            print("This does not home Y, modify working limits or authorize printing.")
+            if read_session_input("1 Save inspected calibration / anything else cancels: ",
+                                  api, pid, motion_deadline).strip() != "1":
+                continue
+            adaptive_policy = adaptive_policy.learn(latest["commanded_span"], complete=True,
+                                                    cleanup_confirmed=True, inspected=True)
+            save_adaptive_policy(adaptive_profile, adaptive_policy, adaptive_store_path())
+            print("Learned span saved:", adaptive_policy.learned, flush=True)
+            latest = None
         elif choice == "8":
             if not negative_observed:
                 print("Combined observation is blocked until an independent Y- trigger is observed.")
