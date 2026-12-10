@@ -76,6 +76,20 @@ jobs:
             private: true
             readiness: true
             observation: true
+          - target: legacy TMC2209 cleanup
+            commit: 697ebca3cff5ed104f080fc5e1f91da55655003b
+            repository: PJawZK/klipper_jz
+            cleanup: true
+            private: true
+            readiness: true
+            observation: true
+          - target: upstream TMC2209 cleanup
+            commit: b9a2edca4f46980f1cd66217111b0b0c7765032b
+            repository: PJawZK/klipper_jz
+            cleanup: true
+            private: true
+            readiness: true
+            observation: true
     name: Klipper host (${{ matrix.target }})
     steps:
       - uses: actions/checkout@v4

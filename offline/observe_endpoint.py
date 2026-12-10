@@ -71,6 +71,7 @@ def register_observation(printer, envelopes):
             "communication": "file_output", "cleanup": "host_completed",
             "mcu_stop": endstop._dispatch.stop_results,
             "driver_write_ack": "unavailable", "driver_readback": "unavailable",
+            "driver_transactions": getattr(move, "driver_cleanup_results", []),
             "reference_accepted": False,
         }, sort_keys=True))
 

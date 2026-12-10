@@ -31,6 +31,13 @@ def check_host(printer, bdsensor, expect_cleanup, fail_restore):
     gcode.run_script_from_command("G28 Y")
     assert toolhead.get_status(now())["homed_axes"] == "xy"
     assert abs(toolhead.get_position()[1] - 238.5) < 0.02
+    gcode.run_script_from_command("G28 Z")
+    gcode.run_script_from_command("G1 Z10 F240")
+    probe_output = []
+    gcode.register_output_handler(probe_output.append)
+    gcode.run_script_from_command("PROBE")
+    assert any("probe at" in line.lower() or "probe: at" in line.lower()
+               for line in probe_output), probe_output
     probe = attach_bdsensor_callbacks(printer, bdsensor) if bdsensor else None
 
     # Read the native objects through both a synchronous callback and a macro.
@@ -103,8 +110,8 @@ def check_host(printer, bdsensor, expect_cleanup, fail_restore):
     # Real file-output arm and stop, then synthesize a lost trigger response.
     wait = endstop.home_wait
 
-    def lost_response(end_time):
-        wait(end_time)
+    def lost_response(end_time, *args):
+        wait(end_time, *args)
         raise printer.command_error("fixture communication timeout")
 
     with patch.object(endstop, "home_wait", side_effect=lost_response):
@@ -233,13 +240,13 @@ def check_two_endstops(printer, toolhead, first, second):
         arm_second(*args, **kwargs)
         raise printer.command_error("fixture lost second arm acknowledgement")
 
-    def cancel(endstop, action):
+    def cancel(endstop, action, *args):
         cancelled.append(endstop)
-        action()
+        action(*args)
 
     with (patch.object(two, "home_start", side_effect=lost_second_ack),
-          patch.object(one, "home_cancel", side_effect=lambda: cancel(one, cancel_one)),
-          patch.object(two, "home_cancel", side_effect=lambda: cancel(two, cancel_two))):
+          patch.object(one, "home_cancel", side_effect=lambda *args: cancel(one, cancel_one, *args)),
+          patch.object(two, "home_cancel", side_effect=lambda *args: cancel(two, cancel_two, *args))):
         move = HomingMove(printer, endstops)
         position = toolhead.get_position()
         position[0] -= 1

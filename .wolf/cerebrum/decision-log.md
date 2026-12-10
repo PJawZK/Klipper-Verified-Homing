@@ -10,3 +10,4 @@
 - 2026-12-09: Use the existing native queue and the extension's validator for a single-axis private reference. Limit the experiment to file-output hosts without an API socket and keep hardware readiness separate.
 - 2026-12-09: Keep synchronizer cleanup independently reviewable. The proposed operator interface observes one endpoint and leaves the axis invalidated, with file-output admission retained.
 - 2026-12-09: Keep KVH_OBSERVE_ENDPOINT file-output-only and leave the observed axis unhomed. Test live-worthy transport behavior separately from the owner hardware procedure.
+- 2026-12-10: Share the native cleanup deadline across participants and reserve time for TMC2209 restoration. Keep verification limited to file output until owner-reviewed transport and physical gates pass.
