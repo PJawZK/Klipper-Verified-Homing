@@ -97,7 +97,7 @@ class StationaryTrialTest(unittest.TestCase):
     def ready_pid(self, unit, *_, **_options):
         return self.original if unit == trial.ORIGINAL else self.candidate
 
-    def snapshot(self, *_):
+    def snapshot(self, *_, **_options):
         self.sequence += 1
         return {"identity": {name: ["version"] for name in trial.MCUS},
                 "comms": {name: {"bytes_retransmit": 0, "bytes_invalid": 0,
@@ -396,6 +396,28 @@ class StatusGatesTest(unittest.TestCase):
             result = trial.settled_snapshot(trial.NEW_SOCK, True)
         pause.assert_called_once_with(0.5)
         self.assertEqual(len(result["comms"]), 4)
+
+    def test_new_original_waits_for_hbb_default_to_settle(self):
+        boot = json.loads(json.dumps(self.status))
+        for button in trial.BUTTONS:
+            boot[button]["state"] = "RELEASED"
+        with (patch.object(trial, "rpc", side_effect=[{"status": boot}, {"status": self.status}]),
+              patch.object(trial.time, "sleep") as pause, patch("builtins.print")):
+            result = trial.settled_snapshot(trial.ORIG_SOCK, fresh_rollback=True)
+        pause.assert_called_once_with(0.5)
+        self.assertEqual(set(result["buttons"].values()), {"PRESSED"})
+
+    def test_rollback_hbb_wait_does_not_ignore_mixed_keys_or_other_fault(self):
+        boot = json.loads(json.dumps(self.status))
+        for button in trial.BUTTONS:
+            boot[button]["state"] = "RELEASED"
+        for change in ({"gcode_button key4": {"state": "PRESSED"}},
+                       {"heater_bed": {"target": 40}}):
+            with (patch.object(trial, "rpc", return_value={"status": {**boot, **change}}),
+                  patch.object(trial.time, "sleep") as pause, patch("builtins.print"),
+                  self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed")):
+                trial.settled_snapshot(trial.ORIG_SOCK, fresh_rollback=True)
+            pause.assert_not_called()
 
     def test_incomplete_published_counters_are_not_treated_as_pending(self):
         self.status["mcu"]["last_stats"].pop("receive_seq")

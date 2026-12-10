@@ -362,7 +362,7 @@ class TelemetryPending(TrialError):
     pass
 
 
-def snapshot(api, candidate=False, historical_ebb=False):
+def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False):
     keys = {name: ["mcu_version", "mcu_build_versions", "mcu_constants", "last_stats"]
             for name in MCUS}
     keys.update({name: ["run_current", "hold_current"] for name in DRIVERS})
@@ -388,10 +388,13 @@ def snapshot(api, candidate=False, historical_ebb=False):
             issues.append(f"{name}: heater target is not confirmed zero")
     if not audited_hbb(field("configfile", "config")):
         issues.append("Effective HBB pins or callback templates differ from the audited profile")
+    result["buttons"] = {name: known(field(name, "state"), {"PRESSED", "RELEASED"})
+                         for name in BUTTONS}
+    hbb_pending = (fresh_rollback and api == ORIG_SOCK and not candidate
+                   and set(result["buttons"].values()) == {"RELEASED"})
     for name, action in zip(BUTTONS, BUTTON_ACTIONS):
-        state = known(field(name, "state"), {"PRESSED", "RELEASED"})
-        result["buttons"][name] = state
-        if state != "PRESSED":
+        state = result["buttons"][name]
+        if state != "PRESSED" and not hbb_pending:
             issues.append(f"{name}: expected idle-high PRESSED, got {state} (low action: {action})")
     print("Controller button states:", json.dumps(result["buttons"], sort_keys=True), flush=True)
     print("Audited HBB idle is logical PRESSED. Keep the keys untouched.", flush=True)
@@ -436,17 +439,21 @@ def snapshot(api, candidate=False, historical_ebb=False):
         if pending:
             print("MCU statistics still pending:", ", ".join(pending), flush=True)
         raise TrialError("Stationary status checks failed")
+    if hbb_pending:
+        raise TelemetryPending("Fresh rollback HBB states still match the initialization default")
     if pending:
         raise TelemetryPending("MCU statistics still pending: " + ", ".join(pending))
     return result
 
 
-def settled_snapshot(api, candidate=False, historical_ebb=False):
+def settled_snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False):
     # Klippy may report ready before the first periodic MCU stats callback.
     # Retry absent stats or a socket timeout; a reported unsafe status stops immediately.
     deadline = time.monotonic() + 4
     while True:
         try:
+            if fresh_rollback:
+                return snapshot(api, candidate, historical_ebb, fresh_rollback=True)
             return snapshot(api, candidate, historical_ebb)
         except (TelemetryPending, RPCPending) as error:
             if time.monotonic() >= deadline:
@@ -783,7 +790,7 @@ def rollback():
     print("Rollback: original unit start completed; checking readiness and measurements.", flush=True)
     restored = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 30, **startup)
     baseline = json.loads((STATE / "baseline").read_text())
-    actual = settled_snapshot(ORIG_SOCK)
+    actual = settled_snapshot(ORIG_SOCK, fresh_rollback=bool(startup))
     report_snapshot("Restored original:", actual)
     compare(baseline, actual, same_connection=False)
     check_moonraker(restored, 20)
