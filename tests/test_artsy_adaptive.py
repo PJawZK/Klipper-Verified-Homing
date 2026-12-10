@@ -47,6 +47,13 @@ class AdaptivePolicyTest(unittest.TestCase):
 
 
 class AdaptiveStoreTest(unittest.TestCase):
+    def test_absent_calibration_does_not_create_storage(self):
+        profile = dict(low=0, high=238.5, extension=5, tolerance=1)
+        with tempfile.TemporaryDirectory() as d, patch.dict(sys.modules, {"verified_homing": model}):
+            root = Path(d) / "not-created"
+            self.assertIsNone(trial.load_adaptive_policy(profile, root / "reference.json").learned)
+            self.assertFalse(root.exists())
+
     def test_roundtrip_and_changed_profile(self):
         profile = dict(low=0, high=238.5, extension=5, tolerance=1, ceiling=243.5,
                        mechanical_profile={"speed": 75})

@@ -910,10 +910,7 @@ def pair_observation(api, first_budget, second_budget):
 
 def adaptive_store_path():
     # Keep persistent calibration outside the mutable staging tree.
-    directory = Path("/var/lib/kvh-artsy")
-    directory.mkdir(mode=0o700, exist_ok=True)
-    require_private_calibration_directory(directory)
-    return directory / "adaptive-y-reference.json"
+    return Path("/var/lib/kvh-artsy/adaptive-y-reference.json")
 
 
 def require_private_calibration_directory(directory):
@@ -926,8 +923,8 @@ def load_adaptive_policy(profile, path):
     from verified_homing import AdaptiveSpan
     policy = AdaptiveSpan(profile["low"], profile["high"],
                           profile["extension"], profile["tolerance"])
-    require_private_calibration_directory(path.parent)
     try:
+        require_private_calibration_directory(path.parent)
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return policy
@@ -954,6 +951,7 @@ def load_adaptive_policy(profile, path):
 
 def save_adaptive_policy(profile, policy, path):
     require(policy.learned is not None, "No approved learned span")
+    path.parent.mkdir(mode=0o700, exist_ok=True)
     require_private_calibration_directory(path.parent)
     # Atomic replacement, private mode, durable file and directory.
     fd, temporary = tempfile.mkstemp(prefix=".adaptive-y-", dir=path.parent)
@@ -1039,7 +1037,7 @@ def development_session(api, pid, motion_deadline):
         print(f"Independent Y+ / Y- settings: {budget:g} mm, {SPEED:g} mm/s, {CURRENT:g} A, SGTHRS {THRESHOLD}")
         print("1 Observe Y+  2 Set independent search ceiling  3 Release XY  4 Latest  5 Status  6 End session")
         print("7 Observe Y-  8 Observe combined Y+ / release / Y- (requires independent Y- trigger)")
-        print("9 Configure adaptive Y  10 Observe adaptive Y  11 Learn latest inspected span")
+        print("9 Configure adaptive Y  10 Observe adaptive Y (validation only)")
         try:
             choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
         except EOFError:
@@ -1065,7 +1063,7 @@ def development_session(api, pid, motion_deadline):
         if choice == "4":
             print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
             continue
-        if choice not in {"1", "3", "5", "7", "8", "9", "10", "11"}:
+        if choice not in {"1", "3", "5", "7", "8", "9", "10"}:
             print("Select a menu number.")
             continue
         check_session_candidate(api, pid)
@@ -1128,21 +1126,6 @@ def development_session(api, pid, motion_deadline):
             if latest["validation"] in {"fault", "suspect_trigger"}:
                 print("Untrusted observation: inspect before any further movement; ending session.")
                 return
-        elif choice == "11":
-            if (adaptive_policy is None or latest is None or latest.get("kind") != "adaptive"
-                    or latest.get("validation") not in {"consistent", "review", "calibration_required"}):
-                print("No eligible adaptive observation.")
-                continue
-            print(f"Store inspected span {latest['commanded_span']:g} mm as calibration reference?")
-            print("This does not home Y, modify working limits or authorize printing.")
-            if read_session_input("1 Save inspected calibration / anything else cancels: ",
-                                  api, pid, motion_deadline).strip() != "1":
-                continue
-            adaptive_policy = adaptive_policy.learn(latest["commanded_span"], complete=True,
-                                                    cleanup_confirmed=True, inspected=True)
-            save_adaptive_policy(adaptive_profile, adaptive_policy, adaptive_store_path())
-            print("Learned span saved:", adaptive_policy.learned, flush=True)
-            latest = None
         elif choice == "8":
             if not negative_observed:
                 print("Combined observation is blocked until an independent Y- trigger is observed.")

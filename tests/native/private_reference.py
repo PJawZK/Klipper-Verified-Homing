@@ -576,7 +576,7 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             assert (first_budget, second_budget) == (119.25, 238.5)
             native_drip = toolhead.drip_move
 
-            def make_observation(first_shortfall, second_shortfall):
+            def make_observation(first_shortfall, second_shortfall, *, miss_second=False):
                 shortfalls = iter((first_shortfall, second_shortfall))
 
                 def inject_trigger(target, *args, **kwargs):
@@ -589,7 +589,16 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                     return native_drip(target, *args, **kwargs)
 
                 report = {}
-                with patch.object(toolhead, "drip_move", side_effect=inject_trigger):
+                endstop, _ = toolhead.get_kinematics().rails[1].get_endstops()[0]
+                native_home_wait = endstop.home_wait
+                legs = iter((False, miss_second))
+
+                def inject_home_wait(*args):
+                    result = native_home_wait(*args)
+                    return 0. if next(legs) else result
+
+                with (patch.object(toolhead, "drip_move", side_effect=inject_trigger),
+                      patch.object(endstop, "home_wait", side_effect=inject_home_wait)):
                     observer.observe_pair(printer, token, report, first_budget, second_budget,
                                           adaptive=policy)
                 verify_closed(report)
@@ -603,8 +612,14 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             assert report["commanded_halt_span"] <= policy.ceiling
             suspect = make_observation(.05, 0.)
             assert suspect["outcome"] == "suspect_trigger" and len(suspect["legs"]) == 1
+            near = suspect["legs"][0]
+            assert abs(near["trigger_margin"] - .05) < 1.e-9
+            assert near["limit_guard"] >= .25
             near_opposite = make_observation(10., .05)
             assert near_opposite["outcome"] == "pair_observed" and near_opposite["limit_coincident"]
+            missed = make_observation(10., 0., miss_second=True)
+            assert missed["outcome"] == "no_trigger" and missed["stage"] == "second"
+            assert missed["commanded_halt_span"] == policy.ceiling
             endstop, _ = toolhead.get_kinematics().rails[1].get_endstops()[0]
             home_wait = endstop.home_wait
 

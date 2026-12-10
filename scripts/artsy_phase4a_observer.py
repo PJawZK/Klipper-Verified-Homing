@@ -256,10 +256,12 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
                 raise printer.command_error("Observation trigger counters outside the authorized travel")
             report["commanded_overrun_xy"] = xy_displacement(kin, distances, trigger, halt)
             if adaptive is not None:
-                report["trigger_distance"] = direction * travel[1]
-                report["limit_coincident"] = adaptive.limit_coincident(
-                    budget, report["trigger_distance"],
-                    max(LIMIT_GUARD, speed * speed / (2 * toolhead.max_accel) + quantization))
+                trigger_distance = direction * travel[1]
+                guard = max(LIMIT_GUARD, speed * speed / (2 * toolhead.max_accel) + quantization)
+                report.update(trigger_distance=trigger_distance,
+                              trigger_margin=budget - trigger_distance,
+                              limit_guard=guard,
+                              limit_coincident=adaptive.limit_coincident(budget, trigger_distance, guard))
             outcome = "trigger"
     finally:
         try:
@@ -396,6 +398,15 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
                 or second["counter_provenance_before"] != first["counter_provenance_after"]
                 or second["counter_provenance_after"] != first["counter_provenance_after"]):
             raise printer.command_error("Counter continuity or stop lost in opposite seek")
+        if adaptive is not None:
+            halted = xy_displacement(kin, distances, first["trigger"], second["halt"])
+            halt_segments = (first["commanded_overrun_xy"], release["commanded_xy"],
+                             second["commanded_halt_xy"])
+            if (abs(halted[0]) > 1.e-9 or not 0 < -halted[1] <= adaptive.ceiling + 1.e-9
+                    or any(abs(sum(segment[i] for segment in halt_segments) - halted[i]) > 1.e-8
+                           for i in range(2))):
+                raise printer.command_error("Combined halt outside the verified adaptive envelope")
+            report["commanded_halt_span"] = -halted[1]
         if second["outcome"] == "no_trigger":
             report["outcome"] = "no_trigger"
             completed = True
@@ -413,10 +424,6 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
                       trigger_to_trigger_xy=span, commanded_span=-span[1],
                       span_error=-span[1] - report["expected_span"])
         if adaptive is not None:
-            halt_span = -xy_displacement(kin, distances, first["trigger"], second["halt"])[1]
-            if halt_span > adaptive.ceiling + 1.e-9:
-                raise printer.command_error("Combined halt exceeded adaptive travel envelope")
-            report["commanded_halt_span"] = halt_span
             report["limit_coincident"] = second.get("limit_coincident") is not False
         # A completed observation is not acceptance, even if the span matches.
         completed = True

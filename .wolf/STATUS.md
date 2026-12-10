@@ -4,7 +4,7 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Review the adaptive Y observation revision and confirm CI before a separately authorized Artsy test. Keep live observations untrusted. Physical validation of the advanced path and coordinate acceptance remain open.
+- Collect attended adaptive Y reports from distinct safe starts after review and CI. The validation menu is observation-only and leaves calibration and coordinates untouched pending evidence.
 
 ## Context
 
