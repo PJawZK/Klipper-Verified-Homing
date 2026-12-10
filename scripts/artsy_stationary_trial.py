@@ -909,21 +909,44 @@ def pair_observation(api, first_budget, second_budget):
 
 
 def adaptive_store_path():
-    # Keep calibration outside the transient rollback directory and config tree.
-    return STAGED.parent / "adaptive-y-reference.json"
+    # Keep persistent calibration outside the mutable staging tree.
+    directory = Path("/var/lib/kvh-artsy")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    require_private_calibration_directory(directory)
+    return directory / "adaptive-y-reference.json"
+
+
+def require_private_calibration_directory(directory):
+    info = directory.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+            and info.st_mode & 0o077 == 0, "Unsafe adaptive calibration directory")
 
 
 def load_adaptive_policy(profile, path):
     from verified_homing import AdaptiveSpan
     policy = AdaptiveSpan(profile["low"], profile["high"],
                           profile["extension"], profile["tolerance"])
+    require_private_calibration_directory(path.parent)
     try:
-        record = json.loads(path.read_text())
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return policy
-    require(isinstance(record, dict) and record.get("version") == 1,
+    except OSError as error:
+        raise TrialError("Adaptive calibration file could not be opened safely") from error
+    with os.fdopen(fd) as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and info.st_mode & 0o077 == 0 and info.st_size <= 8192,
+                "Unsafe adaptive calibration file")
+        try:
+            record = json.load(stream)
+        except (ValueError, UnicodeError) as error:
+            raise TrialError("Malformed adaptive calibration record") from error
+    require(isinstance(record, dict) and record.get("version") == 2
+            and type(record.get("learned")) in (int, float),
             "Unsupported adaptive calibration record")
-    require(record.get("profile") == profile,
+    require(record.get("mechanical_profile") == profile["mechanical_profile"]
+            and record.get("range") == [profile["low"], profile["high"]],
             "Calibration profile changed; inspect and archive old reference before recalibration")
     return AdaptiveSpan(policy.low, policy.high, policy.extension,
                         policy.tolerance, record["learned"])
@@ -931,11 +954,14 @@ def load_adaptive_policy(profile, path):
 
 def save_adaptive_policy(profile, policy, path):
     require(policy.learned is not None, "No approved learned span")
+    require_private_calibration_directory(path.parent)
     # Atomic replacement, private mode, durable file and directory.
     fd, temporary = tempfile.mkstemp(prefix=".adaptive-y-", dir=path.parent)
     try:
         with os.fdopen(fd, "w") as stream:
-            json.dump({"version": 1, "profile": profile, "learned": policy.learned}, stream)
+            json.dump({"version": 2, "mechanical_profile": profile["mechanical_profile"],
+                       "range": [policy.low, policy.high], "learned": policy.learned}, stream,
+                      allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
@@ -951,27 +977,30 @@ def save_adaptive_policy(profile, policy, path):
 
 def adaptive_observation(api, profile, policy):
     from observer import ENDPOINT_ADAPTIVE
-    params = {key: profile[key] for key in ("extension", "tolerance", "low", "high")}
+    params = {"extension": profile["extension"], "tolerance": profile["tolerance"], "profile": profile}
     result = protected_motion_rpc(api, ENDPOINT_ADAPTIVE, params, timeout=40)
     print("Physical adaptive Y observation:", json.dumps(result, sort_keys=True), flush=True)
     require(result.get("safe_to_rollback") is True
             and result.get("reference_accepted") is False
             and result.get("y_untrusted") is True
             and result.get("kind") == "adaptive"
-            and all(result.get(key) == value for key, value in params.items())
-            and result.get("first_budget") == policy.ceiling,
+            and result.get("profile") == profile
+            and result.get("first_budget") == profile["first_budget"],
             "Adaptive endpoint stop or cleanup unconfirmed")
-    (STATE / "motion-pending").unlink()
     outcome = result.get("outcome")
     require(outcome in {"pair_observed", "no_trigger", "suspect_trigger"}
             and "error" not in result, "Adaptive observation failed")
-    verdict = "suspect_trigger" if outcome == "suspect_trigger" else "fault"
+    verdict = outcome
     if outcome == "pair_observed":
-        require(result.get("commanded_halt_span", float("inf")) <= policy.ceiling + 1e-9,
-                "Adaptive halt outside envelope")
-        verdict = policy.assess(result["commanded_span"], complete=True,
-                                cleanup_confirmed=True,
+        span = result.get("commanded_span")
+        halt_span = result.get("commanded_halt_span")
+        require(type(span) in (float, int) and type(halt_span) in (float, int)
+                and 0 < span <= halt_span + 1.e-9 <= policy.ceiling + 2.e-9,
+                "Adaptive span or halt outside envelope")
+        verdict = policy.assess(span, complete=True, cleanup_confirmed=True,
                                 limit_coincident=result.get("limit_coincident") is not False)
+        require(verdict != "fault", "Adaptive span failed validation")
+    (STATE / "motion-pending").unlink()
     result["validation"] = verdict
     result["learned_reference"] = policy.learned
     print("Adaptive validation:", json.dumps(result, sort_keys=True), flush=True)
@@ -1054,7 +1083,7 @@ def development_session(api, pid, motion_deadline):
             can_release = False
             print("Native XY disable completed. Confirm both motors are free before repositioning by hand. Preserve Z.", flush=True)
         elif choice == "9":
-            from observer import ENDPOINT_ADAPTIVE_CONFIG
+            from observer import ADAPTIVE_EXTENSION_CAP, ENDPOINT_ADAPTIVE_CONFIG
             try:
                 extension = float(read_session_input("Authorized extension (mm, blank cancels): ",
                                                      api, pid, motion_deadline))
@@ -1065,13 +1094,18 @@ def development_session(api, pid, motion_deadline):
             except EOFError:
                 return
             if not (math.isfinite(extension) and math.isfinite(tolerance)
-                    and 0 <= extension <= 5 and tolerance >= 0):
+                    and 0 <= extension <= ADAPTIVE_EXTENSION_CAP and tolerance >= 0):
                 print("Invalid adaptive settings.")
                 continue
             adaptive_profile = rpc(api, ENDPOINT_ADAPTIVE_CONFIG,
                                    {"extension": extension, "tolerance": tolerance})
-            adaptive_policy = load_adaptive_policy(adaptive_profile, adaptive_store_path())
             latest = None
+            try:
+                adaptive_policy = load_adaptive_policy(adaptive_profile, adaptive_store_path())
+            except (TrialError, ValueError) as error:
+                adaptive_policy = None
+                print(f"Adaptive reference unavailable: {error}", flush=True)
+                continue
             print("Adaptive active rail:", json.dumps(adaptive_profile, sort_keys=True), flush=True)
             print("Learned span:", adaptive_policy.learned, flush=True)
         elif choice == "10":
@@ -1079,7 +1113,9 @@ def development_session(api, pid, motion_deadline):
                 print("Configure adaptive Y with option 9 first.")
                 continue
             print("Confirm both intended contacts, fixed X/Z clearance, and missed-trigger containment.")
-            print(f"Maximum first search {adaptive_policy.ceiling:g} mm; opposite envelope includes release.")
+            print(f"Active envelope {adaptive_policy.ceiling:g} mm; first seek capped at "
+                  f"{adaptive_profile['first_budget']:g} mm, opposite seek capped at "
+                  f"{adaptive_profile['opposite_cap']:g} mm after release debit.")
             print("Do not touch the toolhead during movement.")
             if read_session_input("1 Execute adaptive observation / anything else cancels: ",
                                   api, pid, motion_deadline).strip() != "1":

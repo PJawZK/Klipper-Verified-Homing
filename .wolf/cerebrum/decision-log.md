@@ -12,3 +12,5 @@
 - 2026-12-09: Keep KVH_OBSERVE_ENDPOINT file-output-only and leave the observed axis unhomed. Test live-worthy transport behavior separately from the owner hardware procedure.
 - 2026-12-10: Share the native cleanup deadline across participants and reserve time for TMC2209 restoration. Keep verification limited to file output until owner-reviewed transport and physical gates pass.
 - 2026-12-10: Use passive artifacts and existing diagnostics first. Keep stationary fault injection, reconnect and hardware motion separately authorized.
+
+- Adaptive homing keeps parsed working travel, the authorized extension, and the learned trigger span separate. A learned span cannot expand travel. Artsy fixture ceilings remain separate from the generic calculation. A tolerance edit changes evaluation and preserves compatible measured reference data.

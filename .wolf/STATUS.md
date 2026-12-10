@@ -4,9 +4,11 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Phase 4A physical Y+ repeatability is demonstrated at the unchanged pinned baseline `9a457a7`. On the separate `chatgpt/artsy-bidirectional-observation` branch, review the new standalone Y- and Y+ / bounded release / Y- observation implementation and branch CI. Do not merge or deploy before review. Obtain separate owner clearance and execution approval for Y- and the complete pair.
+- Review the adaptive Y observation revision and confirm CI before a separately authorized Artsy test. Keep live observations untrusted. Physical validation of the advanced path and coordinate acceptance remain open.
 
 ## Context
+
+- The owner handoff records independent Y+ and Y− observations and a complete automated Y+ / release / Y− session on the bidirectional branch. The commanded span was 240.0125 mm against the 238.5 mm configured span. Both independent Y− triggers were four steps from the limit. The combined first leg was also near its limit. No coordinate acceptance or trusted learning followed.
 
 - 2026-12-10 owner reports: 101.45 mm Y+ trigger before 119.25 mm limit, zero commanded overrun, clean rollback; then three seeks at 116.40 / 36.40 / 81.20 mm in one candidate with 0 / 0 / 0.0125 mm commanded overrun. XY release/re-enable, driver restoration, MCU stop and untrusted Y confirmed. Final idle gate was unconfirmed; appended read-only check verified original Klippy ready alone, Moonraker connected and both fences absent. See docs/PHASE_4B_ARTSY_BIDIRECTIONAL_OBSERVATION.md.
 

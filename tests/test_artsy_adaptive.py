@@ -48,7 +48,8 @@ class AdaptivePolicyTest(unittest.TestCase):
 
 class AdaptiveStoreTest(unittest.TestCase):
     def test_roundtrip_and_changed_profile(self):
-        profile = dict(low=0, high=238.5, extension=5, tolerance=1, speed=75, ceiling=243.5)
+        profile = dict(low=0, high=238.5, extension=5, tolerance=1, ceiling=243.5,
+                       mechanical_profile={"speed": 75})
         with tempfile.TemporaryDirectory() as d, patch.dict(sys.modules, {"verified_homing": model}):
             path = Path(d) / "reference.json"
             p = trial.load_adaptive_policy(profile, path)
@@ -57,11 +58,57 @@ class AdaptiveStoreTest(unittest.TestCase):
             trial.save_adaptive_policy(profile, p, path)
             self.assertEqual(trial.load_adaptive_policy(profile, path), p)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            relaxed = trial.load_adaptive_policy(dict(profile, tolerance=2), path)
+            self.assertEqual(relaxed.learned, p.learned)
             with self.assertRaises(trial.TrialError):
-                trial.load_adaptive_policy(dict(profile, speed=70), path)
+                trial.load_adaptive_policy(dict(profile, mechanical_profile={"speed": 70}), path)
             path.write_text("invalid")
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(trial.TrialError, "Malformed"):
                 trial.load_adaptive_policy(profile, path)
+            path.unlink()
+            path.symlink_to(Path(d) / "missing.json")
+            with self.assertRaisesRegex(trial.TrialError, "opened safely"):
+                trial.load_adaptive_policy(profile, path)
+
+
+class AdaptiveSupervisorTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        state = patch.object(trial, "STATE", Path(directory.name))
+        state.start()
+        self.addCleanup(state.stop)
+        self.policy = model.AdaptiveSpan(0, 238.5, 5, 1)
+        self.profile = {"extension": 5., "tolerance": 1., "first_budget": 119.25}
+        modules = patch.dict(sys.modules, {"observer": observer})
+        modules.start()
+        self.addCleanup(modules.stop)
+        self.reply = {"kind": "adaptive", "profile": self.profile, "first_budget": 119.25,
+                      "safe_to_rollback": True, "reference_accepted": False, "y_untrusted": True,
+                      "outcome": "pair_observed", "commanded_span": 240.,
+                      "commanded_halt_span": 240., "limit_coincident": False}
+
+    def test_limit_coincident_result_is_reported_but_not_eligible_to_learn(self):
+        self.reply["limit_coincident"] = True
+        with patch.object(trial, "rpc_once", return_value=self.reply):
+            result = trial.adaptive_observation("candidate", self.profile, self.policy)
+        self.assertEqual(result["validation"], "suspect_trigger")
+        self.assertFalse((trial.STATE / "motion-pending").exists())
+
+    def test_excessive_halt_remains_fenced(self):
+        self.reply["commanded_halt_span"] = 244.
+        with patch.object(trial, "rpc_once", return_value=self.reply):
+            with self.assertRaisesRegex(trial.TrialError, "halt outside envelope"):
+                trial.adaptive_observation("candidate", self.profile, self.policy)
+        self.assertTrue((trial.STATE / "motion-pending").exists())
+
+    def test_lost_reply_is_never_replayed(self):
+        with patch.object(trial, "rpc_once", side_effect=[trial.RPCPending("lost reply"), {}]) as rpc:
+            with self.assertRaises(trial.RPCPending):
+                trial.adaptive_observation("candidate", self.profile, self.policy)
+        self.assertEqual([call.args[1] for call in rpc.call_args_list],
+                         [observer.ENDPOINT_ADAPTIVE, "emergency_stop"])
+        self.assertTrue((trial.STATE / "motion-pending").exists())
 
 
 if __name__ == "__main__":

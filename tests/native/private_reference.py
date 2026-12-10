@@ -163,8 +163,8 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
     if scenario in ("artsy-observer-wrapper", "artsy-observer-no-trigger", "artsy-development-session"):
         check_artsy_observer_wrapper(printer, toolhead, gcode, scenario)
         return
-    if scenario == "artsy-bidirectional-session":
-        check_artsy_bidirectional_wrapper(printer, toolhead, gcode)
+    if scenario in ("artsy-bidirectional-session", "artsy-adaptive-session"):
+        check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
         def check_sd(command):
@@ -511,7 +511,7 @@ def check_artsy_observer_wrapper(printer, toolhead, gcode, scenario):
     finish(printer, gcode)
 
 
-def check_artsy_bidirectional_wrapper(printer, toolhead, gcode):
+def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
     """Run actual reverse and paired observer moves on native file output.
 
     Only live admission and UART replies are simulated. The native private
@@ -568,6 +568,61 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode):
                 driver.mcu_tmc, "write_homing_register",
                 side_effect=lambda name, value, deadline, mask=0:
                 "readback_verified" if mask else "write_acknowledged"))
+        if scenario == "artsy-adaptive-session":
+            policy = observer.adaptive_policy(printer, 5., 1.)
+            profile = observer.adaptive_profile(printer, policy)
+            assert profile["ceiling"] == 243.5
+            first_budget, second_budget = profile["first_budget"], profile["opposite_cap"]
+            assert (first_budget, second_budget) == (119.25, 238.5)
+            native_drip = toolhead.drip_move
+
+            def make_observation(first_shortfall, second_shortfall):
+                shortfalls = iter((first_shortfall, second_shortfall))
+
+                def inject_trigger(target, *args, **kwargs):
+                    # Fake where an endpoint reports hit. Native file-output
+                    # still generates steps, captures counters and runs cleanup.
+                    target = list(target)
+                    start = toolhead.get_position(homing_ref=kwargs["homing_ref"])[1]
+                    shortfall = next(shortfalls)
+                    target[1] += -shortfall if target[1] > start else shortfall
+                    return native_drip(target, *args, **kwargs)
+
+                report = {}
+                with patch.object(toolhead, "drip_move", side_effect=inject_trigger):
+                    observer.observe_pair(printer, token, report, first_budget, second_budget,
+                                          adaptive=policy)
+                verify_closed(report)
+                return report
+
+            report = make_observation(10., 4.)
+            assert report["outcome"] == "pair_observed" and report["limit_coincident"] is False
+            assert report["inward_from_first_trigger"] == 5.
+            assert report["calculated_opposite_allowance"] == 238.5
+            assert report["commanded_span"] == 239.5
+            assert report["commanded_halt_span"] <= policy.ceiling
+            suspect = make_observation(.05, 0.)
+            assert suspect["outcome"] == "suspect_trigger" and len(suspect["legs"]) == 1
+            near_opposite = make_observation(10., .05)
+            assert near_opposite["outcome"] == "pair_observed" and near_opposite["limit_coincident"]
+            endstop, _ = toolhead.get_kinematics().rails[1].get_endstops()[0]
+            home_wait = endstop.home_wait
+
+            def no_hit(*args):
+                home_wait(*args)
+                return 0.
+
+            missing = {}
+            with patch.object(endstop, "home_wait", side_effect=no_hit):
+                observer.observe_pair(printer, token, missing, first_budget, second_budget,
+                                      adaptive=policy)
+            assert missing["outcome"] == "no_trigger" and len(missing["legs"]) == 1
+            verify_closed(missing)
+            del printer._artsy_y_observation
+            gcode.run_script_from_command("M112")
+            finish(printer, gcode)
+            return
+
         negative = {"direction": -1, "uart": []}
         observer.observe(printer, token, negative, 80.)
         verify_closed(negative)

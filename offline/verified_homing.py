@@ -213,7 +213,7 @@ class AdaptiveSpan:
         # A guard is an explicit diagnostic exclusion, not proof of contact.
         if (not all(isfinite(v) for v in (budget, trigger_distance, guard))
                 or not 0 < trigger_distance <= budget + 1e-9
-                or not 0 < guard < budget):
+                or not 0 < guard):
             raise VerificationError("Invalid trigger guard inputs")
         return budget - trigger_distance <= guard + 1e-9
 

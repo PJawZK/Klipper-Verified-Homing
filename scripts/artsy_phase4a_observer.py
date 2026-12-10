@@ -258,7 +258,8 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
             if adaptive is not None:
                 report["trigger_distance"] = direction * travel[1]
                 report["limit_coincident"] = adaptive.limit_coincident(
-                    budget, report["trigger_distance"], max(LIMIT_GUARD, quantization))
+                    budget, report["trigger_distance"],
+                    max(LIMIT_GUARD, speed * speed / (2 * toolhead.max_accel) + quantization))
             outcome = "trigger"
     finally:
         try:
@@ -378,7 +379,11 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
             inward = -(first["commanded_overrun_xy"][1] + release["commanded_xy"][1])
             # Round down to the coarsest motor step to avoid rounding beyond the hard envelope.
             step = max(distances.values())
-            second_budget = math.floor(adaptive.opposite_budget(inward) / step) * step
+            allowance = adaptive.opposite_budget(inward)
+            report["calculated_opposite_allowance"] = allowance
+            second_budget = math.floor(min(allowance, second_budget) / step) * step
+            if second_budget < step:
+                raise printer.command_error("No usable opposite search allowance after release")
             report.update(second_budget=second_budget, inward_from_first_trigger=inward)
         second = {"direction": -1, "budget": second_budget, "uart": []}
         report["legs"].append(second)
@@ -480,8 +485,31 @@ def adaptive_policy(printer, extension, tolerance, learned=None):
     # pair envelope plus the proposed extension. No learned value raises it.
     if policy.ceiling > PAIR_BUDGET + ADAPTIVE_EXTENSION_CAP:
         raise printer.command_error("Active range exceeds experimental fixture cap")
-    observation_context(printer, 1, policy.ceiling, paired=True, adaptive=policy)
     return policy
+
+
+def adaptive_profile(printer, policy):
+    first_budget = min(BUDGET, policy.ceiling)
+    opposite_cap = min(PAIR_BUDGET, policy.ceiling)
+    toolhead, _, rail, _, _, motors, drivers = observation_context(
+        printer, 1, first_budget, paired=True, adaptive=policy)
+    info = rail.get_homing_info()
+    return {
+        "low": policy.low, "high": policy.high, "ceiling": policy.ceiling,
+        "extension": policy.extension, "tolerance": policy.tolerance,
+        "first_budget": first_budget, "opposite_cap": opposite_cap,
+        "mechanical_profile": {
+            "axis": "y", "direction": 1 if info.positive_dir else -1,
+            "speed": info.speed, "accel": toolhead.max_accel,
+            "motor_step_distances": {name: motor.get_step_dist() for name, motor in motors.items()},
+            "motor_directions": {name: list(motor.get_dir_inverted()) for name, motor in motors.items()},
+            "sgthrs": {name: driver.fields.get_field("sgthrs") for name, driver in drivers.items()},
+            "sense_resistors": {name: driver.get_status.__self__.current_helper.sense_resistor
+                                for name, driver in drivers.items()},
+            "requested_run_current": CURRENT, "release_distance": RELEASE_DISTANCE,
+            "release_speed": RELEASE_SPEED, "release_settle": RELEASE_SETTLE,
+        },
+    }
 
 
 def install(printer, development=False):
@@ -548,10 +576,7 @@ def install(printer, development=False):
     def adaptive_config(web_request):
         policy = adaptive_policy(printer, web_request.get_float("extension"),
                                  web_request.get_float("tolerance"))
-        rail = printer.lookup_object("toolhead").get_kinematics().rails[1]
-        web_request.send({"low": policy.low, "high": policy.high,
-                          "ceiling": policy.ceiling, "speed": rail.get_homing_info().speed,
-                          "extension": policy.extension, "tolerance": policy.tolerance})
+        web_request.send(adaptive_profile(printer, policy))
 
     def adaptive_request(web_request):
         nonlocal available, healthy
@@ -560,19 +585,19 @@ def install(printer, development=False):
         extension = web_request.get_float("extension")
         tolerance = web_request.get_float("tolerance")
         policy = adaptive_policy(printer, extension, tolerance)
-        if (web_request.get_float("low") != policy.low
-                or web_request.get_float("high") != policy.high):
-            raise printer.command_error("Active rail changed after owner preview")
+        profile = adaptive_profile(printer, policy)
+        if web_request.get_dict("profile") != profile:
+            raise printer.command_error("Active settings changed after owner preview")
         available = healthy = False
-        report = {"axis": "y", "kind": "adaptive", "first_budget": policy.ceiling,
-                  "second_budget": policy.ceiling, "reference_accepted": False,
-                  "extension": extension, "tolerance": tolerance,
-                  "low": policy.low, "high": policy.high, "pass": False}
+        report = {"axis": "y", "kind": "adaptive", "profile": profile,
+                  "first_budget": profile["first_budget"], "second_budget": profile["opposite_cap"],
+                  "reference_accepted": False, "pass": False}
         try:
-            observe_pair(printer, capability, report, policy.ceiling, policy.ceiling,
-                         adaptive=policy)
+            observe_pair(printer, capability, report, profile["first_budget"],
+                         profile["opposite_cap"], adaptive=policy)
             report["pass"] = report["outcome"] == "pair_observed" and not report.get("limit_coincident")
-            available = healthy = report.get("safe_to_rollback") is True
+            available = healthy = (report.get("safe_to_rollback") is True
+                                   and (report["pass"] or report["outcome"] == "no_trigger"))
         except Exception as error:
             report.setdefault("outcome", "failure")
             report["error"] = str(error)
