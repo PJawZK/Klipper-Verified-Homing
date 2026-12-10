@@ -185,7 +185,9 @@ class StationaryTrialTest(unittest.TestCase):
 
     def test_development_session_runs_two_observations_in_one_host_switch(self):
         from types import SimpleNamespace
-        settings = SimpleNamespace(BUDGET=119.25, CURRENT=0.7, SPEED=75, THRESHOLD=130)
+        settings = SimpleNamespace(BUDGET=119.25, CURRENT=0.7, SPEED=75, THRESHOLD=130,
+                                   PAIR_BUDGET=238.5, RELEASE_DISTANCE=5.,
+                                   RELEASE_SPEED=20., RELEASE_SETTLE=1.)
         clean = {"safe_to_rollback": True, "reference_accepted": False, "y_untrusted": True}
         status = {"process_id": 2323, "state": "ready"}
         replies = [status, {**clean, "budget": 119.25, "outcome": "no_trigger"}, status,
@@ -231,7 +233,9 @@ class StationaryTrialTest(unittest.TestCase):
 
     def test_development_session_does_not_seek_on_start_or_attendance_eof(self):
         from types import SimpleNamespace
-        settings = SimpleNamespace(BUDGET=119.25, CURRENT=0.7, SPEED=75, THRESHOLD=130)
+        settings = SimpleNamespace(BUDGET=119.25, CURRENT=0.7, SPEED=75, THRESHOLD=130,
+                                   PAIR_BUDGET=238.5, RELEASE_DISTANCE=5.,
+                                   RELEASE_SPEED=20., RELEASE_SETTLE=1.)
         with (patch.dict(trial.sys.modules, {"observer": settings}),
               patch.object(trial, "phase4a_launcher", return_value=trial.STATE / "observer.py"),
               patch.object(trial, "read_session_input", side_effect=EOFError),
@@ -243,7 +247,9 @@ class StationaryTrialTest(unittest.TestCase):
 
     def test_development_disconnect_after_seek_submission_keeps_fence(self):
         from types import SimpleNamespace
-        settings = SimpleNamespace(BUDGET=119.25, CURRENT=0.7, SPEED=75, THRESHOLD=130)
+        settings = SimpleNamespace(BUDGET=119.25, CURRENT=0.7, SPEED=75, THRESHOLD=130,
+                                   PAIR_BUDGET=238.5, RELEASE_DISTANCE=5.,
+                                   RELEASE_SPEED=20., RELEASE_SETTLE=1.)
         with (patch.dict(trial.sys.modules, {"observer": settings}),
               patch.object(trial, "phase4a_launcher", return_value=trial.STATE / "observer.py"),
               patch.object(trial, "read_session_input", return_value="1"),

@@ -46,8 +46,8 @@ BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 # Exact patched files from patches/artsy-phase4a-legacy.patch.
 PHASE4A_CORE = {
-    "klippy/toolhead.py": "f7e3a60e59a09ecd624a11a3129cf58d6c9462d966f325661b095c3e53112f92",
-    "klippy/extras/homing.py": "4a404c828014418d7b3788f33314f86d49f7636153d17876915554da5a59c2ee",
+    "klippy/toolhead.py": "73ffeee4df025738124f1039e7e4b14ecbe60fc18d8af47a475346122df7a4fb",
+    "klippy/extras/homing.py": "c8abad61c1bd0f8f1968108a94c9e189c1b9ddb4b21ef820ca814d339cb2526f",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
     "klippy/extras/tmc.py": "7e0b3a9dff6d395accf7ebb95f64cc2ab03e7240e2f35c247d2e8c1d87e1d419",
     "klippy/extras/tmc_uart.py": "c7d10d1fae27712a66c96110fad9da200ada44db2b0590b9c26b2234964534f1",
@@ -847,15 +847,15 @@ def restore_observer_source():
     receipt.unlink()
 
 
-def protected_motion_rpc(api, method, params=None):
+def protected_motion_rpc(api, method, params=None, *, timeout=18):
     receipt = STATE / "motion-pending"
     receipt.touch(exist_ok=False)
     try:
         # Never replay a mutating RPC after an ambiguous send or reply.
         if params is None:
-            result = rpc_once(api, method, timeout=18)
+            result = rpc_once(api, method, timeout=timeout)
         else:
-            result = rpc_once(api, method, params, timeout=18)
+            result = rpc_once(api, method, params, timeout=timeout)
     except TrialError:
         try:
             rpc_once(api, "emergency_stop", timeout=2)
@@ -866,13 +866,17 @@ def protected_motion_rpc(api, method, params=None):
     return result
 
 
-def endpoint_observation(api, budget=None):
+def endpoint_observation(api, budget=None, direction=1):
+    require(direction in (-1, 1) and (direction == 1 or budget is not None),
+            "Unsupported endpoint observation mode")
     params = None if budget is None else {"budget": budget}
-    result = protected_motion_rpc(api, "kvh/observe_artsy_y", params)
+    method = "kvh/observe_artsy_y" if direction > 0 else "kvh/observe_artsy_y_negative"
+    result = protected_motion_rpc(api, method, params)
     print("Physical endpoint observation:", json.dumps(result, sort_keys=True), flush=True)
     require(result.get("safe_to_rollback") is True
-            and result.get("reference_accepted") is False,
-            "Physical endpoint stop or cleanup unconfirmed")
+            and result.get("reference_accepted") is False
+            and (direction == 1 or result.get("direction") == -1),
+            "Physical endpoint stop, direction or cleanup unconfirmed")
     (STATE / "motion-pending").unlink()
     if budget is not None:
         require(result.get("outcome") in {"trigger", "no_trigger"}
@@ -881,6 +885,25 @@ def endpoint_observation(api, budget=None):
         return result
     require(result.get("pass") is True, "Physical endpoint observation failed")
     (STATE / "measurement-pass").touch()
+    return result
+
+
+def pair_observation(api, first_budget, second_budget):
+    # Two bounded native seek lifecycles plus release/settle; never replay.
+    result = protected_motion_rpc(api, "kvh/observe_artsy_y_pair",
+                                  {"first_budget": first_budget, "second_budget": second_budget},
+                                  timeout=40)
+    print("Physical combined Y observation:", json.dumps(result, sort_keys=True), flush=True)
+    require(result.get("safe_to_rollback") is True
+            and result.get("reference_accepted") is False
+            and result.get("y_untrusted") is True
+            and result.get("kind") == "bidirectional"
+            and result.get("first_budget") == first_budget
+            and result.get("second_budget") == second_budget,
+            "Combined endpoint stop or cleanup unconfirmed")
+    (STATE / "motion-pending").unlink()
+    require(result.get("outcome") in {"pair_observed", "no_trigger"},
+            "Combined endpoint observation failed")
     return result
 
 
@@ -903,14 +926,17 @@ def check_session_candidate(api, pid):
 
 
 def development_session(api, pid, motion_deadline):
-    from observer import BUDGET, CURRENT, SPEED, THRESHOLD
+    from observer import (BUDGET, CURRENT, SPEED, THRESHOLD, PAIR_BUDGET,
+                          RELEASE_DISTANCE, RELEASE_SPEED, RELEASE_SETTLE)
 
     budget = BUDGET
     latest = None
     can_release = False
+    negative_observed = False
     while True:
-        print(f"Y+ settings: {budget:g} mm, {SPEED:g} mm/s, {CURRENT:g} A, SGTHRS {THRESHOLD}")
-        print("1 Observe Y+  2 Set search ceiling  3 Release XY  4 Latest  5 Status  6 End session")
+        print(f"Independent Y+ / Y- settings: {budget:g} mm, {SPEED:g} mm/s, {CURRENT:g} A, SGTHRS {THRESHOLD}")
+        print("1 Observe Y+  2 Set independent search ceiling  3 Release XY  4 Latest  5 Status  6 End session")
+        print("7 Observe Y-  8 Observe combined Y+ / release / Y- (requires independent Y- trigger)")
         try:
             choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
         except EOFError:
@@ -936,7 +962,7 @@ def development_session(api, pid, motion_deadline):
         if choice == "4":
             print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
             continue
-        if choice not in {"1", "3", "5"}:
+        if choice not in {"1", "3", "5", "7", "8"}:
             print("Select a menu number.")
             continue
         check_session_candidate(api, pid)
@@ -953,10 +979,44 @@ def development_session(api, pid, motion_deadline):
             (STATE / "motion-pending").unlink()
             can_release = False
             print("Native XY disable completed. Confirm both motors are free before repositioning by hand. Preserve Z.", flush=True)
+        elif choice == "8":
+            if not negative_observed:
+                print("Combined observation is blocked until an independent Y- trigger is observed.")
+                continue
+            print(f"Combined: Y+ ceiling {budget:g} mm; inward release {RELEASE_DISTANCE:g} mm "
+                  f"at {RELEASE_SPEED:g} mm/s; settle {RELEASE_SETTLE:g} s; then Y-.")
+            print("Confirm intended contacts, clear initial pose and both swept paths at fixed X/Z.")
+            print("The first trigger may be false. Confirm containment of missed triggers in BOTH legs.")
+            print("Do not touch or reposition the toolhead during the combined sequence.")
+            try:
+                second_budget = float(read_session_input(
+                    f"Select opposite-leg ceiling in mm (up to {PAIR_BUDGET:g}; blank cancels): ",
+                    api, pid, motion_deadline))
+            except ValueError:
+                print("Combined observation cancelled.")
+                continue
+            except EOFError:
+                return
+            if not math.isfinite(second_budget) or not 0 < second_budget <= PAIR_BUDGET:
+                print("Combined observation cancelled: invalid opposite-leg ceiling.")
+                continue
+            check_session_candidate(api, pid)
+            require(time.monotonic() < motion_deadline, "Development motion window expired")
+            settled_snapshot(api, True)
+            latest = pair_observation(api, budget, second_budget)
+            if latest["outcome"] != "pair_observed":
+                print("Combined observation incomplete. Ending session without accepting Y.")
+                return
+            can_release = True
         else:
             # One cheap admission snapshot per seek, without a manifest scan.
             settled_snapshot(api, True)
-            latest = endpoint_observation(api, budget)
+            if choice == "7":
+                latest = endpoint_observation(api, budget, direction=-1)
+                if latest["outcome"] == "trigger":
+                    negative_observed = True
+            else:
+                latest = endpoint_observation(api, budget)
             can_release = True
 
 

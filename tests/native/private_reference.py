@@ -163,6 +163,9 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
     if scenario in ("artsy-observer-wrapper", "artsy-observer-no-trigger", "artsy-development-session"):
         check_artsy_observer_wrapper(printer, toolhead, gcode, scenario)
         return
+    if scenario == "artsy-bidirectional-session":
+        check_artsy_bidirectional_wrapper(printer, toolhead, gcode)
+        return
     if scenario == "active-sd":
         def check_sd(command):
             assert sd.is_active() and sd.is_cmd_from_sd()
@@ -373,6 +376,9 @@ def check_artsy_core_observation(printer, toolhead, gcode, fixture):
                      lambda: toolhead.begin_homing_reference(1, limits, observation=object()))
         expect_error(printer, "Unsupported private homing reference",
                      lambda: toolhead.begin_homing_reference(0, limits, observation=token))
+        expect_error(printer, "Unsupported Artsy observation mode",
+                     lambda: toolhead.begin_homing_reference(
+                         1, limits, observation=token, observation_direction=-1))
         ref = toolhead.begin_homing_reference(1, limits, observation=token)
     assert ref.observation_only
     expect_error(printer, "blocks ordinary commands", lambda: toolhead.check_homing_command("G28"))
@@ -500,6 +506,132 @@ def check_artsy_observer_wrapper(printer, toolhead, gcode, scenario):
     assert report["current_before"] == report["current_after"]
     assert {row[0] for row in report["uart"] if row[1] == "restore"} == observer.MOTORS
     assert toolhead.get_position() == origin
+    del printer._artsy_y_observation
+    gcode.run_script_from_command("M112")
+    finish(printer, gcode)
+
+
+def check_artsy_bidirectional_wrapper(printer, toolhead, gcode):
+    """Run actual reverse and paired observer moves on native file output.
+
+    Only live admission and UART replies are simulated. The native private
+    reference, step generation, trigger/halt capture and release run unchanged.
+    """
+    from offline import verified_homing
+    from scripts import artsy_phase4a_observer as observer
+
+    enables = printer.lookup_object("stepper_enable")
+    enables.motor_off()
+    token = printer._artsy_y_observation = object()
+    printer._artsy_dev_session = True
+    origin = toolhead.get_position()
+    native_begin = toolhead.begin_homing_reference
+    native_finish = toolhead.finish_homing_reference
+    paired_references = []
+
+    def begin(*args, **kwargs):
+        # The two admission reads alone see a live host; subsequent native
+        # operations continue using the real file-output transport.
+        checks = iter((False, False))
+        with patch.object(toolhead.mcu, "is_fileoutput",
+                          side_effect=lambda: next(checks, True)):
+            ref = native_begin(*args, **kwargs)
+        if kwargs.get("observation_pair"):
+            paired_references.append(ref)
+        return ref
+
+    def close(ref, position=None):
+        if ref.observation_pair and ref.seek_count == 2:
+            expect_error(printer, "requires two",
+                         lambda: native_finish(ref, 0.))
+        return native_finish(ref, position)
+
+    def verify_closed(report):
+        assert report["safe_to_rollback"] and report["y_untrusted"], report
+        assert toolhead._homing_reference is None
+        assert toolhead.get_position() == origin
+        assert "y" not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(observer, "_is_live_host", return_value=True))
+        stack.enter_context(patch.object(toolhead, "begin_homing_reference", side_effect=begin))
+        stack.enter_context(patch.object(toolhead, "finish_homing_reference", side_effect=close))
+        stack.enter_context(patch.dict(sys.modules, {"verified_homing": verified_homing}))
+        stack.enter_context(patch.object(gcode, "get_mutex", return_value=nullcontext()))
+        for motor in observer.MOTORS:
+            driver = printer.lookup_object("tmc2209 " + motor)
+            driver.get_status.__self__.mcu_phase_offset = None
+            stack.enter_context(patch.object(
+                driver.mcu_tmc, "read_homing_register",
+                side_effect=lambda name, deadline, d=driver: d.fields.registers[name]))
+            stack.enter_context(patch.object(
+                driver.mcu_tmc, "write_homing_register",
+                side_effect=lambda name, value, deadline, mask=0:
+                "readback_verified" if mask else "write_acknowledged"))
+        negative = {"direction": -1, "uart": []}
+        observer.observe(printer, token, negative, 80.)
+        verify_closed(negative)
+        assert negative["outcome"] == "trigger", negative
+        assert negative["commanded_halt_xy"] == [0., -80.], negative
+        assert negative["current_before"] == negative["current_after"]
+
+        z_before = enables.lookup_enable("stepper_z").is_motor_enabled()
+        observer.release_xy(printer)
+        assert not any(enables.lookup_enable(name).is_motor_enabled() for name in observer.MOTORS)
+        assert enables.lookup_enable("stepper_z").is_motor_enabled() == z_before
+
+        pair = {}
+        observer.observe_pair(printer, token, pair, 119.25, 233.5)
+        verify_closed(pair)
+        assert pair["outcome"] == "pair_observed" and not pair["reference_accepted"], pair
+        assert len(paired_references) == 1 and paired_references[0].seek_count == 2
+        first, second = pair["legs"]
+        assert first["halt"] == pair["release"]["start"]
+        assert pair["release"]["end"] == second["start"]
+        assert first["commanded_halt_xy"] == [0., 119.25], first
+        assert second["commanded_halt_xy"] == [0., -233.5], second
+        assert pair["release"]["commanded_xy"] == [0., -5.]
+        assert abs(pair["commanded_span"] - 238.5) < 1.e-9, pair
+        assert abs(pair["span_error"]) < 1.e-9
+        assert all(leg["current_before"] == leg["current_after"] for leg in pair["legs"])
+        assert enables.lookup_enable("stepper_z").is_motor_enabled() == z_before
+
+        observer.release_xy(printer)
+        endstop, _ = toolhead.get_kinematics().rails[1].get_endstops()[0]
+        native_wait = endstop.home_wait
+
+        def missing_trigger(*args):
+            native_wait(*args)
+            return 0.
+
+        incomplete = {}
+        with patch.object(endstop, "home_wait", side_effect=missing_trigger):
+            observer.observe_pair(printer, token, incomplete, 80., 233.5)
+        verify_closed(incomplete)
+        assert incomplete["outcome"] == "no_trigger" and incomplete["stage"] == "first"
+        assert len(incomplete["legs"]) == 1 and "release" not in incomplete
+        assert len(paired_references) == 2 and paired_references[-1].seek_count == 1
+
+        # A discontinuous release receipt must be detected BEFORE the second
+        # native endstop is armed, not just after the opposite move.
+        observer.release_xy(printer)
+        native_release = observer._release_pair
+
+        def discontinuous_release(*args):
+            result = native_release(*args)
+            result["end"]["stepper_x"] += 1
+            return result
+
+        rejected = {}
+        with (patch.object(observer, "_release_pair", side_effect=discontinuous_release),
+              patch.object(endstop, "home_start", wraps=endstop.home_start) as arm):
+            expect_error(printer, "Counter continuity lost before opposite seek",
+                         lambda: observer.observe_pair(printer, token, rejected, 80., 233.5))
+        assert arm.call_count == 1, arm.call_count
+        assert not rejected["safe_to_rollback"] and rejected["stage"] == "second"
+        assert rejected["y_untrusted"] and toolhead._homing_reference is None
+        assert len(paired_references) == 3 and paired_references[-1].seek_count == 1
+
     del printer._artsy_y_observation
     gcode.run_script_from_command("M112")
     finish(printer, gcode)

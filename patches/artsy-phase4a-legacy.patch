@@ -1,39 +1,51 @@
 --- a/klippy/toolhead.py
 +++ b/klippy/toolhead.py
-@@ -218,6 +218,7 @@
+@@ -218,6 +218,10 @@
          self.seek_direction = 0
          self.seek_count = 0
          self.released = False
 +        self.observation_only = False
-
++        self.observation_direction = None
++        self.observation_pair = False
++        self.observation_release_authorized = False
+ 
      def check_position(self, pos):
          axis = self.axis
-@@ -496,18 +497,29 @@
+@@ -496,18 +500,38 @@
          raise self.printer.command_error("Private homing reference blocks motion")
-
+ 
      def check_homing_command(self, command):
 -        if command in ("M112", "STATUS", "M115") or self.printer.is_shutdown():
 +        if command in ("M112", "STATUS", "M115"):
-+            return
+             return
 +        if getattr(self.printer, "_artsy_y_observation", None) is not None:
 +            raise self.printer.command_error("Artsy observation blocks ordinary commands")
 +        if self.printer.is_shutdown():
-             return
++            return
          if (self._homing_reference_rejected
                  and command in ("STATUS", "RESTART", "FIRMWARE_RESTART")):
              return
          self.check_homing_reference()
-
+ 
 -    def begin_homing_reference(self, axis, limits):
 -        self.check_homing_reference()
 -        # This experimental interface is restricted to MCU file output.
 -        if (not self.mcu.is_fileoutput() or self.printer.is_shutdown()
 -                or self.printer.get_start_args().get("apiserver")
-+    def begin_homing_reference(self, axis, limits, *, observation=None):
++    def begin_homing_reference(self, axis, limits, *, observation=None,
++                               observation_direction=None, observation_pair=False):
 +        live_observation = (
 +            observation is not None and axis == 1
 +            and not self.mcu.is_fileoutput()
 +            and observation is getattr(self.printer, "_artsy_y_observation", None))
++        # Only the dedicated attended observer may reverse the initial seek
++        # or use a pair. Ordinary and file-output reference admission stays intact.
++        if observation_direction is not None or observation_pair:
++            if (not live_observation or not getattr(self.printer, "_artsy_dev_session", False)
++                    or type(observation_direction) is not int
++                    or observation_direction not in (-1, 1)
++                    or (observation_pair and observation_direction != 1)):
++                raise self.printer.command_error("Unsupported Artsy observation mode")
 +        rearm_observation = (live_observation and self._homing_reference is None
 +                             and getattr(self.printer, "_artsy_dev_session", False))
 +        if not rearm_observation:
@@ -44,15 +56,19 @@
                  or self.kin.__class__.__module__ != "kinematics.corexy"
                  or axis not in (0, 1)):
              raise self.printer.command_error("Unsupported private homing reference")
-@@ -519,6 +531,7 @@
+@@ -519,6 +543,11 @@
                  or not lo <= self.commanded_pos[axis] <= hi or not lo < hi):
              raise self.printer.command_error("Invalid private homing limits")
          ref = HomingReference(self, axis, (lo, hi))
 +        ref.observation_only = live_observation
++        if live_observation:
++            ref.observation_direction = (1 if observation_direction is None
++                                         else observation_direction)
++            ref.observation_pair = observation_pair
          self._homing_reference = ref
          try:
              self.wait_moves()
-@@ -533,7 +546,7 @@
+@@ -533,7 +562,7 @@
          if (ref is None or ref is not self._homing_reference
                  or ref.closing or ref.in_move):
              raise self.printer.command_error("Private homing reference is busy or unknown")
@@ -61,28 +77,46 @@
              raise self.printer.command_error("Private homing requires two completed seeks")
          ref.closing = True
          previous = ref.published
-@@ -570,7 +583,7 @@
-
-     def release_homing_reference(self, ref, distance, budget):
+@@ -568,9 +597,11 @@
+             raise
+         self._homing_reference = None
+ 
+-    def release_homing_reference(self, ref, distance, budget):
++    def release_homing_reference(self, ref, distance, budget, *, speed=None):
          self.check_homing_reference(ref)
 -        if ref is None or ref.in_move or ref.closing:
-+        if ref is None or ref.in_move or ref.closing or ref.observation_only:
++        if (ref is None or ref.in_move or ref.closing
++                or (ref.observation_only and (not ref.observation_pair
++                    or not ref.observation_release_authorized or ref.seek_count != 1))):
              raise self.printer.command_error("Private homing reference is busy or unknown")
          if not ref.seek_direction or ref.released or distance * ref.seek_direction >= 0.:
              raise self.printer.command_error("Release must oppose the completed seek")
+@@ -578,8 +609,9 @@
+             raise self.printer.command_error("Release outside private homing budget")
+         pos = self.get_position(homing_ref=ref)
+         pos[ref.axis] += distance
+-        self.move(pos, ref.speed, homing_ref=ref)
++        self.move(pos, ref.speed if speed is None else speed, homing_ref=ref)
+         ref.released = True
++        ref.observation_release_authorized = False
+ 
+     def get_homing_report_position(self, print_time):
+         if (self._homing_reference is not None or self._homing_reference_rejected
 --- a/klippy/extras/homing.py
 +++ b/klippy/extras/homing.py
-@@ -131,7 +131,8 @@
+@@ -131,7 +131,10 @@
              ref.check_move(movepos, speed)
              direction = 1 if movepos[ref.axis] > pos[ref.axis] else -1
              first_direction = 1 if ref.rail.get_homing_info().positive_dir else -1
 -            if (movepos[ref.axis] == pos[ref.axis] or ref.seek_count >= 2
-+            max_seeks = 1 if ref.observation_only else 2
++            if ref.observation_only:
++                first_direction = ref.observation_direction
++            max_seeks = 1 if ref.observation_only and not ref.observation_pair else 2
 +            if (movepos[ref.axis] == pos[ref.axis] or ref.seek_count >= max_seeks
                      or (ref.seek_count == 0 and direction != first_direction)
                      or (ref.seek_count == 1
                          and (not ref.released or direction == ref.seek_direction))):
-@@ -154,7 +155,8 @@
+@@ -154,7 +157,8 @@
      def _homing_move(self, movepos, speed, probe_pos, triggered, check_triggered):
          if self._homing_ref is not None:
              self.toolhead.check_homing_reference(self._homing_ref)
@@ -92,7 +126,7 @@
                      or self.endstops != self._homing_ref.rail.get_endstops()):
                  raise self.printer.command_error("Invalid private homing move")
              self._homing_ref.check_move(movepos, speed)
-@@ -210,6 +212,7 @@
+@@ -210,6 +214,7 @@
                  trigger_times[name] = trigger_time
              elif check_triggered and error is None:
                  error = "No trigger on %s after full movement" % (name,)
