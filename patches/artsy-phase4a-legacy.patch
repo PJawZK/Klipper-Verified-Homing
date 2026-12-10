@@ -123,3 +123,42 @@
      def _handle_connect(self):
          # Check if using step on both edges optimization
          pulse_duration, step_both_edge = self.stepper.get_pulse_duration()
+--- a/klippy/extras/tmc_uart.py
++++ b/klippy/extras/tmc_uart.py
+@@ -269,10 +269,26 @@
+             raise self.printer.command_error("TMC homing UART response unconfirmed")
+         if self.mutex.test():
+             raise self.printer.command_error("TMC homing UART bus is busy")
++    def _await_observer_homing_bus(self, deadline):
++        if getattr(self.printer, "_artsy_y_observation", None) is None:
++            self._check_homing_bus()
++            return
++        reactor = self.printer.get_reactor()
++        while True:
++            if getattr(self.mcu_uart, "homing_unconfirmed", False):
++                raise self.printer.command_error("TMC homing UART response unconfirmed")
++            now = reactor.monotonic()
++            if now >= deadline:
++                raise self.printer.command_error("TMC homing UART admission deadline expired")
++            if not self.mutex.test():
++                return
++            # The normal mutex can wait indefinitely. Yield without joining
++            # its queue, so no transaction is admitted after the deadline.
++            reactor.pause(min(deadline, now + 0.01))
+     def read_homing_register(self, reg_name, deadline):
+         if self.printer.get_start_args().get("debugoutput") is not None:
+             return None
+-        self._check_homing_bus()
++        self._await_observer_homing_bus(deadline)
+         with self.mutex:
+             try:
+                 return self._homing_read(reg_name, deadline)
+@@ -284,7 +300,7 @@
+         if self.printer.get_start_args().get("debugoutput") is not None:
+             self.set_register(reg_name, value)
+             return "file_output"
+-        self._check_homing_bus()
++        self._await_observer_homing_bus(deadline)
+         with self.mutex:
+             try:
+                 before = self._homing_read("IFCNT", deadline)

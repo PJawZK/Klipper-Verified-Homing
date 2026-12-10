@@ -49,6 +49,7 @@ PHASE4A_CORE = {
     "klippy/extras/homing.py": "4a404c828014418d7b3788f33314f86d49f7636153d17876915554da5a59c2ee",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
     "klippy/extras/tmc.py": "377f74de790fab1937550cc9a17843849db1d302346c6a2789ec86528e91deaf",
+    "klippy/extras/tmc_uart.py": "c7d10d1fae27712a66c96110fad9da200ada44db2b0590b9c26b2234964534f1",
 }
 # Populated by the independently reviewed owner launcher, never by stationary mode.
 PHASE4A_PAYLOAD = None

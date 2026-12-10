@@ -159,6 +159,7 @@ class HomingUARTTests(unittest.TestCase):
         self.driver = tmc_uart.MCU_TMC_uart.__new__(tmc_uart.MCU_TMC_uart)
         self.driver.printer = Mock()
         self.driver.printer.get_start_args.return_value = {}
+        self.driver.printer._artsy_y_observation = None
         self.driver.printer.command_error = ValueError
         self.driver.mutex = unittest.mock.MagicMock()
         self.driver.mutex.test.return_value = False
@@ -174,6 +175,36 @@ class HomingUARTTests(unittest.TestCase):
         self.driver._homing_read.assert_not_called()
         self.driver.mcu_uart.reg_write.assert_not_called()
         self.driver.mutex.__enter__.assert_not_called()
+
+    @unittest.skipUnless(hasattr(tmc_uart.MCU_TMC_uart, "_await_observer_homing_bus"),
+                         "dedicated Artsy observer patch not applied")
+    def test_observer_waits_for_an_inflight_operation_without_replaying_writes(self):
+        self.driver.printer._artsy_y_observation = object()
+        reactor = self.driver.printer.get_reactor()
+        reactor.monotonic.side_effect = [11., 11.02]
+        self.driver.mutex.test.side_effect = [True, False]
+        self.driver._homing_read.side_effect = [7, 8]
+        self.assertEqual(self.driver.write_homing_register("TPWMTHRS", 0, 12.),
+                         "write_acknowledged")
+        reactor.pause.assert_called_once_with(11.01)
+        self.driver.mcu_uart.reg_write.assert_called_once_with(0, 0, 19, 0, deadline=12.)
+
+    @unittest.skipUnless(hasattr(tmc_uart.MCU_TMC_uart, "_await_observer_homing_bus"),
+                         "dedicated Artsy observer patch not applied")
+    def test_observer_can_never_send_after_busy_uart_or_quarantine(self):
+        self.driver.printer._artsy_y_observation = object()
+        reactor = self.driver.printer.get_reactor()
+        reactor.monotonic.side_effect = [11.999, 12.]
+        self.driver.mutex.test.return_value = True
+        with self.assertRaisesRegex(ValueError, "admission deadline expired"):
+            self.driver.write_homing_register("TPWMTHRS", 0, 12.)
+        reactor.pause.assert_called_once_with(12.)
+        self.assertFalse(self.driver.mcu_uart.homing_unconfirmed)
+        self.driver.mcu_uart.homing_unconfirmed = True
+        with self.assertRaisesRegex(ValueError, "response unconfirmed"):
+            self.driver.read_homing_register("GCONF", 15.)
+        self.driver._homing_read.assert_not_called()
+        self.driver.mcu_uart.reg_write.assert_not_called()
 
     def test_bitbang_read_and_write_use_bounded_query(self):
         bus = tmc_uart.MCU_TMC_uart_bitbang.__new__(tmc_uart.MCU_TMC_uart_bitbang)

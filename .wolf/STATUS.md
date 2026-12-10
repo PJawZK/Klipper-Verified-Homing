@@ -4,9 +4,11 @@ _Updated 2026-12-10_
 
 ## 🚀 Next quest
 
-- Phase 4A hardware trial failed during motion. The original host has recovered. Independently review the native XY enable ordering fix and its offline regressions before another separately approved seek. The 119.25 mm ceiling stays in place.
+- The latest Phase 4A trial ended with the original host fenced again. Supervised original-host recovery comes first. Independently review and validate the observer-only bounded UART admission fix before another separately approved seek.
 
 ## Context
+
+- The latest physical run confirmed native XY enable completion, then failed on UART contention in current preparation before the seek. Restoration could not be confirmed, the candidate shut down, and the original host remained fenced in the report. The 119.25 mm ceiling stays unchanged.
 
 - The next retry stopped in preflight before service changes, with an unprivileged command timeout and no motion. The follow-up improves operation reporting and bounds a cheaper staged Git scan separately.
 
