@@ -157,6 +157,12 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
     if scenario in ("observe", "observe-epoch"):
         check_observation(printer, toolhead, gcode, axis_name, axis, scenario, fixture)
         return
+    if scenario == "artsy-observation-only":
+        check_artsy_core_observation(printer, toolhead, gcode, fixture)
+        return
+    if scenario == "artsy-observer-wrapper":
+        check_artsy_observer_wrapper(printer, toolhead, gcode)
+        return
     if scenario == "active-sd":
         def check_sd(command):
             assert sd.is_active() and sd.is_cmd_from_sd()
@@ -339,5 +345,83 @@ def check_observation(printer, toolhead, gcode, axis_name, axis, scenario, fixtu
     assert toolhead.get_position() == origin
     assert axis_name not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
     expect_error(printer, "blocks motion", lambda: toolhead.move(origin, 5))
+    gcode.run_script_from_command("M112")
+    finish(printer, gcode)
+
+
+def check_artsy_core_observation(printer, toolhead, gcode, fixture):
+    from extras.homing import HomingMove
+
+    token = printer._artsy_y_observation = object()
+    origin = toolhead.get_position()
+    target = list(origin)
+    target[1] += 119.25
+    limits = (origin[1], target[1])
+    with patch.object(toolhead.mcu, "is_fileoutput", return_value=False):
+        expect_error(printer, "Unsupported private homing reference",
+                     lambda: toolhead.begin_homing_reference(1, limits, observation=object()))
+        expect_error(printer, "Unsupported private homing reference",
+                     lambda: toolhead.begin_homing_reference(0, limits, observation=token))
+        ref = toolhead.begin_homing_reference(1, limits, observation=token)
+    assert ref.observation_only
+    expect_error(printer, "blocks ordinary commands", lambda: toolhead.check_homing_command("G28"))
+    expect_error(printer, "outside private", lambda: ref.check_move(
+        [target[0], target[1] + 1, *target[2:]], 75))
+    move = HomingMove(printer, fixture.rail.get_endstops(), homing_ref=ref)
+    endstop, _ = fixture.rail.get_endstops()[0]
+    home_wait = endstop.home_wait
+
+    def missing_trigger(*args):
+        home_wait(*args)
+        return 0.
+
+    # Exercise native file-output movement and cleanup, injecting only the
+    # missing trigger result. File output itself ordinarily synthesizes a hit.
+    with patch.object(endstop, "home_wait", side_effect=missing_trigger):
+        move.homing_move(target, 75, probe_pos=True, check_triggered=False)
+    assert not move.confirmed_triggers and ref.seek_count == 1
+    expect_error(printer, "seek order", lambda: move.homing_move(
+        origin, 75, probe_pos=True, check_triggered=False))
+    expect_error(printer, "busy or unknown", lambda: toolhead.release_homing_reference(ref, -1, 1))
+    expect_error(printer, "requires two", lambda: toolhead.finish_homing_reference(ref, target[1]))
+    toolhead.finish_homing_reference(ref)
+    assert toolhead.get_position() == origin
+    assert "y" not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
+    gcode.run_script_from_command("M112")
+    assert printer.is_shutdown()
+    del printer._artsy_y_observation
+    finish(printer, gcode)
+
+
+def check_artsy_observer_wrapper(printer, toolhead, gcode):
+    import sys
+    from offline import verified_homing
+    from scripts import artsy_phase4a_observer as observer
+
+    token = printer._artsy_y_observation = object()
+    origin = toolhead.get_position()
+    report = {"uart": []}
+    admission_checks = iter((False, False, False))
+    with ExitStack() as stack:
+        # Exercise the actual observer atop native file-output movement. The
+        # first three file-output reads are solely for live admission.
+        stack.enter_context(patch.object(toolhead.mcu, "is_fileoutput",
+                                        side_effect=lambda: next(admission_checks, True)))
+        stack.enter_context(patch.dict(sys.modules, {"verified_homing": verified_homing}))
+        for motor in ("stepper_x", "stepper_y"):
+            driver = printer.lookup_object("tmc2209 " + motor)
+            stack.enter_context(patch.object(driver.mcu_tmc, "read_homing_register",
+                                            side_effect=lambda name, deadline, d=driver:
+                                            d.fields.registers[name]))
+            stack.enter_context(patch.object(driver.mcu_tmc, "write_homing_register",
+                                            side_effect=lambda name, value, deadline, mask=0:
+                                            "readback_verified" if mask else "write_acknowledged"))
+        observer.observe(printer, token, report)
+    assert report["safe_to_rollback"] and report["y_untrusted"]
+    assert report["trigger"] == report["halt"] and report["commanded_overrun_xy"] == [0., 0.]
+    assert report["current_before"] == report["current_after"]
+    assert {row[0] for row in report["uart"] if row[1] == "restore"} == observer.MOTORS
+    assert toolhead.get_position() == origin
+    del printer._artsy_y_observation
     gcode.run_script_from_command("M112")
     finish(printer, gcode)

@@ -43,6 +43,13 @@ HEATERS = ("extruder", "heater_bed")
 BUTTONS = tuple(f"gcode_button key{number}" for number in range(1, 8))
 BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
+# Exact patched files from patches/artsy-phase4a-legacy.patch.
+PHASE4A_CORE = {
+    "klippy/toolhead.py": "3b209d84b63ebfa83ead93af9a5f951b3057263d258427cbcdf27717582b24e4",
+    "klippy/extras/homing.py": "4a404c828014418d7b3788f33314f86d49f7636153d17876915554da5a59c2ee",
+}
+# Populated by the independently reviewed owner launcher, never by stationary mode.
+PHASE4A_PAYLOAD = None
 # Accepted Phase 3B.2 export manifest. Fingerprints only.
 INPUTS = {
     'addons/shaketune/__init__.py':
@@ -610,7 +617,7 @@ def check_inputs():
     require(command("/usr/bin/git", "-C", str(NEW_SRC), "rev-parse", "HEAD",
                     as_user=True) == REVISION, "Candidate Klipper revision changed")
     require(not command("/usr/bin/git", "-C", str(NEW_SRC), "diff", "--binary", "HEAD",
-                        as_user=True), "Candidate tracked source changed")
+                        "--", ".", as_user=True), "Candidate tracked source changed")
     check_manifest()
     require(NEW_SOCK.parent.resolve() == NEW_SOCK.parent, "Candidate comms path is redirected")
     require(not any((STAGED / "gcodes").iterdir()), "Candidate virtual SD is not empty")
@@ -618,6 +625,14 @@ def check_inputs():
         command("/usr/bin/test", "-r", str(path), as_user=True)
     for folder in ("comms", "logs"):
         command("/usr/bin/test", "-w", str(STAGED / folder), as_user=True)
+
+
+def check_core_hashes():
+    for name, expected in PHASE4A_CORE.items():
+        path = NEW_SRC / name
+        require(path.resolve() == path, f"Observer core source redirected: {name}")
+        actual = command("/usr/bin/sha256sum", "--", str(path), as_user=True).split()[0]
+        require(actual == expected, f"Observer core hash mismatch: {name}: {actual}")
 
 
 def fence_original():
@@ -716,16 +731,71 @@ print(first.decode("utf-8", errors="replace"), end="")
         print("Trial journal unavailable:", error, flush=True)
 
 
-def switch():
+def phase4a_launcher():
+    require(isinstance(PHASE4A_PAYLOAD, dict)
+            and set(PHASE4A_PAYLOAD) == {"observer.py", "verified_homing.py", "legacy.patch"},
+            "Reviewed Phase 4A payload unavailable")
+    for name, data in PHASE4A_PAYLOAD.items():
+        path = STATE / name
+        with path.open("xb") as stream:
+            stream.write(base64.b64decode(data, validate=True))
+        path.chmod(0o644)
+    patch = STATE / "legacy.patch"
+    command("/usr/bin/git", "-C", str(NEW_SRC), "apply", "--check", str(patch), as_user=True)
+    (STATE / "observer-patch-armed").touch(exist_ok=False)
+    command("/usr/bin/git", "-C", str(NEW_SRC), "apply", str(patch), as_user=True)
+    check_core_hashes()
+    return STATE / "observer.py"
+
+
+def restore_observer_source():
+    receipt = STATE / "observer-patch-armed"
+    if not receipt.exists():
+        return
+    tracked_diff = command("/usr/bin/git", "-C", str(NEW_SRC), "diff", "--binary", "HEAD",
+                           as_user=True)
+    if tracked_diff:
+        check_core_hashes()
+        command("/usr/bin/git", "-C", str(NEW_SRC), "apply", "--reverse",
+                str(STATE / "legacy.patch"), as_user=True)
+        require(not command("/usr/bin/git", "-C", str(NEW_SRC), "diff", "--binary", "HEAD",
+                            as_user=True), "Candidate source rollback differs from the reviewed base")
+    receipt.unlink()
+
+
+def endpoint_observation(api):
+    receipt = STATE / "motion-pending"
+    receipt.touch(exist_ok=False)
+    try:
+        # Never replay a mutating RPC after an ambiguous send or reply.
+        result = rpc_once(api, "kvh/observe_artsy_y", timeout=18)
+    except TrialError:
+        try:
+            rpc_once(api, "emergency_stop", timeout=2)
+        except TrialError as error:
+            print("Emergency stop RPC unconfirmed:", error, flush=True)
+        raise
+    print("Physical endpoint observation:", json.dumps(result, sort_keys=True), flush=True)
+    require(isinstance(result, dict) and result.get("safe_to_rollback") is True
+            and result.get("reference_accepted") is False,
+            "Physical endpoint stop or cleanup unconfirmed")
+    receipt.unlink()
+    require(result.get("pass") is True, "Physical endpoint observation failed")
+    (STATE / "measurement-pass").touch()
+
+
+def switch(phase4a=False):
     require(not any(p.exists() for p in (DROPIN, FENCE, ARMED)), "An earlier trial fence exists")
     require(property_of(CANDIDATE, "LoadState") == "not-found" and not queued(CANDIDATE),
             "Candidate unit already exists")
     require(not property_of(ORIGINAL, "DropInPaths"), "Original service drop-ins changed")
     check_inputs()
+    launcher = ["-I", "-B", str(phase4a_launcher())] if phase4a else []
     print("Reviewed staged manifest verified; checking original host status.", flush=True)
     original_pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
     check_moonraker(original_pid, 5)
-    original = observe_original(original_pid)
+    original = (settled_snapshot(ORIG_SOCK, historical_ebb=True) if phase4a
+                else observe_original(original_pid))
     stamp = time.time_ns()
     # Keep endpoints from a terminated prior attempt intact for diagnosis.
     candidate_socket = NEW_SOCK.with_name(f"phase3c-{stamp}.sock")
@@ -738,6 +808,7 @@ def switch():
     systemctl("stop", ORIGINAL, deadline=35)
     require(FENCE.exists() and stopped(ORIGINAL) and not klippy_processes(),
             "Original Klippy teardown could not be established")
+    # Keep the existing transition marker for prior-attempt recovery.
     print("Original fenced and stopped. Starting one bounded stationary candidate.", flush=True)
     (STATE / "candidate-start").write_text(str(stamp) + "\n")
     began = time.monotonic()
@@ -746,10 +817,16 @@ def switch():
             "--property=TimeoutStopSec=8s", "--property=KillMode=control-group",
             "--property=UMask=0077", "--property=User=biqu",
             f"--property=WorkingDirectory={NEW_SRC}", f"--setenv=HOME={HOME}",
-            str(NEW_PY), str(NEW_SRC / "klippy/klippy.py"), str(NEW_CFG),
+            str(NEW_PY), *launcher, str(NEW_SRC / "klippy/klippy.py"), str(NEW_CFG),
             "-I", str(candidate_pty), "-l", str(candidate_log(stamp)), "-a", str(candidate_socket))
     pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 24,
                 log=candidate_log(stamp), began=began)
+    if phase4a:
+        compare(original, settled_snapshot(candidate_socket, True), same_connection=False)
+        require(klippy_processes() == {pid} and FENCE.exists() and stopped(ORIGINAL),
+                "Physical observation process isolation changed")
+        endpoint_observation(candidate_socket)
+        return
     first = settled_snapshot(candidate_socket, True)
     report_snapshot("Candidate first sample:", first)
     compare(original, first, same_connection=False)
@@ -767,12 +844,16 @@ def switch():
 
 def rollback():
     if not ARMED.exists():
+        restore_observer_source()
         print("Rollback: preflight ended before service changes.", flush=True)
         return
     if property_of(CANDIDATE, "LoadState") != "not-found" or queued(CANDIDATE):
         systemctl("stop", CANDIDATE, deadline=16)
     require(stopped(CANDIDATE), "Candidate stop unconfirmed; original remains fenced")
     print("Rollback: candidate unit stopped. Checking Klippy process exclusivity.", flush=True)
+    restore_observer_source()
+    require(not (STATE / "motion-pending").exists(),
+            "Native observation stop or restoration unconfirmed; original remains fenced")
     original_pid = int(property_of(ORIGINAL, "MainPID"))
     allowed = {original_pid} if original_pid else set()
     require(klippy_processes() == allowed and not queued(ORIGINAL),
@@ -807,13 +888,14 @@ def archive_prior_attempt():
                 for path in STATE.iterdir()), "Prior trial files are not trusted")
     basic = {"worker.py", "report", "result"}
     allowed = basic | {"attempt", "baseline", "rollback-armed", "candidate-start", "measurement-pass"}
-    require(basic <= files <= allowed, "Prior trial has unexpected or missing evidence")
+    observer_files = {"phase4a", "observer.py", "verified_homing.py", "legacy.patch"}
+    require(basic <= files <= allowed | observer_files, "Prior trial has unexpected or missing evidence")
     result = (STATE / "result").read_text().strip()
     report = (STATE / "report").read_text().splitlines()
-    preflight_only = (files <= basic | {"attempt"} and result == "trial-failed"
+    preflight_only = (files <= basic | {"attempt"} | observer_files and result == "trial-failed"
                       and "Rollback: preflight ended before service changes." in report)
     ran_candidate = ({"baseline", "rollback-armed"} <= files
-                     and result in {"trial-failed", "rollback-unconfirmed"}
+                     and result in {"pass", "trial-failed", "rollback-unconfirmed"}
                      and "Original fenced and stopped. Starting one bounded stationary candidate." in report)
     require(preflight_only or ran_candidate, "Prior trial outcome is not eligible for archival")
     require(not queued(SUPERVISOR) and (property_of(SUPERVISOR, "LoadState") == "not-found"
@@ -838,7 +920,7 @@ def archive_prior_attempt():
     print("Verified original host alone and archived previous attempt.", flush=True)
 
 
-def submit(payload, attempt):
+def submit(payload, attempt, phase4a=False):
     require(len(attempt) <= 64 and attempt.isalnum(), "Invalid trial identifier")
     lock = STATE.with_name(f"{STATE.name}.submit.lock")
     fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -847,10 +929,13 @@ def submit(payload, attempt):
         require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
                 and not metadata.st_mode & 0o077, "Unsafe trial submission lock")
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        start_supervisor(payload, attempt)
+        if phase4a:
+            start_supervisor(payload, attempt, phase4a=True)
+        else:
+            start_supervisor(payload, attempt)
 
 
-def start_supervisor(payload, attempt):
+def start_supervisor(payload, attempt, phase4a=False):
     if os.path.lexists(STATE):
         archive_prior_attempt()
     STATE.mkdir(mode=0o750)  # Existence blocks duplicate submissions.
@@ -858,6 +943,8 @@ def start_supervisor(payload, attempt):
     os.chown(STATE, 0, account.pw_gid)
     STATE.chmod(0o750)
     (STATE / "attempt").write_text(attempt + "\n")
+    if phase4a:
+        (STATE / "phase4a").touch(exist_ok=False)
     worker = STATE / "worker.py"
     worker.write_bytes(base64.b64decode(payload, validate=True))
     worker.chmod(0o600)
@@ -870,7 +957,7 @@ def start_supervisor(payload, attempt):
             "--property=TimeoutStopSec=120s", "--property=KillMode=control-group",
             f"--property=StandardOutput=append:{log}", f"--property=StandardError=append:{log}",
             f"--property=ExecStopPost={python} -I -B {worker} rollback",
-            python, "-I", "-B", str(worker), "switch")
+            python, "-I", "-B", str(worker), "switch-phase4a" if phase4a else "switch")
 
 
 def inspect_recovery():
@@ -901,8 +988,12 @@ def main():
     require(os.geteuid() == 0, "The supervisor requires root")
     if mode == "submit":
         submit(sys.argv[2], sys.argv[3])
+    elif mode == "submit-phase4a":
+        submit(sys.argv[2], sys.argv[3], phase4a=True)
     elif mode == "switch":
         switch()
+    elif mode == "switch-phase4a":
+        switch(phase4a=True)
     elif mode == "rollback":
         # ExecStopPost is managed by PID 1 and runs after the worker cgroup stops.
         try:

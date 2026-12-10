@@ -122,6 +122,28 @@ class StationaryTrialTest(unittest.TestCase):
                                       ("stop", trial.CANDIDATE), ("start", trial.ORIGINAL)])
         self.moonraker.assert_called_with(2222, 20)
 
+    def test_phase4a_reuses_rollback_after_one_request(self):
+        outcome = {"pass": True, "safe_to_rollback": True, "reference_accepted": False}
+        with patch.object(trial, "phase4a_launcher", return_value=trial.STATE / "observer.py"), patch.object(
+                trial, "rpc_once", return_value=outcome) as rpc:
+            trial.switch(phase4a=True)
+        self.assertEqual(self.sample.call_count, 2)
+        rpc.assert_called_once()
+        self.assertEqual(rpc.call_args.args[1], "kvh/observe_artsy_y")
+        self.finish("pass")
+        self.assertEqual(self.original, 2222)
+
+    def test_phase4a_ambiguous_request_stops_candidate_and_keeps_fence(self):
+        with patch.object(trial, "phase4a_launcher", return_value=trial.STATE / "observer.py"), patch.object(
+                trial, "rpc_once", side_effect=[trial.RPCPending("lost reply"), {}]):
+            with self.assertRaisesRegex(trial.RPCPending, "lost reply"):
+                trial.switch(phase4a=True)
+        self.finish("rollback-unconfirmed")
+        self.assertEqual(self.candidate, 0)
+        self.assertEqual(self.original, 0)
+        self.assertTrue(trial.FENCE.exists())
+        self.evidence.assert_called_once()
+
     def test_partial_candidate_start_is_rolled_back(self):
         self.fail_start = True
         with self.assertRaisesRegex(trial.TrialError, "partial start"):
