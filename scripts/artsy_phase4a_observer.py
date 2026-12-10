@@ -223,7 +223,7 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None):
                     halt={sp.stepper_name: sp.halt_pos for sp in move.stepper_positions},
                     trigger={sp.stepper_name: sp.trig_pos for sp in move.stepper_positions}
                     if name in getattr(move, "confirmed_triggers", ()) else None,
-                    mcu_stop=endstop._dispatch.stop_results,
+                    mcu_stop=list(endstop._dispatch.stop_results),
                     homing_uart=getattr(move, "driver_cleanup_results", []),
                     counter_provenance_after=provenance())
         stop = report.get("mcu_stop", ())
@@ -264,6 +264,9 @@ def _release_pair(printer, ref, first, motors, kin, distances):
             raise printer.command_error("Counter provenance changed during release")
         return {name: motor.get_mcu_position() for name, motor in motors.items()}
 
+    tail = first["commanded_overrun_xy"]
+    if abs(tail[0]) > 1.e-9 or not 0 <= tail[1] < RELEASE_DISTANCE:
+        raise printer.command_error("First stop overrun exceeds the inward release allowance")
     start = sample()
     if start != first["halt"]:
         raise printer.command_error("Counter continuity lost before release")
