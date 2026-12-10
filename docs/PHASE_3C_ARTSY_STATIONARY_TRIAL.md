@@ -1,6 +1,6 @@
-# Proposed Artsy stationary startup and rollback
+# Artsy stationary startup and rollback
 
-**For separate owner approval.** Phase 3B.2 passed pre-identify configuration loading. This proposal is for one bounded stationary startup, followed by rollback even after a pass. Normal Klippy startup can configure all four controllers and write driver registers. A stationary trial therefore requires explicit approval for those startup effects and interruption of the original service. Keep the existing MCU firmware and live experimental-motion restriction.
+**Implementation approved. Execution requires explicit operator confirmation at the printer.** Phase 3B.2 passed pre-identify configuration loading. This procedure makes one bounded stationary startup attempt and rolls back even after a pass. Normal Klippy startup can configure all four controllers and write driver registers. A stationary trial therefore requires explicit approval for those startup effects and interruption of the original service. Keep the existing MCU firmware and live experimental-motion restriction.
 
 ## Preconditions and limits
 
@@ -9,7 +9,7 @@
 - The staged export contains no delayed G-code sections or configured initial delays. Physical buttons can dispatch G-code, including Home. Leave them unused. Do not send G-code through the candidate PTY or socket. Leave ShakeTune measurements, explicit UART queries or writes, homing, probing, resets and injected faults outside this trial.
 - Require an owner at the printer to watch for unexpected motion, heating, motor activation or other unsafe outputs. Use the independent emergency stop immediately if needed. No automatic retries.
 
-## Proposed trial sequence
+## Trial sequence
 
 1. **Capture a read-only baseline.** Through SSH, record the original systemd identity and capture the original Klippy API `info` and `objects/query` over its existing Unix socket. Confirm ready and idle, extruder and bed targets zero, and record the versions and state of the primary MCU, CB1, EBB36 and HBB. Capture XY run and hold currents and per-controller communication counters. Record current observations in the report without dumping raw device identifiers or config. A positive heater target, active print, missing controller or current communications fault stops before service changes.
 2. **Fence the original host.** Use an owner-approved temporary runtime systemd interlock that prevents the original unit from starting while the candidate is present. Use a uniquely named condition drop-in under `/run/systemd/system/klipper.service.d/` and an associated sentinel under `/run`. A persistent unit in `/etc` can take precedence over a simple runtime mask. Verify the effective condition before stopping the original unit. Require an inactive original unit, zero `MainPID`, released original Klippy process and a clean controller handoff. If exclusivity cannot be demonstrated, do not start the candidate.
@@ -19,6 +19,16 @@
 
 Stop on any timeout, unknown controller identity, Klippy error or shutdown, unexplained current or communication change, dual-host condition, original-path interference or unexpected actuation. A successful trial demonstrates stationary candidate startup and rollback. It leaves UART write/acknowledgement characterization, verified homing and all movement for separate approval.
 
-## Owner execution and report contract
+## Execution and report
 
-This is the procedure for approval, with no executable live switch provided at this gate. After approval, supply one self-contained Bash block for Fedora JZ-Main. It must handle SSH and authorized privilege escalation, preflight, the bounded switch, exit-trap rollback, and collection into one private upload-ready desktop report. The block must fail before service changes if the interlock, operator confirmation or independent stop path is unavailable. The report must distinguish preflight failures, readiness checks, owner observations, stop reasons and rollback outcome. It must record whether the original remained fenced on any uncertain teardown. No terminal output should need to be copied manually.
+Run the single Fedora Bash input supplied with the pinned draft revision. It uses Artsy's known destination, existing SSH host verification and sudo. The address stays out of Git. The operator must explicitly confirm that they are at Artsy and approve the startup effects. Choose `COLLECT` on a later invocation of the same block to retrieve the report without reissuing commands to switch services.
+
+The launcher submits a detached transient supervisor to systemd. The candidate has its own 55-second runtime cap and restart disabled. The supervisor's `ExecStopPost` performs rollback independently of the SSH session, including after a worker timeout or error. If candidate teardown cannot be proven, the runtime fence remains and the report marks rollback unconfirmed. Systemd or host failure is outside the SSH-disconnect guarantee. The runtime interlock, retained state and report live under `/run`. Duplicate submission is rejected for the boot. An interrupted or unconfirmed submission can be collected once SSH is available. If connectivity cannot be restored, keep the machine stationary and use the attended emergency stop if necessary. Closing the terminal does not stop or cancel the server trial.
+
+The launcher writes one private `Artsy-Phase-3C-Stationary.txt` on the desktop and records the operator's physical observation after collection. A pass requires successful supervisor execution, samples from the candidate, verified rollback and operator confirmation. If the post-run report marks rollback unconfirmed, preserve the fence and escalate with the report. Treat a missing report as an unknown outcome.
+
+Mocked workflow tests cover preflight rejection, fence failure, partial startup, interrupted worker, changed controller counters, a supervisor timeout after measurements, a failed candidate stop and successful rollback. A local SSH surrogate tested report collection after a disconnected submission without resubmitting. The reviewed 29-input digest was checked against the exact off-device archive. No live systemd switch or physical trial was performed.
+
+## Follow-on gate
+
+After a confirmed stationary pass, prioritize a separately approved first sensorless homing experiment. Retain the file-output restriction until that experiment's physical bounds and abort criteria have been reviewed. Phase 3C authorizes neither a motion command nor any physical movement.

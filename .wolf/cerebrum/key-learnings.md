@@ -23,3 +23,5 @@
 - 2026-12-10: Artsy has no Bubblewrap. Use an isolated off-device container for the remaining exact pre-identify load and retain existing native ARM64 evidence. The owner confirmed ShakeTune 66f5e32e4c8930afab278fcd898b47c227cc464c and byte-identical retained primary dictionaries. See docs/PHASE_3B2_ARTSY_OFF_DEVICE.md.
 
 - 2026-12-10: Artsy's exact staged config passed off-device pre-identify loading with BDsensor and ShakeTune. Only the two accepted path fixes differ from the identified public ShakeTune package. Stationary startup and rollback require separate owner approval. See docs/PHASE_3B2_ARTSY_OFF_DEVICE.md.
+
+- 2026-12-10: The Artsy stationary trial uses a detached systemd supervisor with an independent ExecStopPost rollback and a transient original-service fence. A missing candidate stop confirmation keeps the fence in place. See docs/PHASE_3C_ARTSY_STATIONARY_TRIAL.md.
