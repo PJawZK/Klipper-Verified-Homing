@@ -209,6 +209,14 @@ class AdaptiveSpan:
     def reference(self):
         return self.span if self.learned is None else self.learned
 
+    def limit_coincident(self, budget, trigger_distance, guard):
+        # A guard is an explicit diagnostic exclusion, not proof of contact.
+        if (not all(isfinite(v) for v in (budget, trigger_distance, guard))
+                or not 0 < trigger_distance <= budget + 1e-9
+                or not 0 < guard < budget):
+            raise VerificationError("Invalid trigger guard inputs")
+        return budget - trigger_distance <= guard + 1e-9
+
     def opposite_budget(self, inward_from_trigger):
         """Debit net inward displacement including first stopping overrun."""
         if not isfinite(inward_from_trigger) or not 0 < inward_from_trigger < self.ceiling:
