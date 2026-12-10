@@ -72,6 +72,7 @@ def observe(printer, capability, report):
     from mcu import MCU_endstop, MCU_trsync
     from verified_homing import xy_displacement
 
+    report["safe_to_rollback"] = True  # Admission below is read-only.
     toolhead = printer.lookup_object("toolhead")
     kin = toolhead.get_kinematics()
     if (kin.__class__.__module__ != "kinematics.corexy" or toolhead.mcu.is_fileoutput()
@@ -99,6 +100,7 @@ def observe(printer, capability, report):
         return {name: motor.get_counter_provenance() for name, motor in motors.items()}
 
     start_y = toolhead.get_position()[1]
+    report["safe_to_rollback"] = False
     ref = toolhead.begin_homing_reference(1, (start_y, start_y + BUDGET), observation=capability)
     move = None
     before = None
