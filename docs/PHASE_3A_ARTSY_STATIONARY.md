@@ -2,6 +2,8 @@
 
 **Ready for inventory and offline rehearsal. Deployment and live experimental motion remain gated.** The reviewed integration base is `ac5ef75d361eb478a8dca47ec67e2039f9bd8d24`. The reviewed Klipper bases are legacy `697ebca3cff5ed104f080fc5e1f91da55655003b` and upstream `b9a2edca4f46980f1cd66217111b0b0c7765032b`. This phase only changes stop-response correlation and adds offline tools/tests and a runbook.
 
+> The [Artsy deployment evidence reconciliation](PHASE_3A_ARTSY_DEPLOYMENT_EVIDENCE.md) supersedes the evidence availability and deployment assessment below. This runbook preserves the original collection procedure and offline rehearsal.
+
 ## Collect existing evidence locally without reconnecting
 
 The owner runs these read-only commands in a local shell. Start by identifying the paths used by the currently running service. The command line and config may contain private values. Keep their output on the local machine and share only sanitized fingerprints and the protocol-check results.
