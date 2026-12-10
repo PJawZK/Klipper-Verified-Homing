@@ -13,3 +13,4 @@
 - Homing stop uses an opt-in host deadline and a one-shot query. A retired notification cannot complete a later operation. Live UART restoration and silent-reset provenance still gate hardware. See docs/PHASE_2F_CANDIDATE.md.
 
 - Inventory fingerprints must account for ignored addon links and distinguish incomplete trees. See docs/PHASE_2G_ARTSY_INVENTORY.md.
+- TMC2209 homing UART uses a separate deadline and verifies GCONF's affected bits after IFCNT. Write-only threshold fields cannot claim readback. See docs/PHASE_2G_TRANSPORT.md.

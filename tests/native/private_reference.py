@@ -22,6 +22,7 @@ class NativeFixture:
         self.steppers = self.endstop.get_steppers()
         self.ref = None
         self.seek_count = 0
+        self.counter_provenance = None
 
     def invalidate(self, axis):
         lo, hi = self.rail.get_range()
@@ -30,6 +31,8 @@ class NativeFixture:
         if self.scenario == "normal-overrun":
             lo, hi = lo - 0.15, hi + 0.15
         self.ref = self.toolhead.begin_homing_reference(axis, (lo, hi))
+        if hasattr(self.steppers[0], "get_counter_provenance"):
+            self.counter_provenance = self.provenance()
         if self.readiness:
             printer = self.toolhead.printer
             expect_error(printer, "two completed seeks",
@@ -38,7 +41,15 @@ class NativeFixture:
                          lambda: self.toolhead.release_homing_reference(self.ref, 1, 3))
         return True
 
+    def provenance(self):
+        return {motor.get_name(): motor.get_counter_provenance() for motor in self.steppers}
+
+    def check_provenance(self):
+        if self.counter_provenance is not None and self.counter_provenance != self.provenance():
+            raise VerificationError("Native counter provenance changed")
+
     def counters(self):
+        self.check_provenance()
         self.toolhead.flush_step_generation()
         return {s.get_name(): s.get_mcu_position() for s in self.steppers}
 
@@ -53,6 +64,7 @@ class NativeFixture:
         return Release(before, self.counters(), 0)
 
     def accept(self, axis, position):
+        self.check_provenance()
         self.toolhead.finish_homing_reference(self.ref, position)
         self.ref = None
         return True
@@ -73,6 +85,7 @@ class NativeFixture:
 def native_capture(fixture, axis, direction, speed, budget):
     from extras.homing import HomingMove
 
+    fixture.check_provenance()
     fixture.seek_count += 1
     toolhead = fixture.toolhead
     pos = toolhead.get_position(homing_ref=fixture.ref)
@@ -100,6 +113,7 @@ def native_capture(fixture, axis, direction, speed, budget):
                     side_effect=lambda time, stepper=motor, offset=steps:
                         stepper.get_mcu_position() - offset))
         move.homing_move(pos, speed, probe_pos=True)
+    fixture.check_provenance()
     by_name = {sp.stepper_name: sp for sp in move.stepper_positions}
     return Capture(*({name: getattr(sp, field) for name, sp in by_name.items()}
                      for field in ("start_pos", "trig_pos", "halt_pos")), 0)
@@ -217,8 +231,8 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
             raise RuntimeError("fixture commit callback failed")
         printer.register_event_handler("toolhead:set_position", fail_commit)
 
-    def lost_wait(end_time):
-        stop(end_time)
+    def lost_wait(end_time, *args):
+        stop(end_time, *args)
         raise printer.command_error("fixture lost trigger response")
 
     def lost_arm(*args, **kwargs):
