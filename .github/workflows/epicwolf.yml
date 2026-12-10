@@ -90,6 +90,21 @@ jobs:
             private: true
             readiness: true
             observation: true
+          - target: legacy direct stop response
+            commit: ae67559aa4f24dc2049fb4df97b55817b29e87cd
+            repository: PJawZK/klipper_jz
+            cleanup: true
+            private: true
+            readiness: true
+            observation: true
+            artsy_protocol: true
+          - target: upstream direct stop response
+            commit: ed194cce88eb92cc1141b2765c9106768921c190
+            repository: PJawZK/klipper_jz
+            cleanup: true
+            private: true
+            readiness: true
+            observation: true
     name: Klipper host (${{ matrix.target }})
     steps:
       - uses: actions/checkout@v4
@@ -150,3 +165,8 @@ jobs:
             read -r axis scenario <<< "$test"
             timeout 30 python -B tests/native/run_host.py klipper-pin "$RUNNER_TEMP/kvh-mcu/klipper.dict" --verify "$axis" "$scenario" --readiness
           done
+      - name: Validate legacy synthetic protocol dictionary
+        if: ${{ matrix.artsy_protocol }}
+        run: |
+          python -B scripts/artsy_protocol.py "$RUNNER_TEMP/kvh-mcu/klipper.dict" \
+            --role sync --role endstop --role stepper --role enable --role uart

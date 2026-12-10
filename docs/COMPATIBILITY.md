@@ -21,3 +21,5 @@ Phase 1B verified the supplied Artsy motion and TMC files against the clean lega
 [Phase 2G](PHASE_2G_ARTSY_INVENTORY.md) compares Artsy’s supplied inventory with the legacy baseline and earlier configuration archive. It records unresolved linked add-ons and deployment gates.
 
 [Phase 2G transport](PHASE_2G_TRANSPORT.md) supersedes Phase 2F’s unbounded TMC2209 homing transport finding for the experimental pins. Physical compatibility remains gated.
+
+[Phase 3A](PHASE_3A_ARTSY_STATIONARY.md) documents passive firmware-dictionary collection, separate candidate preparation, rollback and stationary validation. No Artsy deployment is authorized.
