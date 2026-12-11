@@ -226,6 +226,22 @@ class AdaptiveSupervisorTest(unittest.TestCase):
             self.assertIs(motion.call_args.args[2]["normal_gcode"], True)
             self.assertFalse(receipt.exists())
 
+    def test_x_observation_requires_retained_y_and_confirmed_cleanup(self):
+        result = dict(axis="x", direction=-1, budget=120., leg_confirmed=True, x_untrusted=True,
+                      y_retained=False, reference_accepted=False, safe_to_rollback=True,
+                      outcome="no_trigger")
+        with patch.object(trial, "rpc_once", return_value=result) as motion:
+            with self.assertRaisesRegex(trial.TrialError, "restoration unconfirmed"):
+                trial.live_first_x("candidate", 120., "key", timeout=60)
+            receipt = trial.STATE / "motion-pending"
+            self.assertTrue(receipt.exists())
+            receipt.unlink()
+            result["y_retained"] = True
+            self.assertEqual(trial.live_first_x("candidate", 120., "key", timeout=60)["outcome"],
+                             "no_trigger")
+            self.assertEqual(motion.call_args.args[2]["budget"], 120.)
+            self.assertFalse(receipt.exists())
+
     def test_limit_coincident_result_is_reported_but_not_eligible_to_learn(self):
         self.reply["limit_coincident"] = True
         with patch.object(trial, "rpc_once", return_value=self.reply):

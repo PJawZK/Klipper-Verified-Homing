@@ -167,7 +167,8 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
                     "artsy-accept-auto", "artsy-accept-double", "artsy-reject-double",
                     "artsy-accept-callback-failure", "artsy-accept-live-admission",
                     "artsy-accept-live-traverse", "artsy-accept-command-xy",
-                    "artsy-accept-live-normal-command"):
+                    "artsy-accept-live-normal-command", "artsy-accept-live-first-x",
+                    "artsy-accept-live-first-x-miss"):
         check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -579,7 +580,8 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             stack.enter_context(patch.object(toolhead, "finish_homing_reference", native_finish))
             stack.enter_context(patch.object(observer, "_is_live_host", return_value=False))
             printer._artsy_y_observation = None
-            normal_trial = scenario == "artsy-accept-live-normal-command"
+            first_x = scenario.startswith("artsy-accept-live-first-x")
+            normal_trial = scenario == "artsy-accept-live-normal-command" or first_x
             traverse = scenario == "artsy-accept-live-traverse" or normal_trial
             xmode = scenario == "artsy-accept-command-xy"
             if not (traverse or xmode):
@@ -588,14 +590,20 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             commit_failure = scenario == "artsy-accept-callback-failure"
             double = scenario in ("artsy-accept-double", "artsy-reject-double", "artsy-accept-live-admission",
                                   "artsy-accept-command-xy", "artsy-accept-live-normal-command")
-            live = scenario in ("artsy-accept-live-admission", "artsy-accept-live-traverse",
-                                "artsy-accept-live-normal-command")
+            live = normal_trial or scenario in ("artsy-accept-live-admission", "artsy-accept-live-traverse")
             if live:
                 webhooks = printer.lookup_object("webhooks")
                 with patch.object(webhooks, "register_endpoint") as register:
                     observer.install(printer, development=True, acceptance_key="reviewed-key")
                 endpoints = {call.args[0]: call.args[1] for call in register.call_args_list}
                 endpoint = endpoints[observer.ENDPOINT_VERIFY_Y]
+                if first_x:
+                    x_endpoint = endpoints[observer.ENDPOINT_X_FIRST]
+                    x_request = Mock()
+                    x_params = {"key": "reviewed-key", "budget": 120.}
+                    x_request.get_str.side_effect = x_params.__getitem__
+                    x_request.get_float.side_effect = x_params.__getitem__
+                    expect_error(printer, "requires a verified Y corridor park", lambda: x_endpoint(x_request))
                 stack.enter_context(patch.object(observer, "_is_live_host", return_value=True))
 
                 def live_begin(*args, **kwargs):
@@ -655,7 +663,7 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             def check_private(*args):
                 now = printer.get_reactor().monotonic()
                 ref = toolhead._homing_reference
-                if xmode and ref.axis == 0:
+                if (xmode or first_x) and ref.axis == 0:
                     assert toolhead.get_position()[1] == 118.5
                     assert toolhead.get_status(now)["homed_axes"] == "y"
                 else:
@@ -713,6 +721,35 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                     gcode.run_script_from_command("G1 Y4.5 F600")
                     toolhead.wait_moves()
                     assert toolhead.get_position()[1] == 4.5
+            if first_x:
+                park = toolhead.get_position()
+                miss = scenario.endswith("-miss")
+                endstop, _ = toolhead.get_kinematics().rails[0].get_endstops()[0]
+                native_wait = endstop.home_wait
+
+                def x_drip(target, *args, **kwargs):
+                    assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "y"
+                    assert target[1] == park[1]
+                    if not miss:
+                        target = list(target)
+                        target[0] += 10.
+                    return native_drip(target, *args, **kwargs)
+
+                def x_wait(*args, **kwargs):
+                    when = native_wait(*args, **kwargs)
+                    return 0. if miss else when
+
+                with (patch.object(toolhead, "drip_move", side_effect=x_drip) as seek,
+                      patch.object(endstop, "home_wait", side_effect=x_wait),
+                      patch.object(printer, "send_event", wraps=printer.send_event) as event):
+                    x_endpoint(x_request)
+                seek.assert_called_once()
+                result = x_request.send.call_args.args[0]
+                assert result["outcome"] == ("no_trigger" if miss else "trigger"), result
+                assert result["x_untrusted"] and result["y_retained"] and result["safe_to_rollback"], result
+                assert result["commanded_halt_xy"] == [-120. if miss else -110., 0.]
+                assert not any(call.args[0] == "toolhead:set_position" for call in event.call_args_list)
+                expect_error(printer, "requires a verified Y corridor park", lambda: x_endpoint(x_request))
             if xmode:
                 expect_error(printer, "inside the Y59", lambda: gcode.run_script_from_command(
                     "KVH_OBSERVE_X EXTENSION=10"))

@@ -26,6 +26,7 @@ ENDPOINT_NEGATIVE = "kvh/observe_artsy_y_negative"
 ENDPOINT_PAIR = "kvh/observe_artsy_y_pair"
 ENDPOINT_ADAPTIVE = "kvh/observe_artsy_y_adaptive"
 ENDPOINT_VERIFY_Y = "kvh/verify_artsy_y"
+ENDPOINT_X_FIRST = "kvh/observe_artsy_x_first"
 ENDPOINT_ADAPTIVE_CONFIG = "kvh/artsy_adaptive_config"
 LIMIT_GUARD = 0.25
 ARTSY_X_Y_CORRIDOR = (59., 176.)
@@ -167,14 +168,15 @@ def _assert_pair_start(printer, toolhead, ref, motors, expected_start, expected_
 
 
 def observe(printer, capability, report, budget=BUDGET, *, ref=None,
-            expected_start=None, expected_provenance=None, adaptive=None):
+            expected_start=None, expected_provenance=None, adaptive=None, axis=1):
     from extras.homing import HomingMove
     from mcu import MCU_trsync
     from verified_homing import xy_displacement
 
     own_reference = ref is None
     direction = report.setdefault("direction", 1)
-    axis = 0 if not own_reference and getattr(ref, "axis", 1) == 0 else 1
+    if not own_reference:
+        axis = 0 if getattr(ref, "axis", 1) == 0 else 1
     other = 1 - axis
     opposite_leg = not own_reference and direction != (1 if axis == 1 else -1)
     report["safe_to_rollback"] = own_reference  # Admission below is read-only.
@@ -197,7 +199,7 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
             raise printer.command_error("Shared reference is not an Artsy observation pair")
     if opposite_leg and (expected_start is None or expected_provenance is None):
         raise printer.command_error("Opposite seek requires release counter evidence")
-    if expected_start is not None:
+    if expected_start is not None and not own_reference:
         _assert_pair_start(printer, toolhead, ref, motors, expected_start, expected_provenance)
 
     def provenance():
@@ -205,18 +207,20 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
 
     report["safe_to_rollback"] = False
     if own_reference:
-        start_y = toolhead.get_position()[1]
-        limits = tuple(sorted((start_y, start_y + direction * budget)))
+        start_pos = toolhead.get_position()[axis]
+        limits = tuple(sorted((start_pos, start_pos + direction * budget)))
         kwargs = {"observation": capability}
         if direction < 0:
             kwargs["observation_direction"] = direction
-        ref = toolhead.begin_homing_reference(1, limits, **kwargs)
+        ref = toolhead.begin_homing_reference(axis, limits, **kwargs)
     move = None
     before = None
     native_completed = False
     try:
         move = HomingMove(printer, endstops, homing_ref=ref)
         if expected_start is not None:
+            if own_reference:
+                _assert_pair_start(printer, toolhead, ref, motors, expected_start, expected_provenance)
             prepare_motor_enable(printer, drivers, move, allow_enable=False)
         else:
             prepare_motor_enable(printer, drivers, move)
@@ -804,6 +808,7 @@ def install(printer, development=False, acceptance_key=""):
 
     # Only the authenticated supervisor endpoint can supply pending arguments.
     pending_normal_y = None
+    x_park = None
 
     def normal_y(gcmd):
         nonlocal pending_normal_y
@@ -821,7 +826,7 @@ def install(printer, development=False, acceptance_key=""):
             printer._kvh_command_active = False
 
     def accept_y(web_request):
-        nonlocal available, healthy, pending_normal_y
+        nonlocal available, healthy, pending_normal_y, x_park
         if (not available or printer.is_shutdown()
                 or not hmac.compare_digest(web_request.get_str("key"), acceptance_key)):
             raise printer.command_error("Y coordinate acceptance unavailable")
@@ -874,8 +879,43 @@ def install(printer, development=False, acceptance_key=""):
             response["safe_to_rollback"] = False
         if not response["safe_to_rollback"]:
             printer.invoke_shutdown("Artsy Y acceptance or traverse completion unconfirmed")
+        if via_gcode and response["safe_to_rollback"] and "traverse" in response:
+            x_park = (response["traverse"]["end"], reports[-1]["legs"][-1]["counter_provenance_after"])
         logging.info("Artsy Y acceptance: %s", json.dumps(response, sort_keys=True))
         web_request.send(response)
+
+    def first_x(web_request):
+        from verified_homing import AdaptiveSpan
+
+        nonlocal x_park
+        if (x_park is None or printer.is_shutdown()
+                or not hmac.compare_digest(web_request.get_str("key"), acceptance_key)):
+            raise printer.command_error("X observation requires a verified Y corridor park")
+        toolhead = printer.lookup_object("toolhead")
+        status = toolhead.get_status(printer.get_reactor().monotonic())
+        ymin, ymax = ARTSY_X_Y_CORRIDOR
+        if status["homed_axes"] != "y" or not ymin < status["position"][1] < ymax:
+            raise printer.command_error("Verified Y is outside the X corridor")
+        lo, hi = toolhead.get_kinematics().rails[0].get_range()
+        budget = web_request.get_float("budget")
+        policy = AdaptiveSpan(lo, hi, 0., 0.)
+        observation_context(printer, -1, budget, adaptive=policy, axis=0)
+        expected_start, expected_provenance = x_park
+        x_park = None
+        report = {"axis": "x", "direction": -1, "budget": budget, "uart": [],
+                  "park_y": status["position"][1], "reference_accepted": False}
+        try:
+            observe(printer, printer._artsy_x_observation, report, budget, adaptive=policy,
+                    axis=0, expected_start=expected_start, expected_provenance=expected_provenance)
+            final = toolhead.get_status(printer.get_reactor().monotonic())
+            report["y_retained"] = (final["homed_axes"] == "y" and final["position"][1] == report["park_y"])
+            report["safe_to_rollback"] = report["safe_to_rollback"] and report["y_retained"]
+        except Exception as error:
+            report["error"] = str(error)
+        if not report.get("safe_to_rollback"):
+            printer.invoke_shutdown("Artsy X endpoint observation cleanup unconfirmed")
+        logging.info("Artsy X endpoint observation: %s", json.dumps(report, sort_keys=True))
+        web_request.send(report)
 
     def release(web_request):
         nonlocal available, healthy
@@ -900,7 +940,9 @@ def install(printer, development=False, acceptance_key=""):
         webhooks.register_endpoint(ENDPOINT_ADAPTIVE, adaptive_request)
         if acceptance_key:
             printer._artsy_y_verification = object()
+            printer._artsy_x_observation = object()
             webhooks.register_endpoint(ENDPOINT_VERIFY_Y, accept_y)
+            webhooks.register_endpoint(ENDPOINT_X_FIRST, first_x)
             printer.lookup_object("gcode").register_command("KVH_VERIFY_Y", normal_y)
 
 

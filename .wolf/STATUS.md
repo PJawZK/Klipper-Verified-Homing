@@ -4,9 +4,11 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Test opt-in option 16 on Artsy to confirm a normal verified Y G-code command and a single G1 park at Y118.5. Review the physical X starting pose and missed-trigger envelopes before enabling live X.
+- Review and run opt-in option 17 from a physically clear starting pose with an owner-justified X− ceiling. Observe the first X− native stop with Y parked at 118.5 mm and confirm rollback.
 
 ## Context
+
+- Artsy option 16 passed: normal G-code accepted Y at 2.675 mm, issued G1 to Y118.5 and read back 118.5 before clean rollback. The commanded Y displacement was 115.825 mm.
 
 - Both automatic Y traverses accepted Y=2.675 mm, reached their commanded targets of 238.0 and 237.5 mm, and rolled back cleanly. The owner observed no apparent skipping. Exact physical clearance was unmeasured.
 

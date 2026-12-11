@@ -30,3 +30,5 @@
 - Rehearse normal G-code verified Y and ordinary motion, then reuse the pair observer for negative-first X in file output. Keep X observation-only and require verified Y inside Artsy's corridor. Scope TMC phase synchronization to the active checked reference when the verified command owns the G-code mutex.
 
 - Use the existing authenticated supervisor for the first live normal-command checkpoint. Dispatch verified Y and one ordinary G1 to the established Y118.5 park, with an exact one-use toolhead permit. End with rollback while live X containment awaits review.
+
+- Admit one attended X− observation only after the normal verified Y park and exact continuity with its held motor counters. Require a separately entered contained travel ceiling. Keep Y trusted during the X observation, leave X unhomed, and perform no automatic release or reverse move.
