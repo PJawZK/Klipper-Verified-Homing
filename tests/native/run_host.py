@@ -337,13 +337,29 @@ def main():
         if args.verify and args.verify[1] in {"artsy-verify-xy-clear", "artsy-verify-xy-corridor"}:
             config_text = config_text.replace("position_max: 249.5", "position_max: 243")
         config.write_text(config_text.replace("__FIXTURE_SD__", directory))
-        if args.verify and args.verify[1] in {"artsy-verify-xy-print-handoff", "artsy-accept-live-xy"}:
+        if args.verify and args.verify[1] == "artsy-verify-xy-print-handoff":
             sys.path.insert(1, str(Path(__file__).resolve().parents[2]))
             from scripts.artsy_x_acceptance import candidate_overlay
             overlay = root / "candidate-x.cfg"
-            overlay.write_text(candidate_overlay(config, 237. if args.verify[1] == "artsy-accept-live-xy" else 238.))
+            overlay.write_text(candidate_overlay(config, 238.))
             assert "position_max: 249.5" in config.read_text()
             config = overlay
+        if args.verify and args.verify[1] == "artsy-accept-live-xy":
+            sys.path.insert(1, str(Path(__file__).resolve().parents[2]))
+            from scripts.artsy_phase4a_observer import apply_candidate_x_limit
+            import configfile
+
+            # This required calibration exists only in the main file autosave block.
+            config_text = config.read_text().replace("z_offset: 0", "")
+            config.write_text(config_text + "\n" + configfile.AUTOSAVE_HEADER + "#*# [probe]\n#*# z_offset = 0\n")
+            read_main_config = configfile.PrinterConfig.read_main_config
+
+            def read_candidate_config(settings):
+                parsed = read_main_config(settings)
+                assert parsed.getsection("probe").getfloat("z_offset") == 0.
+                return apply_candidate_x_limit(parsed, 237.)
+
+            configfile.PrinterConfig.read_main_config = read_candidate_config
         sys.argv = ["klippy.py", str(config),
                     "-i", str(commands), "-o", str(root / "mcu.bin"),
                     "-d", str(args.dictionary.resolve()), "-l", str(root / "host.log")]

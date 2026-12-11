@@ -1641,17 +1641,12 @@ def switch(phase4a=False, development=False):
     require(not property_of(ORIGINAL, "DropInPaths"), "Original service drop-ins changed")
     print("Preflight: checking the staged Klipper revision, source and manifest.", flush=True)
     check_inputs()
-    candidate_config = NEW_CFG
     if LIVE_X_PROPOSAL is not None:
-        require(development and phase4a and LIVE_Y_ACCEPTANCE, "X overlay requires an authorized development session")
+        require(development and phase4a and LIVE_Y_ACCEPTANCE, "X limit requires an authorized development session")
         upper = LIVE_X_PROPOSAL["candidate_x_max"]
         require(type(upper) in (float, int) and math.isfinite(upper)
                 and LIVE_X_PROPOSAL["anchor"] == -34. and -34. < upper < 249.5,
-                "Invalid Artsy candidate X overlay")
-        candidate_config = STATE / "candidate-x.cfg"
-        with candidate_config.open("x") as overlay:
-            overlay.write(f"[include {NEW_CFG}]\n\n[stepper_x]\nposition_max: {upper:.12g}\n")
-        candidate_config.chmod(0o644)
+                "Invalid Artsy candidate X limit")
     launcher = ["-I", "-B", str(phase4a_launcher())] if phase4a else []
     print("Reviewed staged manifest verified; checking original host status.", flush=True)
     original_pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
@@ -1684,16 +1679,16 @@ def switch(phase4a=False, development=False):
     if acceptance_key:
         session_env.append(f"--setenv=KVH_ARTSY_ACCEPTANCE_KEY={acceptance_key}")
     if LIVE_X_PROPOSAL is not None:
-        session_env.append("--setenv=KVH_ARTSY_X_ACCEPTANCE=1")
+        session_env.append(f"--setenv=KVH_ARTSY_X_MAX={upper:.12g}")
     command("/usr/bin/systemd-run", "--quiet", f"--unit={CANDIDATE}",
             "--property=Type=exec", "--property=Restart=no",
             f"--property=RuntimeMaxSec={candidate_runtime}", *session_env,
             "--property=TimeoutStopSec=8s", "--property=KillMode=control-group",
             "--property=UMask=0077", "--property=User=biqu",
             f"--property=WorkingDirectory={NEW_SRC}", f"--setenv=HOME={HOME}",
-            str(NEW_PY), *launcher, str(NEW_SRC / "klippy/klippy.py"), str(candidate_config),
+            str(NEW_PY), *launcher, str(NEW_SRC / "klippy/klippy.py"), str(NEW_CFG),
             "-I", str(candidate_pty), "-l", str(candidate_log(stamp)), "-a", str(candidate_socket))
-    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, candidate_config, candidate_socket, 40 if development else 24,
+    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 40 if development else 24,
                 log=candidate_log(stamp), began=began)
     if phase4a:
         compare(original, settled_snapshot(candidate_socket, True, fresh_observer=True),

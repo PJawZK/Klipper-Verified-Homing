@@ -1091,11 +1091,37 @@ def install(printer, development=False, acceptance_key="", x_acceptance=False):
             printer.lookup_object("gcode").register_command("KVH_VERIFY_Y", normal_y)
 
 
+def apply_candidate_x_limit(config, maximum):
+    """Narrow the parsed main config after Klipper loads its autosave data."""
+    rail = config.getsection("stepper_x")
+    minimum = rail.getfloat("position_min", note_valid=False)
+    anchor = rail.getfloat("position_endstop", note_valid=False)
+    original_maximum = rail.getfloat("position_max", note_valid=False)
+    if not minimum == anchor or not minimum < maximum < original_maximum:
+        raise config.error("Candidate X limit must narrow the active negative-anchor rail")
+    config.fileconfig.set("stepper_x", "position_max", repr(maximum))
+    return config
+
+
 def main():
     # Keep the real Klippy path in argv for the supervisor's process fence.
     del sys.argv[0]
     sys.path[:0] = [str(Path(__file__).parent), str(Path(sys.argv[0]).parent)]
     import klippy
+
+    x_max = os.environ.get("KVH_ARTSY_X_MAX")
+    if x_max is not None:
+        import configfile
+
+        if os.environ.get("KVH_ARTSY_SESSION") != "1" or not os.environ.get("KVH_ARTSY_ACCEPTANCE_KEY"):
+            raise RuntimeError("Candidate X limit requires the authorized development session")
+        maximum = float(x_max)
+        read_main_config = configfile.PrinterConfig.read_main_config
+
+        def read_candidate_config(config):
+            return apply_candidate_x_limit(read_main_config(config), maximum)
+
+        configfile.PrinterConfig.read_main_config = read_candidate_config
 
     class ObservationPrinter(klippy.Printer):
         def __init__(self, *args, **kwargs):
@@ -1104,7 +1130,7 @@ def main():
                 raise RuntimeError("The Artsy observer cannot restart")
             install(self, development=os.environ.get("KVH_ARTSY_SESSION") == "1",
                     acceptance_key=os.environ.get("KVH_ARTSY_ACCEPTANCE_KEY", ""),
-                    x_acceptance=os.environ.get("KVH_ARTSY_X_ACCEPTANCE") == "1")
+                    x_acceptance=x_max is not None)
 
     klippy.Printer = ObservationPrinter
     klippy.main()
