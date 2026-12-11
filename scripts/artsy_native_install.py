@@ -209,24 +209,21 @@ def stage(job):
             require(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest,
                     f"Reviewed staged add-on differs: {name}")
     require(checks.NEW_PY.is_file(), "Staged Python environment is missing")
-    as_owner("/usr/bin/mkdir", native, operation="create isolated native source directory")
-    # Local clone hardlinks Git objects where possible and checks out only the
-    # pinned tracked tree. It does not recursively copy staged build/cache data.
-    as_owner("/usr/bin/git", "clone", "--local", "--no-checkout", "--", checks.NEW_SRC, source,
-             deadline=90, operation="clone pinned local Klipper repository")
-    as_owner("/usr/bin/git", "-C", source, "checkout", "--detach", checks.REVISION,
-             deadline=60, operation="check out pinned legacy source")
+    # The tracked tree is already checked against the exact pin above.
+    # Copy the host runtime without a checkout, repository metadata or firmware build tree.
+    as_owner("/usr/bin/mkdir", "-p", source / "lib", operation="create isolated native source directory")
+    for relative in ("klippy", "scripts", "COPYING", "lib/hub-ctrl"):
+        as_owner("/usr/bin/cp", "-a", checks.NEW_SRC / relative, source / relative,
+                 operation=f"copy verified host runtime {relative}")
     as_owner("/usr/bin/cp", "-a", checks.STAGED / "addons", native / "addons",
              operation="copy staged add-ons")
-    for relative in ("klippy/extras/BDsensor.py", "klippy/extras/shaketune",
-                     "klippy/chelper/c_helper.so"):
-        staged = checks.NEW_SRC / relative
-        if not staged.exists() and relative.endswith("c_helper.so"):
-            continue
-        require(staged.exists() and not os.path.lexists(source / relative),
-                f"Staged runtime file missing or conflicts with tracked code: {relative}")
-        as_owner("/usr/bin/cp", "-a", staged, source / relative,
-                 operation=f"copy staged {Path(relative).name}")
+    require((source / "klippy/extras/BDsensor.py").is_file()
+            and (source / "klippy/extras/shaketune").is_dir(),
+            "Reviewed add-ons do not resolve from the new host runtime")
+    marker = source / "klippy/.version"
+    require(not marker.is_symlink(), "Host version marker is redirected")
+    as_owner("/usr/bin/tee", marker, input=f"{checks.REVISION}-kvh-99e40be\n".encode(),
+             capture_output=True, operation="record pinned host version")
     # Keep original loose extensions that are absent from the pinned candidate.
     source_extras = checks.ORIG_SRC / "klippy/extras"
     destination = source / "klippy/extras"
@@ -242,7 +239,8 @@ def stage(job):
     # Patches and modules are provided over the authenticated owner submission.
     # Run source writes as the eventual service account.
     for patch in ("artsy-phase4a-legacy.patch", "native-verified-homing-legacy.patch"):
-        as_owner("/usr/bin/git", "-C", source, "apply", job / patch, operation=f"apply {patch}")
+        as_owner("/usr/bin/env", f"GIT_CEILING_DIRECTORIES={native}", "/usr/bin/git",
+                 "-C", source, "apply", job / patch, operation=f"apply {patch}")
     for payload, destination in (("extra.py", "extras/verified_homing.py"),
                                  ("kvh_pair_engine.py", "kvh_pair_engine.py"),
                                  ("verified_homing.py", "verified_homing.py")):

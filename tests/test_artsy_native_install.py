@@ -40,9 +40,9 @@ class NativeConfigTest(unittest.TestCase):
     def test_copy_and_parser_timeout_name_the_operation_without_logging_payload(self):
         expired = TimeoutExpired(["private argument"], 35)
         with patch.object(installer.subprocess, "run", side_effect=expired):
-            with self.assertRaisesRegex(installer.checks.TrialError, "^clone pinned local Klipper repository timed out after 90s$"):
-                installer.as_owner("/usr/bin/git", "clone", "/private", deadline=90,
-                                   operation="clone pinned local Klipper repository")
+            with self.assertRaisesRegex(installer.checks.TrialError, "^copy verified host runtime klippy timed out after 60s$"):
+                installer.as_owner("/usr/bin/cp", "-a", "/private", deadline=60,
+                                   operation="copy verified host runtime klippy")
             with self.assertRaisesRegex(installer.checks.TrialError, "^parse proposed config timed out after 35s$"):
                 installer.parsed_config(Path("/private"), b"private config", proposed=True)
 
