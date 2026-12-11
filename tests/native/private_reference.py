@@ -135,7 +135,12 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
     with patch.dict(printer.get_start_args(), {"apiserver": "unused-fixture-socket"}):
         expect_error(printer, "Unsupported private homing reference",
                      lambda: toolhead.begin_homing_reference(axis, (-50, 250)))
-    gcode.run_script_from_command("G28 X\nG28 Y")
+    if scenario.startswith("artsy-accept-live-xyz"):
+        override = printer.lookup_object("homing_override")
+        with patch.object(override, "in_script", True):
+            gcode.run_script_from_command("G28 X\nG28 Y")
+    else:
+        gcode.run_script_from_command("G28 X\nG28 Y")
     assert toolhead.get_status(now())["homed_axes"] == "xy"
     fixture = NativeFixture(toolhead, axis, scenario, readiness)
     gcode.run_script_from_command("SET_TMC_CURRENT STEPPER=stepper_x CURRENT=0.7")
@@ -171,7 +176,8 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
                     "artsy-accept-live-first-x-miss", "artsy-accept-live-x-pair",
                     "artsy-accept-live-x-pair-miss", "artsy-accept-live-x-pair-first-miss", "artsy-accept-live-x-pair-adaptive", "artsy-verify-xy-clear",
                     "artsy-verify-xy-corridor", "artsy-verify-xy-short-span",
-                    "artsy-verify-xy-print-handoff", "artsy-accept-live-xy"):
+                    "artsy-verify-xy-print-handoff", "artsy-accept-live-xy",
+                    "artsy-accept-live-xyz", "artsy-accept-live-xyz-miss"):
         check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -651,7 +657,8 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             stack.enter_context(patch.object(toolhead, "finish_homing_reference", native_finish))
             stack.enter_context(patch.object(observer, "_is_live_host", return_value=False))
             printer._artsy_y_observation = None
-            direct_x_accept = scenario == "artsy-accept-live-xy"
+            z_handoff = scenario.startswith("artsy-accept-live-xyz")
+            direct_x_accept = scenario == "artsy-accept-live-xy" or z_handoff
             x_pair = direct_x_accept or scenario.startswith("artsy-accept-live-x-pair")
             adaptive_x = scenario.endswith("-adaptive")
             first_x = x_pair or scenario.startswith("artsy-accept-live-first-x")
@@ -672,6 +679,11 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                                      x_acceptance=direct_x_accept)
                 endpoints = {call.args[0]: call.args[1] for call in register.call_args_list}
                 endpoint = endpoints[observer.ENDPOINT_VERIFY_Y]
+                if z_handoff:
+                    z_endpoint = endpoints[observer.ENDPOINT_Z_HANDOFF]
+                    z_request = Mock()
+                    z_request.get_str.return_value = "reviewed-key"
+                    expect_error(printer, "requires a fresh verified XY", lambda: z_endpoint(z_request))
                 if first_x:
                     x_endpoint = endpoints[observer.ENDPOINT_X_ACCEPT if direct_x_accept else observer.ENDPOINT_X_FIRST]
                     x_request = Mock()
@@ -744,6 +756,8 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             def check_private(*args):
                 now = printer.get_reactor().monotonic()
                 ref = toolhead._homing_reference
+                if z_handoff and ref is None:
+                    return
                 if (xmode or first_x) and ref.axis == 0:
                     assert toolhead.get_position()[1] == 118.5
                     assert toolhead.get_status(now)["homed_axes"] == "y"
@@ -808,7 +822,7 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                     x_params.update(extension=19., tolerance=1., learned=273.425, x_max=237.,
                                     profile=observer.adaptive_profile(printer, x_policy, axis=0))
                 park = toolhead.get_position()
-                miss = scenario.endswith("-miss")
+                miss = scenario.endswith("-miss") and not z_handoff
                 first_miss = scenario.endswith("-first-miss")
                 endstop, _ = toolhead.get_kinematics().rails[0].get_endstops()[0]
                 native_wait = endstop.home_wait
@@ -842,6 +856,43 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 if direct_x_accept:
                     assert result["homed_axes"] == "xy" and result["reference_accepted"]
                     assert abs(result["accepted_x"] - 234.425) < 1.e-9
+                if z_handoff:
+                    override = printer.lookup_object("homing_override")
+                    prior = toolhead.get_position()
+                    with patch.object(override.template, "render", return_value="G91\nG28 X"):
+                        expect_error(printer, "differs from the reviewed lift",
+                                     lambda: observer.home_z_after_xy(printer, result))
+                    assert toolhead.get_position() == prior
+                    expect_error(printer, "blocks ordinary commands",
+                                 lambda: gcode.run_script_from_command("G28 Z"))
+                    z_endstop = toolhead.get_kinematics().rails[2].get_endstops()[0][0]
+                    if scenario.endswith("-miss"):
+                        with patch.object(z_endstop, "home_wait", return_value=0.):
+                            expect_error(printer, "No trigger", lambda: z_endpoint(z_request))
+                        assert printer.is_shutdown()
+                        assert not z_request.send.called
+                    else:
+                        from greenlet import greenlet
+
+                        def check_probe_scope(*args):
+                            def check_other_greenlet():
+                                expect_error(printer, "blocks ordinary commands",
+                                             lambda: toolhead.check_homing_command("G28"))
+                                expect_error(printer, "blocks motion", toolhead.check_homing_reference)
+                                toolhead.check_homing_command("M112")
+
+                            greenlet(check_other_greenlet).switch()
+
+                        printer.register_event_handler("homing:home_rails_begin", check_probe_scope)
+                        with patch.object(z_endstop, "home_wait", wraps=z_endstop.home_wait) as wait:
+                            z_endpoint(z_request)
+                        assert wait.call_count == 2
+                        xyz = z_request.send.call_args.args[0]
+                        assert xyz["safe_to_rollback"] and xyz["homed_axes"] == "xyz"
+                        assert xyz["position"][:2] == [91.24, 118.5]
+                        assert xyz["probe_xy"] == [118.5, 118.5]
+                    assert printer._kvh_trial_z_dispatch is None
+                    expect_error(printer, "requires a fresh verified XY", lambda: z_endpoint(z_request))
                 if first_miss:
                     assert "release" not in result and len(result["legs"]) == 1
                 elif x_pair:

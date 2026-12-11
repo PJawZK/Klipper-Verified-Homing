@@ -36,3 +36,5 @@
 - Run the first bidirectional X observation in one session after verified Y and the corridor park. Require separate X− and X+ ceilings and confirm both releases. A miss or suspect trigger prevents continuation at that end. Preserve X as unhomed while collecting repeatability evidence.
 
 - Commission X with distinct witnessed starts inside the supervised corridor, while keeping X unhomed. Allow two native fixture sequence orders with externally established start geometry. Coordinate publication requires the working range to fit the conservative contacts and retains the native X− anchor.
+
+- Follow a fresh accepted Artsy XY cycle with a separately selected inboard park and the existing Z-only homing override. Derive nozzle X from the configured mesh reference and probe offset, preserve the XY motor continuity checks, and end with XYZ readback and original-host rollback.

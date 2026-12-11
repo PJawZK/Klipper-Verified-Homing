@@ -47,7 +47,7 @@ BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 # Exact patched files from patches/artsy-phase4a-legacy.patch.
 PHASE4A_CORE = {
-    "klippy/toolhead.py": "26f1aae52334ebfaaa452c5f8c91093561c2d906295652d32fa1a7344281ae11",
+    "klippy/toolhead.py": "367da6a8111198a2922a47913cb25e8cad20fdc05cefaedcd8a5002f49f07639",
     "klippy/extras/homing.py": "d728dfbc31a0a58075be68b43e8c3987e298b555f3cb2b4e919e2c76e6a0d50c",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
     "klippy/extras/tmc.py": "a176a70a04858734bd2d573aa26d65a60104a5dd85ada9c7b438bd895236f90e",
@@ -1276,6 +1276,22 @@ def live_x_acceptance(api, key, proposal, *, deadline):
     return status["position"][:2]
 
 
+def live_z_handoff(api, key, *, deadline):
+    from observer import ENDPOINT_Z_HANDOFF
+
+    timeout = 135
+    require(time.monotonic() + timeout < deadline, "Native Z handoff exceeds remaining session time")
+    result = protected_motion_rpc(api, ENDPOINT_Z_HANDOFF, {"key": key}, timeout=timeout)
+    print("Native Z handoff:", json.dumps(result, sort_keys=True), flush=True)
+    require(result.get("safe_to_rollback") is True and result.get("homed_axes") == "xyz",
+            "Native Z homing or cleanup unconfirmed")
+    status = rpc(api, "objects/query", {"objects": {"toolhead": ["homed_axes", "position"]}})["status"]["toolhead"]
+    require(status["homed_axes"] == "xyz" and status["position"][:3] == result["position"],
+            "Final candidate XYZ readback differs from the native homing result")
+    (STATE / "motion-pending").unlink()
+    return status["position"][:3]
+
+
 def development_session(api, pid, motion_deadline, *, acceptance_key=""):
     from observer import (BUDGET, CURRENT, SPEED, THRESHOLD, PAIR_BUDGET,
                           RELEASE_DISTANCE, RELEASE_SPEED, RELEASE_SETTLE)
@@ -1520,6 +1536,17 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
                 check_session_candidate(api, pid)
                 xpos, ypos = live_x_acceptance(api, acceptance_key, LIVE_X_PROPOSAL, deadline=motion_deadline)
                 print(f"Verified XY readback: X={xpos:.6f}, Y={ypos:.6f}, homed_axes=xy.", flush=True)
+                print("The next action moves X inward at fixed Y and Z, lifts Z 15 mm, then runs native "
+                      "BDsensor Z homing including its retract. Confirm the full XY sweep is clear at "
+                      "the present height, clearance for the lift and probe approach, acceptable native "
+                      "missed-trigger exposure, and access to the power cutoff.")
+                if read_session_input("1 Park inboard and home Z / anything else ends session: ",
+                                      api, pid, motion_deadline).strip() != "1":
+                    return
+                check_session_candidate(api, pid)
+                xpos, ypos, zpos = live_z_handoff(api, acceptance_key, deadline=motion_deadline)
+                print(f"Verified XYZ readback: X={xpos:.6f}, Y={ypos:.6f}, Z={zpos:.6f}, homed_axes=xyz.",
+                      flush=True)
                 return
             if choice in {"17", "18", "19"}:
                 print(f"Verified Y parked at {position:.6f} mm. X and Z have stayed fixed.", flush=True)

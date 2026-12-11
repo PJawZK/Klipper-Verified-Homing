@@ -488,6 +488,30 @@ class StationaryTrialTest(unittest.TestCase):
         self.assertEqual(self.events, [])
 
 
+class NativeZHandoffReceiptTest(unittest.TestCase):
+    def test_receipt_requires_matching_xyz_readback(self):
+        from scripts import artsy_phase4a_observer as observer
+
+        result = {"safe_to_rollback": True, "homed_axes": "xyz", "position": [91.24, 118.5, 0.7]}
+        for axes in ("xy", "xyz"):
+            with (self.subTest(axes=axes), tempfile.TemporaryDirectory() as directory,
+                  patch.dict(trial.sys.modules, {"observer": observer}),
+                  patch.object(trial, "STATE", Path(directory)),
+                  patch.object(trial, "rpc_once", return_value=result) as dispatch,
+                  patch.object(trial, "rpc", return_value={"status": {"toolhead": {
+                      "homed_axes": axes, "position": [*result["position"], 0.]}}})):
+                deadline = trial.time.monotonic() + 200
+                if axes == "xy":
+                    with self.assertRaisesRegex(trial.TrialError, "XYZ readback differs"):
+                        trial.live_z_handoff("socket", "key", deadline=deadline)
+                else:
+                    self.assertEqual(trial.live_z_handoff("socket", "key", deadline=deadline),
+                                     result["position"])
+                dispatch.assert_called_once_with("socket", observer.ENDPOINT_Z_HANDOFF,
+                                                 {"key": "key"}, timeout=135)
+                self.assertEqual((trial.STATE / "motion-pending").exists(), axes == "xy")
+
+
 class ManifestTest(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()

@@ -4,11 +4,13 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Review option 19 and commission the physical X comparison reference. Resolve the physical X anchor and working range before live XY publication. Establish the safe start class independently of unhomed counters.
+- Review the attended native Z handoff in draft PR #15. Confirm the inboard sweep at the current Z, the 15 mm lift and probe clearance, and the native missed-trigger exposure before approving a live Z trial.
 
 ## Context
+- The owner witnessed successful option 20 XY motion on 7113f2b. The report logged commanded spans of Y241.000 and X273.4125 mm, accepted readback X234.425/Y118.5 with both axes homed, restored XY current, and clean original-host/Moonraker rollback.
+- The Z follow-up retains the XY fence and offers a separately selected inboard park and native BDsensor Z-only override. File-output success and failure exercise the handoff with Klipper's generic probe. Physical BDsensor behavior and print-start integration remain open.
 - The first X237 candidate stopped during configuration loading. Exact archived-config parsing showed that the include wrapper lost the main-file autosave BDsensor Z offset. The corrected candidate changes X maximum after normal parsing and preserves calibration.
-- The owner confirmed Artsy X−34 and candidate-only X237. Option 20 loads the inactive overlay and witnessed proposal, requires a fresh X comparison and reads back both homed axes before rollback. Z remains outside this live gate pending the actual probe pose and lift clearance.
+- The owner confirmed Artsy X−34 and candidate-only X237. Option 20 loads the inactive overlay and witnessed proposal, requires a fresh X comparison and reads back both homed axes before rollback. The witnessed run ended at XY.
 - Built and tested the offline X reference importer using the private witnessed Artsy report. It reproduced 273.425 mm and produces a candidate-only X limit overlay. Native print-handoff CI loads that overlay. A live candidate limit and a fresh comparison remain pending.
 - X commissioning logged two distinct witnessed samples, 273.4125 and 273.4375 mm, with clean rollback and no save action. The native XY-to-Z handoff passes with an isolated hypothetical reduced X rail. Live X acceptance remains blocked by the current X249.5 working limit.
 - The 273.4375 mm adaptive X run completed its motion. The interrupted rollback report confirmed original service running and candidate inactive. It stopped before readiness verification completed and contained no final result. The next launcher can archive that partial report after confirming original readiness and Moonraker live.

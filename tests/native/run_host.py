@@ -336,6 +336,28 @@ def main():
             config_text += "\n[gcode_macro TEST_VERIFY_Y]\ngcode:\n    KVH_VERIFY_Y\n"
         if args.verify and args.verify[1] in {"artsy-verify-xy-clear", "artsy-verify-xy-corridor"}:
             config_text = config_text.replace("position_max: 249.5", "position_max: 243")
+        z_handoff = args.verify and args.verify[1].startswith("artsy-accept-live-xyz")
+        if z_handoff:
+            config_text = config_text.replace("endstop_pin: ^gpio13\nposition_endstop: 0",
+                                              "endstop_pin: probe:z_virtual_endstop\n"
+                                              "position_min: -6\nhoming_retract_dist: 5")
+            config_text += """
+x_offset: 27.26
+
+[bed_mesh]
+mesh_min: 15, 5
+mesh_max: 225, 230
+zero_reference_position: 118.5, 118.5
+
+[homing_override]
+axes: xyz
+set_position_z: 0
+gcode:
+    BED_MESH_CLEAR
+    G90
+    G0 Z15 F600
+    G28 Z
+"""
         config.write_text(config_text.replace("__FIXTURE_SD__", directory))
         if args.verify and args.verify[1] == "artsy-verify-xy-print-handoff":
             sys.path.insert(1, str(Path(__file__).resolve().parents[2]))
@@ -344,7 +366,7 @@ def main():
             overlay.write_text(candidate_overlay(config, 238.))
             assert "position_max: 249.5" in config.read_text()
             config = overlay
-        if args.verify and args.verify[1] == "artsy-accept-live-xy":
+        if z_handoff or (args.verify and args.verify[1] == "artsy-accept-live-xy"):
             sys.path.insert(1, str(Path(__file__).resolve().parents[2]))
             from scripts.artsy_phase4a_observer import apply_candidate_x_limit
             import configfile

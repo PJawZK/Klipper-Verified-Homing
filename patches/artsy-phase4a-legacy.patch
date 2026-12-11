@@ -21,7 +21,19 @@
          # Velocity and acceleration control
          self.max_velocity = config.getfloat('max_velocity', above=0.)
          self.max_accel = config.getfloat('max_accel', above=0.)
-@@ -496,18 +503,60 @@
+@@ -489,7 +496,10 @@
+     # Movement commands
+     def check_homing_reference(self, ref=None):
+         if ref is None:
+-            if self._homing_reference is None and not self._homing_reference_rejected:
++            z_dispatch = getattr(self.printer, "_kvh_trial_z_dispatch", None)
++            if (self._homing_reference is None
++                    and (not self._homing_reference_rejected
++                         or (z_dispatch is not None and z_dispatch(None)))):
+                 return
+         elif ref is self._homing_reference and not self.printer.is_shutdown():
+             return
+@@ -496,18 +506,63 @@
          raise self.printer.command_error("Private homing reference blocks motion")
 
      def check_homing_command(self, command):
@@ -29,6 +41,9 @@
 +        if command in ("M112", "STATUS", "M115"):
 +            return
 +        if getattr(self.printer, "_artsy_y_observation", None) is not None:
++            z_dispatch = getattr(self.printer, "_kvh_trial_z_dispatch", None)
++            if z_dispatch is not None and z_dispatch(command):
++                return
 +            if (command == "KVH_VERIFY_Y" and getattr(self.printer, "_kvh_trial_dispatch", False)
 +                    or command == "G1" and self._verified_y_gcode_target is not None):
 +                return
@@ -88,7 +103,7 @@
                  or self.kin.__class__.__module__ != "kinematics.corexy"
                  or axis not in (0, 1)):
              raise self.printer.command_error("Unsupported private homing reference")
-@@ -518,7 +567,15 @@
+@@ -518,7 +573,15 @@
          if (not all(math.isfinite(x) for x in (lo, hi))
                  or not lo <= self.commanded_pos[axis] <= hi or not lo < hi):
              raise self.printer.command_error("Invalid private homing limits")
@@ -104,7 +119,7 @@
          self._homing_reference = ref
          try:
              self.wait_moves()
-@@ -533,7 +590,8 @@
+@@ -533,7 +596,8 @@
          if (ref is None or ref is not self._homing_reference
                  or ref.closing or ref.in_move):
              raise self.printer.command_error("Private homing reference is busy or unknown")
@@ -114,7 +129,7 @@
              raise self.printer.command_error("Private homing requires two completed seeks")
          ref.closing = True
          previous = ref.published
-@@ -566,11 +624,51 @@
+@@ -566,11 +630,51 @@
              finally:
                  self.printer.invoke_shutdown("Unable to close private homing reference")
              raise
@@ -168,7 +183,7 @@
              raise self.printer.command_error("Private homing reference is busy or unknown")
          if not ref.seek_direction or ref.released or distance * ref.seek_direction >= 0.:
              raise self.printer.command_error("Release must oppose the completed seek")
-@@ -578,8 +676,9 @@
+@@ -578,8 +682,9 @@
              raise self.printer.command_error("Release outside private homing budget")
          pos = self.get_position(homing_ref=ref)
          pos[ref.axis] += distance
@@ -179,7 +194,7 @@
 
      def get_homing_report_position(self, print_time):
          if (self._homing_reference is not None or self._homing_reference_rejected
-@@ -618,9 +717,21 @@
+@@ -618,9 +723,21 @@
          self.commanded_pos[:] = newpos
          self.kin.set_position(newpos, homing_axes)
      def move(self, newpos, speed, homing_ref=None):

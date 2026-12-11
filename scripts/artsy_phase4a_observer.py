@@ -27,6 +27,7 @@ ENDPOINT_PAIR = "kvh/observe_artsy_y_pair"
 ENDPOINT_ADAPTIVE = "kvh/observe_artsy_y_adaptive"
 ENDPOINT_VERIFY_Y = "kvh/verify_artsy_y"
 ENDPOINT_X_ACCEPT = "kvh/accept_artsy_x"
+ENDPOINT_Z_HANDOFF = "kvh/home_artsy_z"
 ENDPOINT_X_FIRST = "kvh/observe_artsy_x_first"
 ENDPOINT_ADAPTIVE_CONFIG = "kvh/artsy_adaptive_config"
 LIMIT_GUARD = 0.25
@@ -789,6 +790,116 @@ def adaptive_profile(printer, policy, *, fixture=False, axis=1):
     }
 
 
+def home_z_after_xy(printer, xy_report):
+    """Run the reviewed Artsy Z-only override with the probe inboard."""
+    from greenlet import getcurrent
+    from verified_homing import xy_displacement
+
+    toolhead = printer.lookup_object("toolhead")
+    gcode = printer.lookup_object("gcode")
+    override = printer.lookup_object("homing_override")
+    probe = printer.lookup_object("probe")
+    mesh = printer.lookup_object("bed_mesh")
+    move = printer.lookup_object("gcode_move")
+    kin = toolhead.get_kinematics()
+    now = printer.get_reactor().monotonic
+    error = printer.command_error
+    with gcode.get_mutex():
+        start = toolhead.get_position()
+        settings = printer.lookup_object("configfile").get_status(now())["settings"]
+        mesh_settings = settings["bed_mesh"]
+        probe_x, probe_y, _ = probe.get_offsets()
+        center_x, center_y = mesh_settings["zero_reference_position"]
+        target_x = center_x - probe_x
+        bed_min, bed_max = mesh_settings["mesh_min"], mesh_settings["mesh_max"]
+        x_min, x_max = kin.rails[0].get_range()
+        if (printer.is_shutdown() or toolhead.get_status(now())["homed_axes"] != "xy"
+                or start[:2] != [xy_report["accepted_x"], ARTSY_Y_PARK]
+                or not ARTSY_X_CLEAR < target_x < start[0] <= x_max
+                or not x_min < target_x or start[1] + probe_y != center_y
+                or not bed_min[0] < target_x < center_x < bed_max[0]
+                or not bed_min[1] < center_y < bed_max[1]
+                or override.axes != "XYZ" or override.start_pos != [None, None, 0.]
+                or override.in_script or mesh.get_status(now())["profile_name"]
+                or move.homing_position[2] != 0. or move.speed_factor != 1. / 60.
+                or settings["stepper_z"]["endstop_pin"] != "probe:z_virtual_endstop"
+                or kin.rails[2].get_endstops()[0][0] is not probe.mcu_probe):
+            raise error("Artsy Z handoff settings or accepted XY state differ from the reviewed path")
+        gcmd = gcode.create_gcode_command("G28", "G28 Z", {"Z": ""})
+        context = override.template.create_template_context()
+        context.update(params=gcmd.get_command_parameters(), rawparams=gcmd.get_raw_command_parameters())
+        rendered = [line.partition(";")[0].strip() for line in override.template.render(context).splitlines()
+                    if not line.lstrip().startswith("#")]
+        if [line for line in rendered if line] != ["BED_MESH_CLEAR", "G90", "G0 Z15 F600", "G28 Z"]:
+            raise error("Artsy Z-only override differs from the reviewed lift and probe sequence")
+
+        motors = {s.get_name(): s for s in kin.get_steppers() if s.get_name() in MOTORS}
+        enables = printer.lookup_object("stepper_enable")
+        expected = xy_report["legs"][-1]["counter_provenance_after"]
+
+        def capture():
+            toolhead.flush_step_generation()
+            if (printer.is_shutdown()
+                    or set(motors) != MOTORS
+                    or not all(enables.lookup_enable(name).is_motor_enabled() for name in motors)
+                    or {name: motor.get_counter_provenance() for name, motor in motors.items()} != expected):
+                raise error("Artsy Z handoff lost XY motor or counter continuity")
+            return {name: motor.get_mcu_position() for name, motor in motors.items()}
+
+        counters = capture()
+        if counters != xy_report["final_release"]["end"]:
+            raise error("Artsy Z handoff no longer starts at the accepted X release")
+        target = [target_x, *start[1:]]
+        toolhead._verified_y_gcode_target = (target, TRAVERSE_SPEED)
+        try:
+            toolhead.manual_move(target, TRAVERSE_SPEED)
+            toolhead.wait_moves()
+        finally:
+            toolhead._verified_y_gcode_target = None
+        parked = capture()
+        distances = {name: motor.get_step_dist() for name, motor in motors.items()}
+        dx, dy = xy_displacement(kin, distances, counters, parked)
+        if (toolhead.get_position() != target or abs(dy) > 1.e-9
+                or abs(dx - (target_x - start[0])) > max(distances.values()) + 1.e-9):
+            raise error("Artsy nozzle park counters differ from the inboard target")
+
+        # Only the owning reactor greenlet may dispatch this fixed nested script.
+        # The outer call supplies Z explicitly. The override's nested G28 reaches
+        # the stock handler, including its configured retract and probe callbacks.
+        logging.info("Artsy Z handoff parked nozzle at X%.6f Y%.6f; starting native Z override",
+                     target_x, start[1])
+        owner = getcurrent()
+        commands = iter(("BED_MESH_CLEAR", "G90", "G0", "G28"))
+        next_command = next(commands)
+
+        def admit(command):
+            nonlocal next_command
+            if getcurrent() is not owner or printer.is_shutdown():
+                return False
+            if command is None or command == "":
+                return True
+            if command != next_command:
+                return False
+            next_command = next(commands, None)
+            return True
+
+        printer._kvh_trial_z_dispatch = admit
+        try:
+            override.cmd_G28(gcmd)
+        finally:
+            printer._kvh_trial_z_dispatch = None
+        toolhead.wait_moves()
+        status = toolhead.get_status(now())
+        if (next_command is not None or capture() != parked or status["homed_axes"] != "xyz"
+                or list(status["position"][:2]) != target[:2]
+                or not math.isfinite(status["position"][2])):
+            raise error("Artsy native Z homing or final XYZ state is unconfirmed")
+        return {"safe_to_rollback": True, "homed_axes": status["homed_axes"],
+                "position": list(status["position"][:3]), "probe_xy": [center_x, center_y],
+                "park_commanded_xy": [dx, dy], "xy_counters_before_z": parked,
+                "xy_counter_provenance": expected}
+
+
 def install(printer, development=False, acceptance_key="", x_acceptance=False):
     capability = printer._artsy_y_observation = object()
     printer._artsy_dev_session = development
@@ -892,6 +1003,7 @@ def install(printer, development=False, acceptance_key="", x_acceptance=False):
     # Only the authenticated supervisor endpoint can supply pending arguments.
     pending_normal_y = None
     x_park = None
+    xy_acceptance = None
 
     def normal_y(gcmd):
         nonlocal pending_normal_y
@@ -1026,7 +1138,7 @@ def install(printer, development=False, acceptance_key="", x_acceptance=False):
     def accept_x(web_request):
         from verified_homing import released_position
 
-        nonlocal x_park
+        nonlocal x_park, xy_acceptance
         if (x_park is None or printer.is_shutdown()
                 or not hmac.compare_digest(web_request.get_str("key"), acceptance_key)):
             raise printer.command_error("X acceptance requires a verified Y corridor park")
@@ -1058,7 +1170,23 @@ def install(printer, development=False, acceptance_key="", x_acceptance=False):
         report["safe_to_rollback"] = bool(report.get("safe_to_rollback") and report["y_retained"])
         if not report["safe_to_rollback"]:
             printer.invoke_shutdown("Artsy X acceptance completion unconfirmed")
+        elif report.get("reference_accepted") and final["homed_axes"] == "xy":
+            xy_acceptance = report
         web_request.send(report)
+
+    def home_z(web_request):
+        nonlocal xy_acceptance
+        if (xy_acceptance is None or printer.is_shutdown()
+                or not hmac.compare_digest(web_request.get_str("key"), acceptance_key)):
+            raise printer.command_error("Z handoff requires a fresh verified XY acceptance")
+        accepted, xy_acceptance = xy_acceptance, None
+        try:
+            result = home_z_after_xy(printer, accepted)
+        except Exception:
+            logging.exception("Artsy native Z handoff failed")
+            printer.invoke_shutdown("Artsy native Z handoff failed")
+            raise
+        web_request.send(result)
 
     def release(web_request):
         nonlocal available, healthy
@@ -1088,6 +1216,7 @@ def install(printer, development=False, acceptance_key="", x_acceptance=False):
             webhooks.register_endpoint(ENDPOINT_X_FIRST, first_x)
             if x_acceptance:
                 webhooks.register_endpoint(ENDPOINT_X_ACCEPT, accept_x)
+                webhooks.register_endpoint(ENDPOINT_Z_HANDOFF, home_z)
             printer.lookup_object("gcode").register_command("KVH_VERIFY_Y", normal_y)
 
 
