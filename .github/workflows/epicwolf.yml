@@ -144,6 +144,12 @@ jobs:
       - name: Native Klippy with file-output MCU
         if: ${{ !matrix.cleanup }}
         run: timeout 60 python -B tests/native/run_host.py klipper-pin "$RUNNER_TEMP/kvh-mcu/klipper.dict"
+      - name: Native disabled and read-only Verified Homing integration
+        if: ${{ !matrix.cleanup }}
+        run: |
+          for mode in disabled preview; do
+            timeout 60 python -B tests/native/run_host.py klipper-pin "$RUNNER_TEMP/kvh-mcu/klipper.dict" --native-kvh "$mode"
+          done
       - name: Native Klippy cleanup regressions
         if: ${{ matrix.cleanup }}
         run: |

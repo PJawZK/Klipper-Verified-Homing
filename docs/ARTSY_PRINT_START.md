@@ -31,3 +31,21 @@ For normal deployment, first prove the cold existing-macro branch and separately
 ## Witnessed cold result
 
 On `4f1f8c8a9368a14771ab6f9d052016d71c95fff3`, the attended session reported `cold_start_pass: true`, saved mesh `default`, and unchanged XYZ at X91.240/Y118.500/Z0.280 mm. The owner observed intended operation. Original Klipper recovered alone, Moonraker reconnected, and the final result was `session-complete`. The next gate is review of the actual slicer preamble, purge and job bounds before authorizing a heated start.
+
+## Cold-start repeatability
+
+Fresh X commanded span was 273.625 mm versus 273.425 mm (+0.200 mm). Fresh Y was 240.8125 mm versus 240.81875 mm (−0.00625 mm). Both passed the existing 1 mm tolerance. The reference spans and tolerance were retained.
+
+## OrcaSlicer compatibility gate
+
+The retained Artsy exports establish the candidate nozzle rail X−34 to X237 and Y0 to Y238.5, the restricted X<−14 region outside Y59–176 and the existing printer macros. An X238 nozzle target in a preset or generated job exceeds the candidate rail by 1 mm. The configured mesh rectangle X15–225 translates to nozzle X−12.26–197.74 for probing with the +27.26 mm BDsensor offset. Ordinary print coordinates are nozzle coordinates. The existing conditional END_PRINT park at X−9/Y218.5 fits the candidate and avoids the restricted region.
+
+The OrcaSlicer archive and a generated job were absent from the workspace attachments, shared library and available Artsy archives. The printable polygon, machine preamble, machine ending, purge path and actual job extrema remain unverified. Review the resolved machine preset, including inheritance, and the exact exported .gcode file intended for the first print. Include filament start/end commands and per-job overrides. Resolve G90/G91, G92 and G-code offsets, macro-expanded moves, swept arc extrema, purge and wipe, skirt/brim/support and end parking. Look for G28 outside START_PRINT and heater commands before the intended gate. The candidate rail limit does not establish a printable polygon.
+
+## Normal-host increment
+
+The standalone `extras/verified_homing.py` extra adds native `verified_homing` object status. A section without `enabled` is disabled and registers no command. `enabled: true` exposes the read-only `VERIFIED_HOMING_STATUS` command for macro or console use and status via the standard `objects/query` interface used by Moonraker. It reads CoreXY rail ranges, endstops, directions and speeds directly. It does not intercept G28, replace homing overrides or require the supervisor, a new socket, a frontend fork or changed Klipper source.
+
+Normal-host motion still needs a reviewed private-reference admission path. The current live pair relies on the attended capability and maintains an inspection fence after accepted coordinates. A native motion entry point must scope the private reference to the calling macro, release ordinary motion after a clean commit, and fail closed for competing print work and unconfirmed cleanup. Reuse the native reference and pair validator while keeping Artsy geometry separate. Normal-host attended integration, heated start and physical printing remain separate gates.
+
+On both public pins, file-output tests exercised default-disabled and enabled modes, native object query, macro G-code dispatch, unchanged position during status reporting and the existing G28 and probing regressions. Real Moonraker connectivity and normal-host verified motion were outside this increment.

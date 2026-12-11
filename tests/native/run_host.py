@@ -4,10 +4,40 @@ import argparse
 from contextlib import ExitStack
 import importlib.util
 import logging
+import shutil
 from pathlib import Path
 import sys
 import tempfile
 from unittest.mock import Mock, patch
+
+
+def check_native_kvh(printer, enabled):
+    gcode = printer.lookup_object("gcode")
+    toolhead = printer.lookup_object("toolhead")
+    webhooks = printer.lookup_object("webhooks")
+    request = Mock()
+    request.get_dict.return_value = {"verified_homing": None}
+    webhooks.get_callback("objects/query")(request)
+    status = request.send.call_args.args[0]["status"]["verified_homing"]
+    assert status["enabled"] is enabled
+    assert status["state"] == ("read_only" if enabled else "disabled")
+    assert ("VERIFIED_HOMING_STATUS" in gcode.gcode_handlers) is enabled
+    assert "VERIFIED_HOME" not in gcode.gcode_handlers
+    if enabled:
+        assert status["axes"] == {
+            "x": {"minimum": -34., "maximum": 249.5, "working_span": 283.5,
+                  "direction": "negative", "endstop": -34., "homing_speed": 75.},
+            "y": {"minimum": 0., "maximum": 238.5, "working_span": 238.5,
+                  "direction": "positive", "endstop": 238.5, "homing_speed": 75.},
+        }
+        start = toolhead.get_position()
+        output = []
+        gcode.register_output_handler(output.append)
+        gcode.run_script_from_command("CHECK_KVH_MACRO")
+        assert any('"state": "read_only"' in line for line in output)
+        assert toolhead.get_position() == start
+    else:
+        assert not status["axes"]
 
 
 def check_host(printer, bdsensor, expect_cleanup, fail_restore):
@@ -304,35 +334,49 @@ def main():
     parser.add_argument("--fail-restore", action="store_true")
     parser.add_argument("--verify", nargs=2, metavar=("AXIS", "SCENARIO"))
     parser.add_argument("--readiness", action="store_true")
+    parser.add_argument("--native-kvh", choices=("disabled", "preview"))
     parser.add_argument("--artsy-start-macros", type=Path, help="trusted private Artsy macro export")
     args = parser.parse_args()
     if args.fail_restore and not args.expect_cleanup:
         parser.error("--fail-restore requires --expect-cleanup")
-    sys.path.insert(0, str(args.klipper.resolve() / "klippy"))
-    import klippy
-
-    read_config = klippy.Printer._read_config
-
-    def read_fixture(printer):
-        read_config(printer)
-        gcode = printer.lookup_object("gcode")
-        if args.verify:
-            from private_reference import check_private_reference
-            axis, scenario = args.verify
-            gcode.register_command("CHECK_NATIVE_HOST",
-                                   lambda command: check_private_reference(printer, axis, scenario, args.readiness))
-        else:
-            gcode.register_command("CHECK_NATIVE_HOST",
-                                   lambda command: check_host(printer, args.bdsensor,
-                                                              args.expect_cleanup, args.fail_restore))
-
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        source = args.klipper.resolve() / "klippy"
+        if args.native_kvh:
+            source = Path(shutil.copytree(source, root / "klippy"))
+            extra = Path(__file__).resolve().parents[2] / "extras" / "verified_homing.py"
+            shutil.copy2(extra, source / "extras")
+        sys.path.insert(0, str(source))
+        import klippy
+
+        read_config = klippy.Printer._read_config
+
+        def read_fixture(printer):
+            read_config(printer)
+            gcode = printer.lookup_object("gcode")
+            if args.verify:
+                from private_reference import check_private_reference
+                axis, scenario = args.verify
+                gcode.register_command("CHECK_NATIVE_HOST",
+                                       lambda command: check_private_reference(printer, axis, scenario, args.readiness))
+            else:
+                def check(command):
+                    if args.native_kvh:
+                        check_native_kvh(printer, args.native_kvh == "preview")
+                    check_host(printer, args.bdsensor, args.expect_cleanup, args.fail_restore)
+
+                gcode.register_command("CHECK_NATIVE_HOST", check)
+
         commands = root / "test.gcode"
         commands.write_text("CHECK_NATIVE_HOST\n")
         (root / "print.gcode").write_text("G4 P0\n")
         config = root / "corexy.cfg"
         config_text = Path(__file__).with_name("corexy.cfg").read_text()
+        if args.native_kvh:
+            config_text += "\n[verified_homing]\n"
+            if args.native_kvh == "preview":
+                config_text += "enabled: true\n"
+                config_text += "\n[gcode_macro CHECK_KVH_MACRO]\ngcode:\n    VERIFIED_HOMING_STATUS\n"
         if args.verify and args.verify[1] == "artsy-accept-command-xy":
             config_text += "\n[gcode_macro TEST_VERIFY_Y]\ngcode:\n    KVH_VERIFY_Y\n"
         if args.verify and args.verify[1] in {"artsy-verify-xy-clear", "artsy-verify-xy-corridor"}:
