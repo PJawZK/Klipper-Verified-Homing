@@ -14,3 +14,5 @@
 - 2026-12-10: Use passive artifacts and existing diagnostics first. Keep stationary fault injection, reconnect and hardware motion separately authorized.
 
 - Adaptive homing keeps parsed working travel, the authorized extension, and the learned trigger span separate. A learned span cannot expand travel. Artsy fixture ceilings remain separate from the generic calculation. A tolerance edit changes evaluation and preserves compatible measured reference data.
+
+- The adaptive menu uses the native configured span plus the owner's selected extension directly. Remove the provisional Artsy adaptive setting and leg caps. Preserve the opposite release debit, finite commanded trajectory, near-limit diagnosis and separate observation-only validation.

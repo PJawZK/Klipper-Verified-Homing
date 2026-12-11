@@ -8,6 +8,8 @@ _Updated 2026-12-10_
 
 ## Context
 
+- At the owner's request, adaptive Y uses the active span and the entered extension directly, without preset extension, tolerance or leg-distance caps. Independent and original paired menu actions retain their prior fixture bounds. The adaptive endpoint guard and observation-only behavior remain.
+
 - The first attended adaptive run accepted a 5 mm extension and 1 mm tolerance and previewed 243.5 mm. The first seek triggered at 119.10 mm, 0.15 mm before its 119.25 mm fixture limit, and the 0.25 mm guard ended the observation without release or reversal. Cleanup was confirmed. Later read-only recovery confirmed original Klippy ready alone and Moonraker connected. No calibration was learned.
 
 - The owner handoff records independent Y+ and Y− observations and a complete automated Y+ / release / Y− session on the bidirectional branch. The commanded span was 240.0125 mm against the 238.5 mm configured span. Both independent Y− triggers were four steps from the limit. The combined first leg was also near its limit. No coordinate acceptance or trusted learning followed.

@@ -33,6 +33,11 @@ class AdaptivePolicyTest(unittest.TestCase):
                 p.learn(240, complete=complete, cleanup_confirmed=cleanup,
                         limit_coincident=suspect, inspected=inspected)
 
+    def test_extension_and_tolerance_have_no_fixed_upper_bound(self):
+        p = model.AdaptiveSpan(-10, 228.5, 50, 250)
+        self.assertEqual(p.ceiling, 288.5)
+        self.assertEqual(p.opposite_budget(4.5), 284.)
+
     def test_limit_guard(self):
         p = model.AdaptiveSpan(0, 238.5, 5, 1)
         self.assertTrue(p.limit_coincident(119.25, 119.2, .25))
@@ -40,7 +45,7 @@ class AdaptivePolicyTest(unittest.TestCase):
         self.assertTrue(p.limit_coincident(119.25, 119, .25))
 
     def test_invalid_configuration(self):
-        for args in [(0, 0, 5, 1), (0, 1, -1, 0), (0, 1, 5, 1),
+        for args in [(0, 0, 5, 1), (0, 1, -1, 0), (0, 1, 5, -1),
                      (0, 1, float("nan"), 0), (0, 1, 1, 0, 3)]:
             with self.assertRaises(model.VerificationError):
                 model.AdaptiveSpan(*args)

@@ -191,7 +191,7 @@ class AdaptiveSpan:
             raise VerificationError("Nonfinite adaptive configuration")
         if not self.low < self.high or self.extension < 0:
             raise VerificationError("Invalid working range or extension")
-        if not isfinite(self.ceiling) or not 0 <= self.tolerance < self.span:
+        if not isfinite(self.ceiling) or self.tolerance < 0:
             raise VerificationError("Invalid search ceiling or tolerance")
         if self.learned is not None and (
                 not isfinite(self.learned) or not 0 < self.learned <= self.ceiling):

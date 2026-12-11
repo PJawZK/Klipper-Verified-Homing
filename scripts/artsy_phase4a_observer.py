@@ -24,8 +24,6 @@ ENDPOINT_NEGATIVE = "kvh/observe_artsy_y_negative"
 ENDPOINT_PAIR = "kvh/observe_artsy_y_pair"
 ENDPOINT_ADAPTIVE = "kvh/observe_artsy_y_adaptive"
 ENDPOINT_ADAPTIVE_CONFIG = "kvh/artsy_adaptive_config"
-# Experimental fixture cap, independent of learned spans. Not a generic default.
-ADAPTIVE_EXTENSION_CAP = 5.
 LIMIT_GUARD = 0.25
 
 
@@ -483,21 +481,13 @@ def adaptive_policy(printer, extension, tolerance, learned=None):
     from verified_homing import AdaptiveSpan
     if not getattr(printer, "_artsy_dev_session", False):
         raise printer.command_error("Adaptive observation requires attended development")
-    if not math.isfinite(extension) or not 0 <= extension <= ADAPTIVE_EXTENSION_CAP:
-        raise printer.command_error("Extension exceeds reviewed experimental cap")
     rail = printer.lookup_object("toolhead").get_kinematics().rails[1]
     lo, hi = rail.get_range()
-    policy = AdaptiveSpan(lo, hi, extension, tolerance, learned)
-    # This branch's physical fixture is qualified only up to the reviewed
-    # pair envelope plus the proposed extension. No learned value raises it.
-    if policy.ceiling > PAIR_BUDGET + ADAPTIVE_EXTENSION_CAP:
-        raise printer.command_error("Active range exceeds experimental fixture cap")
-    return policy
+    return AdaptiveSpan(lo, hi, extension, tolerance, learned)
 
 
 def adaptive_profile(printer, policy):
-    first_budget = min(BUDGET, policy.ceiling)
-    opposite_cap = min(PAIR_BUDGET, policy.ceiling)
+    first_budget = opposite_cap = policy.ceiling
     toolhead, _, rail, _, _, motors, drivers = observation_context(
         printer, 1, first_budget, paired=True, adaptive=policy)
     info = rail.get_homing_info()

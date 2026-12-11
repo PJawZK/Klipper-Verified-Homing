@@ -976,10 +976,10 @@ def save_adaptive_policy(profile, policy, path):
             os.unlink(temporary)
 
 
-def adaptive_observation(api, profile, policy):
+def adaptive_observation(api, profile, policy, *, timeout=40):
     from observer import ENDPOINT_ADAPTIVE
     params = {"extension": profile["extension"], "tolerance": profile["tolerance"], "profile": profile}
-    result = protected_motion_rpc(api, ENDPOINT_ADAPTIVE, params, timeout=40)
+    result = protected_motion_rpc(api, ENDPOINT_ADAPTIVE, params, timeout=timeout)
     print("Physical adaptive Y observation:", json.dumps(result, sort_keys=True), flush=True)
     require(result.get("safe_to_rollback") is True
             and result.get("reference_accepted") is False
@@ -1084,10 +1084,10 @@ def development_session(api, pid, motion_deadline):
             can_release = False
             print("Native XY disable completed. Confirm both motors are free before repositioning by hand. Preserve Z.", flush=True)
         elif choice == "9":
-            from observer import ADAPTIVE_EXTENSION_CAP, ENDPOINT_ADAPTIVE_CONFIG
+            from observer import ENDPOINT_ADAPTIVE_CONFIG
             try:
                 raw = read_session_input(
-                    f"Extension added to active Y span (0–{ADAPTIVE_EXTENSION_CAP:g} mm, blank cancels): ",
+                    "Extension added to active Y span (mm, blank cancels): ",
                     api, pid, motion_deadline).strip()
                 if not raw:
                     continue
@@ -1095,9 +1095,8 @@ def development_session(api, pid, motion_deadline):
                     extension = float(raw)
                 except ValueError:
                     extension = math.nan
-                if not math.isfinite(extension) or not 0 <= extension <= ADAPTIVE_EXTENSION_CAP:
-                    print(f"Enter a finite extension between 0 and {ADAPTIVE_EXTENSION_CAP:g} mm. "
-                          "The upper bound is for this Artsy fixture.")
+                if not math.isfinite(extension) or extension < 0:
+                    print("Enter a finite, nonnegative extension in mm.")
                     continue
                 raw = read_session_input("Span comparison tolerance in mm (blank cancels): ",
                                          api, pid, motion_deadline).strip()
@@ -1128,9 +1127,9 @@ def development_session(api, pid, motion_deadline):
                 print("Configure adaptive Y with option 9 first.")
                 continue
             print("Confirm both intended contacts, fixed X/Z clearance, and missed-trigger containment.")
-            print(f"Active envelope {adaptive_policy.ceiling:g} mm; first seek capped at "
-                  f"{adaptive_profile['first_budget']:g} mm, opposite seek capped at "
-                  f"{adaptive_profile['opposite_cap']:g} mm after release debit.")
+            print(f"Active span {adaptive_policy.span:g} mm + extension {adaptive_policy.extension:g} mm "
+                  f"= {adaptive_policy.ceiling:g} mm maximum first seek.")
+            print("The opposite allowance subtracts net inward displacement and rounds down to a motor step.")
             print("Do not touch the toolhead during movement.")
             if read_session_input("1 Execute adaptive observation / anything else cancels: ",
                                   api, pid, motion_deadline).strip() != "1":
@@ -1138,7 +1137,14 @@ def development_session(api, pid, motion_deadline):
             check_session_candidate(api, pid)
             require(time.monotonic() < motion_deadline, "Development motion window expired")
             settled_snapshot(api, True)
-            latest = adaptive_observation(api, adaptive_profile, adaptive_policy)
+            # Retain the transport allowance and add the worst-case cruise
+            # time for both legs before checking the existing session deadline.
+            speed = adaptive_profile["mechanical_profile"]["speed"]
+            timeout = 40 + 2 * (adaptive_policy.ceiling / speed)
+            if time.monotonic() + timeout >= motion_deadline:
+                print("Adaptive observation needs more time than remains in this attended session.")
+                continue
+            latest = adaptive_observation(api, adaptive_profile, adaptive_policy, timeout=timeout)
             can_release = True
             if latest["validation"] in {"fault", "suspect_trigger"}:
                 print("Untrusted observation: inspect before any further movement; ending session.")

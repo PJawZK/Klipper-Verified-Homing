@@ -569,11 +569,11 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 side_effect=lambda name, value, deadline, mask=0:
                 "readback_verified" if mask else "write_acknowledged"))
         if scenario == "artsy-adaptive-session":
-            policy = observer.adaptive_policy(printer, 5., 1.)
+            policy = observer.adaptive_policy(printer, 12.5, 1.)
             profile = observer.adaptive_profile(printer, policy)
-            assert profile["ceiling"] == 243.5
+            assert profile["ceiling"] == 251.
             first_budget, second_budget = profile["first_budget"], profile["opposite_cap"]
-            assert (first_budget, second_budget) == (119.25, 238.5)
+            assert (first_budget, second_budget) == (251., 251.)
             native_drip = toolhead.drip_move
 
             def make_observation(first_shortfall, second_shortfall, *, miss_second=False):
@@ -607,8 +607,8 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             report = make_observation(10., 4.)
             assert report["outcome"] == "pair_observed" and report["limit_coincident"] is False
             assert report["inward_from_first_trigger"] == 5.
-            assert report["calculated_opposite_allowance"] == 238.5
-            assert report["commanded_span"] == 239.5
+            assert report["calculated_opposite_allowance"] == 246.
+            assert report["commanded_span"] == 247.
             assert report["commanded_halt_span"] <= policy.ceiling
             suspect = make_observation(.05, 0.)
             assert suspect["outcome"] == "suspect_trigger" and len(suspect["legs"]) == 1
