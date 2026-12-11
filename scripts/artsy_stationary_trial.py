@@ -380,7 +380,7 @@ class TelemetryPending(TrialError):
     pass
 
 
-def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False):
+def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False, after_adaptive_run=False):
     keys = {name: ["mcu_version", "mcu_build_versions", "mcu_constants", "last_stats"]
             for name in MCUS}
     keys.update({name: ["run_current", "hold_current"] for name in DRIVERS})
@@ -421,10 +421,11 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
     idle_state = field("idle_timeout", "state")
     sd_active = field("virtual_sdcard", "is_active")
     idle_print_state = known(print_state, {"standby", "complete", "cancelled", "error"}) != "UNAVAILABLE"
-    rollback_idle_pending = (fresh_rollback and api == ORIG_SOCK and not candidate
-                             and idle_print_state and sd_active is False and idle_state == "Printing")
+    waiting_for_ready = ((fresh_rollback and api == ORIG_SOCK and not candidate)
+                         or (after_adaptive_run and api != ORIG_SOCK and candidate))
+    idle_pending = waiting_for_ready and idle_print_state and sd_active is False and idle_state == "Printing"
     if (not idle_print_state or sd_active is not False
-            or (known(idle_state, {"Ready", "Idle"}) == "UNAVAILABLE" and not rollback_idle_pending)):
+            or (known(idle_state, {"Ready", "Idle"}) == "UNAVAILABLE" and not idle_pending)):
         issues.append(f"Printer idle state is not confirmed (print_stats={print_state!r}, "
                       f"idle_timeout={idle_state!r}, virtual_sd_active={sd_active!r})")
     if candidate:
@@ -468,19 +469,22 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
         raise TrialError("Stationary status checks failed")
     if hbb_pending:
         raise TelemetryPending("Fresh host HBB states still match the initialization default")
-    if rollback_idle_pending:
-        raise TelemetryPending("Fresh original: standby print state and inactive SD, waiting for idle_timeout")
+    if idle_pending:
+        stage = "After adaptive run" if after_adaptive_run else "Fresh original"
+        raise TelemetryPending(f"{stage}: no active print, waiting for idle_timeout to settle")
     if pending:
         raise TelemetryPending("MCU statistics still pending: " + ", ".join(pending))
     return result
 
 
-def settled_snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False):
+def settled_snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False, after_adaptive_run=False):
     # Klippy may report ready before the first periodic MCU stats callback.
     # Retry absent stats or a socket timeout; a reported unsafe status stops immediately.
     deadline = time.monotonic() + 4
     while True:
         try:
+            if after_adaptive_run:
+                return snapshot(api, candidate, historical_ebb, after_adaptive_run=True)
             if fresh_rollback or fresh_observer or historical_primary:
                 return snapshot(api, candidate, historical_ebb, fresh_rollback=fresh_rollback,
                                 fresh_observer=fresh_observer, historical_primary=historical_primary)
@@ -1044,7 +1048,11 @@ def adaptive_checks(api, pid, profile, policy, count, timeout, deadline):
     first = None
     for run in range(1, count + 1):
         check_session_candidate(api, pid)
-        settled_snapshot(api, True)
+        if run == 1:
+            settled_snapshot(api, True)
+        else:
+            settled_snapshot(api, True, after_adaptive_run=True)
+            check_session_candidate(api, pid)
         require(time.monotonic() + timeout < deadline,
                 "Adaptive check exceeds remaining session time")
         print(f"Adaptive bidirectional run {run}/{count}.", flush=True)

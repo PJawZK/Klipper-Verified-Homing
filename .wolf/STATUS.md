@@ -7,6 +7,7 @@ _Updated 2026-12-11_
 - After review, validate the automatic two-run check in a separately authorized attended session. Check uninterrupted restart from the inward release and comparison with the saved reference. Y stays untrusted.
 
 ## Context
+- Auto passed the attended check. The first double-check run completed, then the supervisor stopped before run two while the idle timer was still in Printing. Original Klippy and Moonraker recovered. The fix requires Ready or Idle before run two within the existing telemetry window.
 
 - The attended reference-learning session completed four adaptive pairs, including each final 5 mm inward release. Commanded spans were 240.8125–240.8250 mm. Two operator-confirmed samples produced a 240.818750 mm comparison reference. A fresh run was consistent and rollback confirmed original Klippy ready alone and Moonraker connected.
 

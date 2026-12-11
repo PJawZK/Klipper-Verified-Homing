@@ -619,6 +619,22 @@ class StatusGatesTest(unittest.TestCase):
             trial.settled_snapshot(trial.ORIG_SOCK, fresh_rollback=True)
         pause.assert_called_once_with(0.5)
 
+    def test_adaptive_repeat_waits_for_motion_timer_and_still_requires_ready(self):
+        busy = json.loads(json.dumps(self.status))
+        busy["idle_timeout"]["state"] = "Printing"
+        with (patch.object(trial, "rpc", side_effect=[{"status": busy}, {"status": self.status}]),
+              patch.object(trial.time, "sleep") as pause):
+            trial.settled_snapshot(trial.NEW_SOCK, True, after_adaptive_run=True)
+        pause.assert_called_once_with(0.5)
+        with (patch.object(trial, "rpc", return_value={"status": busy}),
+              patch.object(trial.time, "monotonic", side_effect=[0, 4]),
+              self.assertRaises(trial.TelemetryPending)):
+            trial.settled_snapshot(trial.NEW_SOCK, True, after_adaptive_run=True)
+        busy["virtual_sdcard"]["is_active"] = True
+        with (patch.object(trial, "rpc", return_value={"status": busy}),
+              self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed")):
+            trial.snapshot(trial.NEW_SOCK, True, after_adaptive_run=True)
+
     def test_primary_baseline_is_original_development_only(self):
         self.status["mcu"]["last_stats"]["bytes_invalid"] = 25
         with patch.object(trial, "rpc", return_value={"status": self.status}):
