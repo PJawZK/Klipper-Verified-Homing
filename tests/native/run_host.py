@@ -40,6 +40,108 @@ def check_native_kvh(printer, enabled):
         assert not status["axes"]
 
 
+def check_native_verified_command(printer):
+    # The fixture has received its only input. Avoid debug-file EOF while
+    # native motor-enable and transport completions yield to the reactor.
+    gcode_io = printer.lookup_object("gcode_io")
+    printer.get_reactor().unregister_fd(gcode_io.fd_handle)
+    toolhead = printer.lookup_object("toolhead")
+    gcode = printer.lookup_object("gcode")
+    gcode.is_fileinput = False
+    extra = printer.lookup_object("verified_homing")
+    sd = printer.lookup_object("virtual_sdcard")
+    now = printer.get_reactor().monotonic
+    gcode.run_script_from_command("G28 X Y\nG1 X100 Y100 F600")
+    drivers = [printer.lookup_object("tmc2209 stepper_" + axis) for axis in "xy"]
+
+    def current():
+        return [(status["run_current"], status["hold_current"])
+                for status in (driver.get_status() for driver in drivers)]
+
+    with ExitStack() as stack:
+        # File output has no register replies. Model acknowledgements and readback
+        # while exercising the actual phase, capture, publication and cleanup code.
+        for driver in drivers:
+            stack.enter_context(patch.object(
+                driver.mcu_tmc, "read_homing_register",
+                side_effect=lambda name, deadline, d=driver: d.fields.registers[name]))
+            stack.enter_context(patch.object(
+                driver.mcu_tmc, "write_homing_register",
+                side_effect=lambda name, value, deadline, mask=0:
+                "readback_verified" if mask else "write_acknowledged"))
+        original_current = current()
+        start = toolhead.get_position()
+        expect_error(printer, "physical clearance",
+                     lambda: gcode.run_script_from_command("VERIFIED_HOME AXES=Y"))
+        expect_error(printer, "once",
+                     lambda: gcode.run_script_from_command("VERIFIED_HOME AXES=YY CLEARANCE=1"))
+        with patch.object(sd, "current_file", object()):
+            expect_error(printer, "idle virtual SD",
+                         lambda: gcode.run_script_from_command("VERIFIED_HOME AXES=Y CLEARANCE=1"))
+        assert toolhead.get_position() == start
+        assert not extra.admits_reference(object(), 1)
+        native_drip = toolhead.drip_move
+        captured = []
+        reject = False
+
+        def drip(target, *args, **kwargs):
+            from greenlet import greenlet
+
+            assert all(run < 0.75 for run, _ in current())
+            ref = kwargs["homing_ref"]
+            axis = ref.axis
+            if not ref.released:
+                def concurrent():
+                    assert not extra.admits_reference(extra._active[1], axis)
+                    expect_error(printer, "blocks motion", lambda: toolhead.move(start, 5.))
+                    toolhead.check_homing_command("M112")
+                greenlet(concurrent).switch()
+            assert "xy"[axis] not in toolhead.get_status(now())["homed_axes"]
+            direction = 1 if target[axis] > toolhead.get_position(homing_ref=ref)[axis] else -1
+            span = extra.calibration["xy"[axis]][0]
+            distance = span - 5. - (4. if reject else 0.) if ref.released else 90.
+            recorded = toolhead.get_position(homing_ref=ref)
+            recorded[axis] += direction * distance
+            captured.append(("xy"[axis], direction))
+            return native_drip(recorded, *args, **kwargs)
+
+        with patch.object(gcode, "is_fileinput", False), patch.object(toolhead, "drip_move", side_effect=drip):
+            gcode.run_script_from_command("CHECK_KVH_MOTION_MACRO")
+            expected = []
+            for axis in "yx":
+                rail = toolhead.get_kinematics().rails["xy".index(axis)]
+                direction = 1 if rail.get_homing_info().positive_dir else -1
+                expected.extend([(axis, direction), (axis, -direction)])
+            assert captured == expected
+            assert toolhead.get_status(now())["homed_axes"] == "xy"
+            assert extra.get_status(now())["last"]["result"] == "accepted"
+            assert toolhead._homing_reference is None
+            assert current() == original_current
+            gcode.run_script_from_command("G1 X100 Y100 F600")
+            assert toolhead.get_position()[:2] == [100., 100.]
+        gcode.run_script_from_command("G28 Z\nG1 Z10 F240\nPROBE")
+        assert toolhead.get_status(now())["homed_axes"] == "xyz"
+        reject = True
+        with patch.object(gcode, "is_fileinput", False), patch.object(toolhead, "drip_move", side_effect=drip):
+            expect_error(printer, "does not match", lambda: gcode.run_script_from_command(
+                "VERIFIED_HOME AXES=Y CLEARANCE=1"))
+            assert toolhead.get_status(now())["homed_axes"] == "xz"
+            assert extra.get_status(now())["last"]["result"] == "failed"
+            assert not printer.is_shutdown()
+            expect_error(printer, "blocks motion", lambda: gcode.run_script_from_command("G1 Y100"))
+            expect_error(printer, "Retry the failed axis", lambda: gcode.run_script_from_command(
+                "VERIFIED_HOME AXES=X CLEARANCE=1"))
+            assert current() == original_current
+            reject = False
+            gcode.run_script_from_command("VERIFIED_HOME AXES=Y CLEARANCE=1")
+            assert toolhead.get_status(now())["homed_axes"] == "xyz"
+            gcode.run_script_from_command("G1 X100 Y100 F600")
+        gcode.run_script_from_command("M112")
+        assert printer.is_shutdown()
+        logging.info("KVH_NATIVE_PASS")
+        printer.request_exit("exit")
+
+
 def check_host(printer, bdsensor, expect_cleanup, fail_restore):
     from extras.homing import HomingMove
     from extras.tmc import TMCVirtualPinHelper
@@ -334,9 +436,10 @@ def main():
     parser.add_argument("--fail-restore", action="store_true")
     parser.add_argument("--verify", nargs=2, metavar=("AXIS", "SCENARIO"))
     parser.add_argument("--readiness", action="store_true")
-    parser.add_argument("--native-kvh", choices=("disabled", "preview"))
+    parser.add_argument("--native-kvh", choices=("disabled", "preview", "motion", "motion-safe-z", "motion-override", "motion-reverse"))
     parser.add_argument("--artsy-start-macros", type=Path, help="trusted private Artsy macro export")
     args = parser.parse_args()
+    native_motion = (args.native_kvh or "").startswith("motion")
     if args.fail_restore and not args.expect_cleanup:
         parser.error("--fail-restore requires --expect-cleanup")
     with tempfile.TemporaryDirectory() as directory:
@@ -346,6 +449,10 @@ def main():
             source = Path(shutil.copytree(source, root / "klippy"))
             extra = Path(__file__).resolve().parents[2] / "extras" / "verified_homing.py"
             shutil.copy2(extra, source / "extras")
+            if native_motion:
+                repo = extra.parents[1]
+                shutil.copy2(repo / "scripts/artsy_phase4a_observer.py", source / "kvh_pair_engine.py")
+                shutil.copy2(repo / "offline/verified_homing.py", source)
         sys.path.insert(0, str(source))
         import klippy
 
@@ -361,6 +468,8 @@ def main():
                                        lambda command: check_private_reference(printer, axis, scenario, args.readiness))
             else:
                 def check(command):
+                    if native_motion:
+                        return check_native_verified_command(printer)
                     if args.native_kvh:
                         check_native_kvh(printer, args.native_kvh == "preview")
                     check_host(printer, args.bdsensor, args.expect_cleanup, args.fail_restore)
@@ -377,6 +486,32 @@ def main():
             if args.native_kvh == "preview":
                 config_text += "enabled: true\n"
                 config_text += "\n[gcode_macro CHECK_KVH_MACRO]\ngcode:\n    VERIFIED_HOMING_STATUS\n"
+            if native_motion:
+                config_text += """enabled: true
+homing_current: 0.7
+x_reference: 288
+x_extension: 15
+x_tolerance: 1
+y_reference: 241
+y_extension: 15
+y_tolerance: 1
+
+[gcode_macro CHECK_KVH_MOTION_MACRO]
+gcode:
+    VERIFIED_HOME AXES=YX CLEARANCE=1
+"""
+            if args.native_kvh == "motion-reverse":
+                config_text = config_text.replace("position_endstop: -34", "position_endstop: 249.5")
+                config_text = config_text.replace("position_endstop: 238.5", "position_endstop: 0")
+            if args.native_kvh == "motion-safe-z":
+                config_text += "\n[safe_z_home]\nhome_xy_position: 100,100\n"
+            elif args.native_kvh == "motion-override":
+                config_text += """
+[homing_override]
+axes: xyz
+gcode:
+    G28 {rawparams}
+"""
         if args.verify and args.verify[1] == "artsy-accept-command-xy":
             config_text += "\n[gcode_macro TEST_VERIFY_Y]\ngcode:\n    KVH_VERIFY_Y\n"
         if args.verify and args.verify[1] in {"artsy-verify-xy-clear", "artsy-verify-xy-corridor"}:

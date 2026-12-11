@@ -1,0 +1,48 @@
+--- a/klippy/toolhead.py
++++ b/klippy/toolhead.py
+@@ -521,8 +521,18 @@
+         if (self._homing_reference_rejected
+                 and command in ("STATUS", "RESTART", "FIRMWARE_RESTART")):
+             return
++        native_extra = self.printer.lookup_object("verified_homing", None)
++        if native_extra is not None and native_extra.motion_configured:
++            if command == "VERIFIED_HOMING_STATUS":
++                return
++            if (command == "VERIFIED_HOME" and self._homing_reference is None
++                    and self._homing_reference_rejected):
++                return
+         self.check_homing_reference()
+ 
++    def supports_native_verified_homing(self):
++        return True
++
+     def begin_homing_reference(self, axis, limits, *, observation=None,
+                                observation_direction=None, observation_pair=False,
+                                verification=None, verification_direction=None):
+@@ -552,6 +562,12 @@
+             and verification is getattr(self.printer, "_artsy_y_verification", None)
+             and observation is None and not observation_pair
+             and observation_direction is None)
++        native_extra = self.printer.lookup_object("verified_homing", None)
++        native_pair = (native_extra is not None and verification is not None
++                       and observation is None and not observation_pair
++                       and observation_direction is None
++                       and native_extra.admits_reference(verification, axis))
++        verification_pair = verification_pair or native_pair
+         if verification is not None and not verification_pair:
+             raise self.printer.command_error("Y verification requires the authorized candidate")
+         if verification_direction is not None and (
+--- a/klippy/extras/tmc.py
++++ b/klippy/extras/tmc.py
+@@ -399,8 +399,10 @@
+         else:
+             cb = (lambda ev: self._do_disable(print_time))
+         completion = self.printer.get_reactor().register_callback(cb)
++        native_extra = self.printer.lookup_object("verified_homing", None)
+         if (getattr(self.printer, "_artsy_y_observation", None) is not None
+-                or getattr(self.printer, "_artsy_y_verification", None) is not None):
++                or getattr(self.printer, "_artsy_y_verification", None) is not None
++                or (native_extra is not None and native_extra.motion_configured)):
+             self._artsy_enable_completion = completion
+     def _handle_connect(self):
+         # Check if using step on both edges optimization

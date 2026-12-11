@@ -37,7 +37,7 @@ ARTSY_X_CLEAR = -14.
 ARTSY_Y_PARK = 118.5
 
 
-def prepare_current(driver, move, report):
+def prepare_current(driver, move, report, requested=CURRENT):
     # Reuse the native TMC2209 current calculation, preserving requested hold.
     helper = driver.get_status.__self__.current_helper
     uart = driver.mcu_tmc
@@ -48,7 +48,7 @@ def prepare_current(driver, move, report):
     if chop is None or fields.get_field("vsense", chop) != fields.get_field("vsense"):
         raise ValueError("TMC2209 VSENSE does not match the host state")
     hold_run = fields.registers["IHOLD_IRUN"]  # TMC2209 write-only shadow.
-    vsense, irun, ihold = helper._calc_current(CURRENT, helper.req_hold_current)
+    vsense, irun, ihold = helper._calc_current(requested, helper.req_hold_current)
     mask = fields.all_fields["CHOPCONF"]["vsense"]
     prepared = {
         "CHOPCONF": fields.set_field("vsense", vsense, chop),
@@ -115,35 +115,48 @@ def _is_live_host(toolhead):
     return not toolhead.mcu.is_fileoutput()
 
 
-def observation_context(printer, direction, budget, paired=False, *, adaptive=None, fixture=False, axis=1):
+def observation_context(printer, direction, budget, paired=False, *, adaptive=None, fixture=False, axis=1, native=False):
     from extras.tmc2209 import TMC2209
     from mcu import MCU_endstop
 
     if (type(direction) is not int or direction not in (-1, 1)
             or ((direction < 0 or paired)
-                and not getattr(printer, "_artsy_dev_session", False))):
+                and not (native or getattr(printer, "_artsy_dev_session", False)))):
         raise printer.command_error("Unsupported Artsy observation direction or mode")
     toolhead = printer.lookup_object("toolhead")
-    if fixture and (not toolhead.mcu.is_fileoutput() or printer.get_start_args().get("apiserver")):
+    if fixture and not native and (not toolhead.mcu.is_fileoutput() or printer.get_start_args().get("apiserver")):
         raise printer.command_error("Y verification requires isolated file output")
     kin = toolhead.get_kinematics()
-    if (kin.__class__.__module__ != "kinematics.corexy" or (not fixture and not _is_live_host(toolhead))
+    if (kin.__class__.__module__ != "kinematics.corexy" or (not native and not fixture and not _is_live_host(toolhead))
             or printer.get_state_message()[1] != "ready"
-            or not 0 < toolhead.max_accel <= 50000):
+            or not 0 < toolhead.max_accel
+            or (not native and toolhead.max_accel > 50000)):
         raise printer.command_error("Unexpected Artsy motion settings")
     rail = kin.rails[axis]
     info = rail.get_homing_info()
     endstops = rail.get_endstops()
     lo, hi = rail.get_range()
     speed = info.speed if adaptive is not None else SPEED
-    if (info.positive_dir != (axis == 1) or not math.isfinite(speed) or not 0 < speed <= SPEED
+    if ((not native and (info.positive_dir != (axis == 1) or speed > SPEED))
+            or not math.isfinite(speed) or not 0 < speed
             or toolhead.max_velocity < speed or info.retract_dist != 0
-            or info.position_endstop != (hi if axis == 1 else lo)
+            or info.position_endstop != (hi if info.positive_dir else lo)
             or (adaptive is None and (info.speed != SPEED or (lo, hi) != (0., 238.5)))
             or (adaptive is not None and (lo, hi) != (adaptive.low, adaptive.high))
             or len(endstops) != 1 or not isinstance(endstops[0][0], MCU_endstop)):
         raise printer.command_error("Unexpected Artsy axis endstop settings")
     endstop, name = endstops[0]
+    if native:
+        settings = printer.lookup_object("configfile").get_status(
+            printer.get_reactor().monotonic())["settings"]
+        pin = settings["stepper_" + "xy"[axis]]["endstop_pin"]
+        parsed = printer.lookup_object("pins").parse_pin(pin)
+        from extras.tmc import TMCVirtualPinHelper
+        virtual = parsed["chip"]
+        if (not isinstance(virtual, TMCVirtualPinHelper)
+                or parsed["pin"] != "virtual_endstop" or virtual.mcu_endstop is not endstop
+                or not virtual.bounded_uart):
+            raise printer.command_error("Verified homing requires a bounded TMC virtual endstop")
     motors = {s.get_name(): s for s in endstop.get_steppers()}
     if (set(motors) != MOTORS or endstop.get_mcu() is not toolhead.mcu
             or any(s.get_mcu() is not toolhead.mcu for s in motors.values())):
@@ -172,7 +185,8 @@ def _assert_pair_start(printer, toolhead, ref, motors, expected_start, expected_
 
 
 def observe(printer, capability, report, budget=BUDGET, *, ref=None,
-            expected_start=None, expected_provenance=None, adaptive=None, axis=1):
+            expected_start=None, expected_provenance=None, adaptive=None, axis=1, native=False,
+            native_current=None):
     from extras.homing import HomingMove
     from mcu import MCU_trsync
     from verified_homing import xy_displacement
@@ -184,7 +198,7 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
     other = 1 - axis
     first_direction = getattr(ref, "observation_direction", None)
     if type(first_direction) is not int:
-        first_direction = 1 if axis == 1 else -1
+        first_direction = (1 if ref.rail.get_homing_info().positive_dir else -1) if native else (1 if axis == 1 else -1)
     opposite_leg = not own_reference and direction != first_direction
     report["safe_to_rollback"] = own_reference  # Admission below is read-only.
     report["leg_confirmed"] = False
@@ -192,7 +206,7 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
     toolhead, kin, rail, endstop, name, motors, drivers = observation_context(
         printer, direction, budget, paired=not own_reference,
         fixture=getattr(ref, "verification_pair", False)
-        and printer.lookup_object("toolhead").mcu.is_fileoutput(), **kwargs,
+        and printer.lookup_object("toolhead").mcu.is_fileoutput(), **({"native": True} if native else {}), **kwargs,
         **({"axis": axis} if axis == 0 else {}))
     speed = SPEED if adaptive is None else rail.get_homing_info().speed
     if adaptive is not None:
@@ -240,7 +254,13 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
         report["current_applied"] = {}
         try:
             for motor, driver in drivers.items():
-                report["current_applied"][motor] = prepare_current(driver, move, report["uart"])
+                if native and native_current is None:
+                    report["current_applied"][motor] = report["current_before"][motor]
+                elif native:
+                    report["current_applied"][motor] = prepare_current(
+                        driver, move, report["uart"], native_current)
+                else:
+                    report["current_applied"][motor] = prepare_current(driver, move, report["uart"])
             if expected_start is not None:
                 # Do not arm a continuation after a counter/enable change
                 # during driver preparation. Cleanup still restores current.
@@ -365,8 +385,9 @@ def _release_pair(printer, ref, leg, motors, kin, distances):
 
 
 def observe_pair(printer, capability, report, first_budget, second_budget, *, adaptive=None,
-                 verification=None, previous=None, publish=False, axis=1, park=None, first_direction=None):
-    """Observe both endpoints, with optional isolated fixture verification."""
+                 verification=None, previous=None, publish=False, axis=1, park=None, first_direction=None,
+                 native=False, native_current=None):
+    """Observe both endpoints, with optional verified publication."""
     from mcu import MCU_trsync
     from verified_homing import released_position, xy_displacement
 
@@ -376,14 +397,20 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
                     and capability is getattr(printer, "_artsy_x_observation", None))
         live_acceptance = (verification is not None and park is not None and publish
                            and getattr(printer, "_kvh_x_acceptance_active", False))
-        if not (isolated or attended or live_acceptance) or (not isolated and first_direction is not None):
+        if not (native or isolated or attended or live_acceptance) or (not isolated and first_direction is not None):
             raise printer.command_error("Experimental X requires an admitted observation-only scope")
     elif axis != 1:
         raise printer.command_error("Unsupported observation axis")
-    direction = (1 if axis == 1 else -1) if first_direction is None else first_direction
+    if native:
+        rail = printer.lookup_object("toolhead").get_kinematics().rails[axis]
+        direction = 1 if rail.get_homing_info().positive_dir else -1
+    else:
+        direction = (1 if axis == 1 else -1) if first_direction is None else first_direction
     other = 1 - axis
     report["safe_to_rollback"] = True
     kwargs = {} if adaptive is None else {"adaptive": adaptive}
+    if native:
+        kwargs["native"] = True
     fixture = verification is not None and printer.lookup_object("toolhead").mcu.is_fileoutput()
     toolhead, kin, rail, _, _, motors, _ = observation_context(
         printer, direction, first_budget, paired=True, fixture=fixture,
@@ -414,7 +441,8 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
                 "expected_start": previous["final_release"]["end"],
                 "expected_provenance": previous["legs"][-1]["counter_provenance_after"],
             }
-        observe(printer, capability, first, first_budget, ref=ref, **continuity, **kwargs)
+        driver_args = {"native_current": native_current} if native else {}
+        observe(printer, capability, first, first_budget, ref=ref, **continuity, **kwargs, **driver_args)
         if continuity and (first["start"] != continuity["expected_start"]
                                      or first["counter_provenance_after"] != continuity["expected_provenance"]):
             raise printer.command_error("Counter continuity lost at the start of the first seek")
@@ -448,7 +476,7 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
         observe(printer, capability, second, second_budget, ref=ref,
                 expected_start=release["end"],
                 expected_provenance=first["counter_provenance_after"],
-                **kwargs)
+                **kwargs, **driver_args)
         if (not second["leg_confirmed"] or not second.get("pair_start_verified")
                 or second["start"] != release["end"]
                 or second["counter_provenance_before"] != first["counter_provenance_after"]
@@ -503,7 +531,7 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
                 info = rail.get_homing_info()
                 position = released_position(
                     adaptive, info.position_endstop, 1 if info.positive_dir else -1,
-                    second["direction"], measured, from_trigger[axis], require_working_fit=axis == 0)
+                    second["direction"], measured, from_trigger[axis], require_working_fit=native or axis == 0)
                 toolhead.finish_homing_reference(ref, position)
                 report.update(reference_accepted=True, **{f"accepted_{'xy'[axis]}": position})
     finally:

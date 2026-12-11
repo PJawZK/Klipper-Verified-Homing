@@ -40,3 +40,5 @@
 - Follow a fresh accepted Artsy XY cycle with a separately selected inboard park and the existing Z-only homing override. Derive nozzle X from the configured mesh reference and probe offset, preserve the XY motor continuity checks, and end with XYZ readback and original-host rollback.
 
 - Preserve existing Klipper sequencing, homing direction, G28 and macro composition. The next Artsy checkpoint runs the exact installed already-homed START_PRINT branch under the candidate fence, with heat and motion excluded during the branch.
+
+- Develop Verified Homing for the normal Klipper host and existing Moonraker socket. Preserve the supervisor as a pinned diagnostic fixture and leave printing and heating to native Klipper.
