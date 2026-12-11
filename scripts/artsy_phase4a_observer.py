@@ -28,6 +28,7 @@ ENDPOINT_ADAPTIVE = "kvh/observe_artsy_y_adaptive"
 ENDPOINT_VERIFY_Y = "kvh/verify_artsy_y"
 ENDPOINT_X_ACCEPT = "kvh/accept_artsy_x"
 ENDPOINT_Z_HANDOFF = "kvh/home_artsy_z"
+ENDPOINT_COLD_START = "kvh/check_artsy_cold_start"
 ENDPOINT_X_FIRST = "kvh/observe_artsy_x_first"
 ENDPOINT_ADAPTIVE_CONFIG = "kvh/artsy_adaptive_config"
 LIMIT_GUARD = 0.25
@@ -900,6 +901,69 @@ def home_z_after_xy(printer, xy_report):
                 "xy_counter_provenance": expected}
 
 
+def check_cold_start(printer, xyz):
+    """Run only the reviewed already-homed branch of the installed START_PRINT."""
+    from greenlet import getcurrent
+
+    toolhead = printer.lookup_object("toolhead")
+    gcode = printer.lookup_object("gcode")
+    macro = printer.lookup_object("gcode_macro START_PRINT")
+    mesh = printer.lookup_object("bed_mesh")
+    sd = printer.lookup_object("virtual_sdcard")
+    now = printer.get_reactor().monotonic
+    error = printer.command_error
+
+    with gcode.get_mutex():
+        start = toolhead.get_position()
+        if (printer.is_shutdown() or sd.is_active()
+                or toolhead.get_status(now())["homed_axes"] != "xyz" or start[:3] != xyz
+                or mesh.get_mesh() is not None
+                or "default" not in mesh.get_status(now())["profiles"]):
+            raise error("Cold START_PRINT requires the fresh XYZ handoff and a saved default mesh")
+        # Keep template rendering side effects limited to informational messages.
+        context = macro.template.create_template_context()
+        for name in ("action_emergency_stop", "action_call_remote_method"):
+            context.pop(name, None)
+        context.update(params={}, rawparams="")
+        if macro.variables:
+            raise error("START_PRINT has unexpected macro variables")
+        rendered = macro.template.render(context)
+        commands = ("CLEAR_PAUSE", 'BED_MESH_PROFILE LOAD="default"')
+        if tuple(line.partition(";")[0].strip() for line in rendered.splitlines()
+                 if line.partition(";")[0].strip()) != commands:
+            raise error("START_PRINT rendered outside the reviewed cold branch")
+
+        owner = getcurrent()
+        pending = iter(("CLEAR_PAUSE", "BED_MESH_PROFILE"))
+        next_command = next(pending)
+
+        def admit(command):
+            nonlocal next_command
+            if getcurrent() is not owner or printer.is_shutdown():
+                return False
+            if command == "":
+                return True
+            if command is None or command != next_command:
+                return False
+            next_command = next(pending, None)
+            return True
+
+        # The existing narrow dispatch hook admits just these two native commands.
+        # Internal motion remains fenced (admit(None) is always false here).
+        printer._kvh_trial_z_dispatch = admit
+        try:
+            gcode.run_script_from_command("\n".join(commands))
+        finally:
+            printer._kvh_trial_z_dispatch = None
+
+        if (next_command is not None or printer.is_shutdown() or sd.is_active()
+                or toolhead.get_status(now())["homed_axes"] != "xyz"
+                or toolhead.get_position() != start or mesh.get_status(now())["profile_name"] != "default"
+                or printer.lookup_object("pause_resume").get_status(now())["is_paused"]):
+            raise error("Cold START_PRINT did not preserve XYZ and load the default mesh")
+        return {"homed_axes": "xyz", "position": start[:3], "mesh": "default", "cold_start_pass": True}
+
+
 def install(printer, development=False, acceptance_key="", x_acceptance=False):
     capability = printer._artsy_y_observation = object()
     printer._artsy_dev_session = development
@@ -1004,6 +1068,7 @@ def install(printer, development=False, acceptance_key="", x_acceptance=False):
     pending_normal_y = None
     x_park = None
     xy_acceptance = None
+    xyz_acceptance = None
 
     def normal_y(gcmd):
         nonlocal pending_normal_y
@@ -1175,7 +1240,7 @@ def install(printer, development=False, acceptance_key="", x_acceptance=False):
         web_request.send(report)
 
     def home_z(web_request):
-        nonlocal xy_acceptance
+        nonlocal xy_acceptance, xyz_acceptance
         if (xy_acceptance is None or printer.is_shutdown()
                 or not hmac.compare_digest(web_request.get_str("key"), acceptance_key)):
             raise printer.command_error("Z handoff requires a fresh verified XY acceptance")
@@ -1186,7 +1251,16 @@ def install(printer, development=False, acceptance_key="", x_acceptance=False):
             logging.exception("Artsy native Z handoff failed")
             printer.invoke_shutdown("Artsy native Z handoff failed")
             raise
+        xyz_acceptance = result["position"]
         web_request.send(result)
+
+    def cold_start(web_request):
+        nonlocal xyz_acceptance
+        if (xyz_acceptance is None or printer.is_shutdown()
+                or not hmac.compare_digest(web_request.get_str("key"), acceptance_key)):
+            raise printer.command_error("Cold START_PRINT requires a fresh verified XYZ handoff")
+        position, xyz_acceptance = xyz_acceptance, None
+        web_request.send(check_cold_start(printer, position))
 
     def release(web_request):
         nonlocal available, healthy
@@ -1217,6 +1291,7 @@ def install(printer, development=False, acceptance_key="", x_acceptance=False):
             if x_acceptance:
                 webhooks.register_endpoint(ENDPOINT_X_ACCEPT, accept_x)
                 webhooks.register_endpoint(ENDPOINT_Z_HANDOFF, home_z)
+                webhooks.register_endpoint(ENDPOINT_COLD_START, cold_start)
             printer.lookup_object("gcode").register_command("KVH_VERIFY_Y", normal_y)
 
 

@@ -4,7 +4,7 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Review Artsy’s existing print-start sequence against the accepted XYZ handoff and candidate X237 working limit before a supervised print-start validation.
+- Run the attended cold START_PRINT check after reviewed CI. Review the actual slicer preamble and job envelope before heated validation.
 
 ## Context
 - The owner witnessed successful option 20 XY motion on 7113f2b. The report logged commanded spans of Y241.000 and X273.4125 mm, accepted readback X234.425/Y118.5 with both axes homed, restored XY current, and clean original-host/Moonraker rollback.

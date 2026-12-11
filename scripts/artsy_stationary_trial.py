@@ -1292,6 +1292,24 @@ def live_z_handoff(api, key, *, deadline):
     return status["position"][:3]
 
 
+def live_cold_start(api, key, xyz, *, deadline):
+    from observer import ENDPOINT_COLD_START
+
+    require(time.monotonic() + 12 < deadline, "Cold START_PRINT exceeds remaining session time")
+    def check_heaters():
+        status = rpc(api, "objects/query", {"objects": {name: ["target"] for name in HEATERS}})["status"]
+        require(all(status.get(name, {}).get("target") == 0 for name in HEATERS),
+                "Cold START_PRINT requires zero heater targets")
+
+    check_heaters()
+    result = rpc_once(api, ENDPOINT_COLD_START, {"key": key}, timeout=8)
+    print("Cold START_PRINT:", json.dumps(result, sort_keys=True), flush=True)
+    require(result == {"homed_axes": "xyz", "position": xyz,
+                       "mesh": "default", "cold_start_pass": True},
+            "Cold START_PRINT result unconfirmed")
+    check_heaters()
+
+
 def development_session(api, pid, motion_deadline, *, acceptance_key=""):
     from observer import (BUDGET, CURRENT, SPEED, THRESHOLD, PAIR_BUDGET,
                           RELEASE_DISTANCE, RELEASE_SPEED, RELEASE_SETTLE)
@@ -1547,6 +1565,10 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
                 xpos, ypos, zpos = live_z_handoff(api, acceptance_key, deadline=motion_deadline)
                 print(f"Verified XYZ readback: X={xpos:.6f}, Y={ypos:.6f}, Z={zpos:.6f}, homed_axes=xyz.",
                       flush=True)
+                if read_session_input("1 Check existing START_PRINT cold / anything else ends session: ",
+                                      api, pid, motion_deadline).strip() == "1":
+                    check_session_candidate(api, pid)
+                    live_cold_start(api, acceptance_key, [xpos, ypos, zpos], deadline=motion_deadline)
                 return
             if choice in {"17", "18", "19"}:
                 print(f"Verified Y parked at {position:.6f} mm. X and Z have stayed fixed.", flush=True)

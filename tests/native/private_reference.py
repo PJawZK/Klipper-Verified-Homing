@@ -684,6 +684,10 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                     z_request = Mock()
                     z_request.get_str.return_value = "reviewed-key"
                     expect_error(printer, "requires a fresh verified XY", lambda: z_endpoint(z_request))
+                    cold_endpoint = endpoints[observer.ENDPOINT_COLD_START]
+                    cold_request = Mock()
+                    cold_request.get_str.return_value = "reviewed-key"
+                    expect_error(printer, "requires a fresh verified XYZ", lambda: cold_endpoint(cold_request))
                 if first_x:
                     x_endpoint = endpoints[observer.ENDPOINT_X_ACCEPT if direct_x_accept else observer.ENDPOINT_X_FIRST]
                     x_request = Mock()
@@ -891,6 +895,20 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                         assert xyz["safe_to_rollback"] and xyz["homed_axes"] == "xyz"
                         assert xyz["position"][:2] == [91.24, 118.5]
                         assert xyz["probe_xy"] == [118.5, 118.5]
+                        macro = printer.lookup_object("gcode_macro START_PRINT")
+                        mesh = printer.lookup_object("bed_mesh")
+                        with patch.object(macro.template, "render", return_value="G28\nM190 S60"):
+                            expect_error(printer, "outside the reviewed cold branch",
+                                         lambda: observer.check_cold_start(printer, xyz["position"]))
+                        assert mesh.get_mesh() is None
+                        expect_error(printer, "blocks ordinary commands",
+                                     lambda: gcode.run_script_from_command("START_PRINT"))
+                        with patch.object(toolhead, "move", side_effect=AssertionError("Cold start moved")):
+                            cold_endpoint(cold_request)
+                        assert cold_request.send.call_args.args[0] == {
+                            "cold_start_pass": True, "position": xyz["position"],
+                            "homed_axes": "xyz", "mesh": "default"}
+                        expect_error(printer, "requires a fresh verified XYZ", lambda: cold_endpoint(cold_request))
                     assert printer._kvh_trial_z_dispatch is None
                     expect_error(printer, "requires a fresh verified XY", lambda: z_endpoint(z_request))
                 if first_miss:

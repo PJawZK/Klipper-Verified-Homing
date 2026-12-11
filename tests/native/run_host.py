@@ -304,6 +304,7 @@ def main():
     parser.add_argument("--fail-restore", action="store_true")
     parser.add_argument("--verify", nargs=2, metavar=("AXIS", "SCENARIO"))
     parser.add_argument("--readiness", action="store_true")
+    parser.add_argument("--artsy-start-macros", type=Path, help="trusted private Artsy macro export")
     args = parser.parse_args()
     if args.fail_restore and not args.expect_cleanup:
         parser.error("--fail-restore requires --expect-cleanup")
@@ -357,7 +358,41 @@ gcode:
     G90
     G0 Z15 F600
     G28 Z
+
+[pause_resume]
+
+[bed_mesh default]
+version: 1
+points:
+    0, 0, 0
+    0, 0, 0
+    0, 0, 0
+x_count: 3
+y_count: 3
+mesh_x_pps: 2
+mesh_y_pps: 2
+algo: lagrange
+tension: 0.2
+min_x: 15
+max_x: 225
+min_y: 5
+max_y: 230
 """
+            start_macro = '''[gcode_macro START_PRINT]
+gcode:
+    CLEAR_PAUSE
+    {% if printer.toolhead.homed_axes != "xyz" %}
+        G28
+        G34
+    {% endif %}
+    BED_MESH_PROFILE LOAD="default"
+'''
+            if args.artsy_start_macros:
+                import re
+                macros = args.artsy_start_macros.read_text()
+                start_macro = re.search(r"^\[gcode_macro START_PRINT\].*?(?=^\[|\Z)",
+                                        macros, re.M | re.S).group()
+            config_text += "\n" + start_macro
         config.write_text(config_text.replace("__FIXTURE_SD__", directory))
         if args.verify and args.verify[1] == "artsy-verify-xy-print-handoff":
             sys.path.insert(1, str(Path(__file__).resolve().parents[2]))
