@@ -245,3 +245,25 @@ class AdaptiveSpan:
             raise VerificationError("Calibration not authorized or evidence invalid")
         return AdaptiveSpan(self.low, self.high, self.extension,
                             self.tolerance, observed)
+
+
+def released_position(policy, anchor, anchor_direction, final_direction, span, inward_delta,
+                      *, require_working_fit=False):
+    """Locate a held coordinate in the native endstop frame."""
+    if (anchor_direction not in (-1, 1) or final_direction not in (-1, 1)
+            or not all(isfinite(v) for v in (anchor, span, inward_delta))
+            or span <= 0. or final_direction * inward_delta >= 0.):
+        raise VerificationError("Invalid released position evidence")
+    if require_working_fit:
+        if policy.learned is None:
+            raise VerificationError("A learned span is required for working-range acceptance")
+        conservative = min(span, policy.learned) - policy.tolerance
+        contact = anchor - anchor_direction * conservative
+        low, high = sorted((anchor, contact))
+        if conservative <= 0. or not low <= policy.low < policy.high <= high:
+            raise VerificationError("Configured working range exceeds the verified contacts")
+    terminal = anchor if final_direction == anchor_direction else anchor + final_direction * span
+    position = terminal + inward_delta
+    if not policy.low <= position <= policy.high:
+        raise VerificationError("Released position outside the configured working range")
+    return position

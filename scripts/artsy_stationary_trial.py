@@ -47,8 +47,8 @@ BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 # Exact patched files from patches/artsy-phase4a-legacy.patch.
 PHASE4A_CORE = {
-    "klippy/toolhead.py": "196d444cd30219bbd14c9a850302c879e02c4816aa982cfdc7c503e2debe0690",
-    "klippy/extras/homing.py": "c8abad61c1bd0f8f1968108a94c9e189c1b9ddb4b21ef820ca814d339cb2526f",
+    "klippy/toolhead.py": "cec3814474c0589fb6997efff89fac3c5e17fc48cee5b841d1a99c168601afb0",
+    "klippy/extras/homing.py": "d728dfbc31a0a58075be68b43e8c3987e298b555f3cb2b4e919e2c76e6a0d50c",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
     "klippy/extras/tmc.py": "a176a70a04858734bd2d573aa26d65a60104a5dd85ada9c7b438bd895236f90e",
     "klippy/extras/tmc_uart.py": "c7d10d1fae27712a66c96110fad9da200ada44db2b0590b9c26b2234964534f1",
@@ -921,9 +921,9 @@ def pair_observation(api, first_budget, second_budget):
     return result
 
 
-def adaptive_store_path():
+def adaptive_store_path(axis="y"):
     # Keep persistent calibration outside the mutable staging tree.
-    return Path("/var/lib/kvh-artsy/adaptive-y-reference.json")
+    return Path("/var/lib/kvh-artsy") / f"adaptive-{axis}-reference.json"
 
 
 def require_private_calibration_directory(directory):
@@ -967,7 +967,7 @@ def save_adaptive_policy(profile, policy, path, *, samples=()):
     path.parent.mkdir(mode=0o700, exist_ok=True)
     require_private_calibration_directory(path.parent)
     # Atomic replacement, private mode, durable file and directory.
-    fd, temporary = tempfile.mkstemp(prefix=".adaptive-y-", dir=path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=".adaptive-", dir=path.parent)
     try:
         with os.fdopen(fd, "w") as stream:
             json.dump({"version": 2, "mechanical_profile": profile["mechanical_profile"],
@@ -1133,13 +1133,15 @@ def live_y_acceptance(api, profile, policy, count, key, *, timeout, target=None,
     return final
 
 
-def live_first_x(api, budget, key, *, timeout, opposite=None, extension=None):
+def live_first_x(api, budget, key, *, timeout, opposite=None, extension=None, commissioning=False):
     from observer import ENDPOINT_X_FIRST
     params = {"key": key, "budget": budget}
     if opposite is not None:
         params["opposite_budget"] = opposite
     if extension is not None:
         params["extension"] = extension
+    if commissioning:
+        params["commissioning"] = True
     result = protected_motion_rpc(api, ENDPOINT_X_FIRST, params, timeout=timeout)
     print("Physical X endpoint observation:", json.dumps(result, sort_keys=True), flush=True)
     require(result.get("axis") == "x" and result.get("direction") == -1
@@ -1166,6 +1168,71 @@ def live_first_x(api, budget, key, *, timeout, opposite=None, extension=None):
     return result
 
 
+def commission_x(api, pid, deadline, key, profile):
+    policy = load_adaptive_policy(profile, adaptive_store_path("x"))
+    speed = profile["mechanical_profile"]["speed"]
+    timeout = 85 + 2 * policy.ceiling / speed
+    samples = []
+    first_start = None
+    print(f"X ceiling {policy.ceiling:g} mm. X+ deducts the net inward release.")
+    print("Watch both contacts on each pair. The next pair starts at the prior final release.")
+    while True:
+        action = read_session_input("1 Observe X pair  2 Preview and save  6 End: ",
+                                    api, pid, deadline).strip()
+        if action == "6":
+            return
+        if action == "1":
+            print("Confirm Y is still in the corridor, Z is clear, and both seeks are contained "
+                  "if either trigger is missed. Keep hands clear.")
+            if read_session_input("1 Execute the X pair / anything else cancels: ",
+                                  api, pid, deadline).strip() != "1":
+                continue
+            check_session_candidate(api, pid)
+            require(time.monotonic() + timeout < deadline, "X commissioning exceeds remaining session time")
+            report = live_first_x(api, policy.ceiling, key, timeout=timeout, opposite=policy.ceiling,
+                                  extension=policy.extension, commissioning=True)
+            if (report["outcome"] != "pair_observed" or report.get("limit_coincident") is not False
+                    or not report.get("final_release")):
+                print("X pair was inconclusive. Ending commissioning.", flush=True)
+                return
+            span = report["commanded_span"]
+            verdict = policy.assess(span, complete=True, cleanup_confirmed=True)
+            print(f"Commanded X span {span:.6f} mm (working span {policy.span:g} mm), comparison {verdict}.")
+            if policy.learned is not None:
+                if verdict != "consistent":
+                    print("X comparison failed. Preserving the saved reference.", flush=True)
+                return
+            start = report["legs"][0]["start"]
+            if samples and start == first_start:
+                print("The start matches the first sample. This pair does not count.")
+                continue
+            if len(samples) >= 2:
+                print("Two samples are recorded. Review them with option 2.")
+                continue
+            if read_session_input("1 Confirm both physical contacts and a distinct safe start "
+                                  "/ anything else discards the sample: ",
+                                  api, pid, deadline).strip() == "1":
+                if not samples:
+                    first_start = start
+                samples.append(span)
+                print("Operator-confirmed X samples:", samples, flush=True)
+        elif action == "2" and policy.learned is None:
+            try:
+                proposed = propose_learned_policy(policy, samples)
+            except (TrialError, ValueError) as error:
+                print(error, flush=True)
+                continue
+            print(f"Proposed X reference {proposed.learned:.6f} mm. "
+                  f"Sample spread {max(samples) - min(samples):.6f} mm. "
+                  f"Difference from configured working span {proposed.learned - policy.span:+.6f} mm.")
+            if read_session_input("1 Save the X comparison reference / anything else cancels: ",
+                                  api, pid, deadline).strip() == "1":
+                check_session_candidate(api, pid)
+                save_adaptive_policy(profile, proposed, adaptive_store_path("x"), samples=tuple(samples))
+                policy = proposed
+                print("X reference saved. Select 1 for a fresh comparison or 6 to finish.", flush=True)
+
+
 def development_session(api, pid, motion_deadline, *, acceptance_key=""):
     from observer import (BUDGET, CURRENT, SPEED, THRESHOLD, PAIR_BUDGET,
                           RELEASE_DISTANCE, RELEASE_SPEED, RELEASE_SETTLE)
@@ -1190,6 +1257,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             print("14 Verify and publish Y for stationary inspection  15 Verify and traverse Y+")
             print("16 Verify through normal G-code and park Y in the corridor")
             print("17 Park verified Y, then observe X−  18 Verify Y and observe both X endpoints")
+            print("19 Commission or compare an X reference")
         try:
             choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
         except EOFError:
@@ -1216,7 +1284,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
             continue
         if (choice not in {"1", "3", "5", "7", "8", "9", "10", "11", "12", "13"}
-                and (choice not in {"14", "15", "16", "17", "18"} or not acceptance_key)):
+                and (choice not in {"14", "15", "16", "17", "18", "19"} or not acceptance_key)):
             print("Select a menu number.")
             continue
         check_session_candidate(api, pid)
@@ -1345,7 +1413,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             adaptive_policy = proposed
             print(f"Saved learned comparison span {proposed.learned:.6f} mm.", flush=True)
             learning_samples.clear()
-        elif choice in {"14", "15", "16", "17", "18"}:
+        elif choice in {"14", "15", "16", "17", "18", "19"}:
             if adaptive_policy is None or adaptive_policy.learned is None:
                 print("Configure adaptive Y with an approved saved reference first.")
                 continue
@@ -1353,9 +1421,9 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             speed = adaptive_profile["mechanical_profile"]["speed"]
             timeout = 5 + count * (40 + 2 * adaptive_policy.ceiling / speed)
             target = None
-            if choice in {"15", "16", "17", "18"}:
+            if choice in {"15", "16", "17", "18", "19"}:
                 from observer import ARTSY_Y_PARK, TRAVERSE_SPEED
-            if choice in {"16", "17", "18"}:
+            if choice in {"16", "17", "18", "19"}:
                 target = ARTSY_Y_PARK
                 timeout += 10 + adaptive_policy.span / min(TRAVERSE_SPEED, speed)
                 print(f"After verified Y, issue one normal G1 to Y={target:g} mm. X and Z stay fixed.")
@@ -1389,14 +1457,14 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
                     "Y acceptance exceeds remaining session time")
             position = live_y_acceptance(api, adaptive_profile, adaptive_policy,
                                          count, acceptance_key, timeout=timeout, target=target,
-                                         normal_gcode=choice in {"16", "17", "18"})
-            if choice in {"17", "18"}:
+                                         normal_gcode=choice in {"16", "17", "18", "19"})
+            if choice in {"17", "18", "19"}:
                 print(f"Verified Y parked at {position:.6f} mm. X and Z have stayed fixed.", flush=True)
                 settings = rpc(api, "objects/query", {"objects": {"configfile": ["settings"]}})
                 rail = settings["status"]["configfile"]["settings"]["stepper_x"]
                 x_span = rail["position_max"] - rail["position_min"]
                 x_speed = rail["homing_speed"]
-                paired_x = choice == "18"
+                paired_x = choice in {"18", "19"}
                 prompt = (f"Total X search ceiling in mm (active span {x_span:g} plus any extension; "
                           "blank ends session): " if paired_x else
                           "Authorized X− travel ceiling from this pose (mm, blank ends session): ")
@@ -1413,6 +1481,20 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
                     return
                 opposite = x_budget if paired_x else None
                 extension = x_budget - x_span if paired_x else None
+                if choice == "19":
+                    from observer import ENDPOINT_ADAPTIVE_CONFIG
+                    raw = read_session_input("X span comparison tolerance (mm, blank ends session): ",
+                                             api, pid, motion_deadline).strip()
+                    try:
+                        x_tolerance = float(raw)
+                    except ValueError:
+                        return
+                    require(math.isfinite(x_tolerance) and x_tolerance >= 0., "Invalid X comparison tolerance")
+                    x_profile = rpc(api, ENDPOINT_ADAPTIVE_CONFIG, {
+                        "axis": "x", "extension": extension, "tolerance": x_tolerance,
+                    })
+                    commission_x(api, pid, motion_deadline, acceptance_key, x_profile)
+                    return
                 if paired_x:
                     print(f"X− ≤ {x_budget:g} mm ({x_span:g} mm span + {extension:g} mm extension). "
                           f"After the {RELEASE_DISTANCE:g} mm inward release, X+ uses the same ceiling "

@@ -259,6 +259,30 @@ class AdaptiveSupervisorTest(unittest.TestCase):
             self.assertEqual(motion.call_args.args[2]["opposite_budget"], 275.)
             self.assertFalse(receipt.exists())
 
+    def test_x_commissioning_saves_distinct_witnessed_pairs_then_compares(self):
+        profile = dict(low=-34., high=249.5, extension=6.5, tolerance=1.,
+                       mechanical_profile={"axis": "x", "speed": 75.})
+        policy = model.AdaptiveSpan(-34., 249.5, 6.5, 1.)
+
+        def pair(start, span):
+            return dict(outcome="pair_observed", limit_coincident=False, final_release={"ok": True},
+                        commanded_span=span, legs=[{"start": {"stepper_x": start}}])
+
+        results = [pair(10, 273.4125), pair(10, 273.0), pair(20, 273.4375), pair(20, 273.425)]
+        choices = ["1", "1", "1", "1", "1", "1", "1", "1", "2", "1", "1", "1"]
+        with patch.object(trial, "read_session_input", side_effect=choices), \
+                patch.object(trial, "check_session_candidate"), \
+                patch.object(trial, "load_adaptive_policy", return_value=policy), \
+                patch.object(trial, "save_adaptive_policy") as save, \
+                patch.object(trial, "live_first_x", side_effect=results) as observe:
+            trial.commission_x("candidate", 42, trial.time.monotonic() + 900, "key", profile)
+        self.assertEqual(observe.call_count, 4)
+        self.assertTrue(observe.call_args.kwargs["commissioning"])
+        save.assert_called_once()
+        self.assertAlmostEqual(save.call_args.args[1].learned, 273.425)
+        self.assertEqual(save.call_args.args[2].name, "adaptive-x-reference.json")
+        self.assertEqual(save.call_args.kwargs["samples"], (273.4125, 273.4375))
+
     def test_limit_coincident_result_is_reported_but_not_eligible_to_learn(self):
         self.reply["limit_coincident"] = True
         with patch.object(trial, "rpc_once", return_value=self.reply):

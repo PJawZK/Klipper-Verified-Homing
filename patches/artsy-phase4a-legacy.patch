@@ -21,7 +21,7 @@
          # Velocity and acceleration control
          self.max_velocity = config.getfloat('max_velocity', above=0.)
          self.max_accel = config.getfloat('max_accel', above=0.)
-@@ -496,18 +503,55 @@
+@@ -496,18 +503,59 @@
          raise self.printer.command_error("Private homing reference blocks motion")
 
      def check_homing_command(self, command):
@@ -47,7 +47,7 @@
 -                or self.printer.get_start_args().get("apiserver")
 +    def begin_homing_reference(self, axis, limits, *, observation=None,
 +                               observation_direction=None, observation_pair=False,
-+                               verification=None):
++                               verification=None, verification_direction=None):
 +        live_observation = (
 +            observation is not None and not self.mcu.is_fileoutput()
 +            and ((axis == 1 and observation is getattr(self.printer, "_artsy_y_observation", None))
@@ -75,6 +75,10 @@
 +            and observation_direction is None)
 +        if verification is not None and not verification_pair:
 +            raise self.printer.command_error("Y verification requires the authorized candidate")
++        if verification_direction is not None and (
++                not (verification_pair and isolated_fixture and axis == 0)
++                or type(verification_direction) is not int or verification_direction not in (-1, 1)):
++            raise self.printer.command_error("Experimental reverse-first verification requires file output")
 +        rearm_observation = (live_observation and self._homing_reference is None
 +                             and getattr(self.printer, "_artsy_dev_session", False))
 +        if not (rearm_observation or (verification_pair and self._homing_reference is None)):
@@ -83,13 +87,14 @@
                  or self.kin.__class__.__module__ != "kinematics.corexy"
                  or axis not in (0, 1)):
              raise self.printer.command_error("Unsupported private homing reference")
-@@ -518,7 +562,14 @@
+@@ -518,7 +566,15 @@
          if (not all(math.isfinite(x) for x in (lo, hi))
                  or not lo <= self.commanded_pos[axis] <= hi or not lo < hi):
              raise self.printer.command_error("Invalid private homing limits")
 +        self._verified_y_traverse = None
          ref = HomingReference(self, axis, (lo, hi))
 +        ref.verification_pair = verification_pair
++        ref.observation_direction = verification_direction
 +        ref.observation_only = live_observation
 +        if live_observation:
 +            ref.observation_direction = (1 if observation_direction is None
@@ -98,17 +103,17 @@
          self._homing_reference = ref
          try:
              self.wait_moves()
-@@ -533,7 +584,8 @@
+@@ -533,7 +589,8 @@
          if (ref is None or ref is not self._homing_reference
                  or ref.closing or ref.in_move):
              raise self.printer.command_error("Private homing reference is busy or unknown")
 -        if position is not None and ref.seek_count != 2:
 +        if position is not None and (ref.observation_only or ref.seek_count != 2
-+                                     or (ref.verification_pair and (ref.axis != 1 or not ref.released))):
++                                     or (ref.verification_pair and not ref.released)):
              raise self.printer.command_error("Private homing requires two completed seeks")
          ref.closing = True
          previous = ref.published
-@@ -566,11 +618,51 @@
+@@ -566,11 +623,51 @@
              finally:
                  self.printer.invoke_shutdown("Unable to close private homing reference")
              raise
@@ -162,7 +167,7 @@
              raise self.printer.command_error("Private homing reference is busy or unknown")
          if not ref.seek_direction or ref.released or distance * ref.seek_direction >= 0.:
              raise self.printer.command_error("Release must oppose the completed seek")
-@@ -578,8 +670,9 @@
+@@ -578,8 +675,9 @@
              raise self.printer.command_error("Release outside private homing budget")
          pos = self.get_position(homing_ref=ref)
          pos[ref.axis] += distance
@@ -173,7 +178,7 @@
 
      def get_homing_report_position(self, print_time):
          if (self._homing_reference is not None or self._homing_reference_rejected
-@@ -618,9 +711,21 @@
+@@ -618,9 +716,21 @@
          self.commanded_pos[:] = newpos
          self.kin.set_position(newpos, homing_axes)
      def move(self, newpos, speed, homing_ref=None):
@@ -203,7 +208,7 @@
              direction = 1 if movepos[ref.axis] > pos[ref.axis] else -1
              first_direction = 1 if ref.rail.get_homing_info().positive_dir else -1
 -            if (movepos[ref.axis] == pos[ref.axis] or ref.seek_count >= 2
-+            if ref.observation_only:
++            if ref.observation_direction is not None:
 +                first_direction = ref.observation_direction
 +            max_seeks = 1 if ref.observation_only and not ref.observation_pair else 2
 +            if (movepos[ref.axis] == pos[ref.axis] or ref.seek_count >= max_seeks

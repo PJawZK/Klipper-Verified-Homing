@@ -30,6 +30,7 @@ ENDPOINT_X_FIRST = "kvh/observe_artsy_x_first"
 ENDPOINT_ADAPTIVE_CONFIG = "kvh/artsy_adaptive_config"
 LIMIT_GUARD = 0.25
 ARTSY_X_Y_CORRIDOR = (59., 176.)
+ARTSY_X_CLEAR = -14.
 ARTSY_Y_PARK = 118.5
 
 
@@ -178,7 +179,10 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
     if not own_reference:
         axis = 0 if getattr(ref, "axis", 1) == 0 else 1
     other = 1 - axis
-    opposite_leg = not own_reference and direction != (1 if axis == 1 else -1)
+    first_direction = getattr(ref, "observation_direction", None)
+    if type(first_direction) is not int:
+        first_direction = 1 if axis == 1 else -1
+    opposite_leg = not own_reference and direction != first_direction
     report["safe_to_rollback"] = own_reference  # Admission below is read-only.
     report["leg_confirmed"] = False
     kwargs = {} if adaptive is None else {"adaptive": adaptive}
@@ -358,20 +362,20 @@ def _release_pair(printer, ref, leg, motors, kin, distances):
 
 
 def observe_pair(printer, capability, report, first_budget, second_budget, *, adaptive=None,
-                 verification=None, previous=None, publish=False, axis=1, park=None):
+                 verification=None, previous=None, publish=False, axis=1, park=None, first_direction=None):
     """Observe both endpoints, with optional isolated fixture verification."""
     from mcu import MCU_trsync
-    from verified_homing import xy_displacement
+    from verified_homing import released_position, xy_displacement
 
     if axis == 0:
         isolated = verification is not None and printer.lookup_object("toolhead").mcu.is_fileoutput()
         attended = (park is not None and capability is not None
                     and capability is getattr(printer, "_artsy_x_observation", None))
-        if publish or not (isolated or attended):
+        if not (isolated or attended) or (not isolated and (publish or first_direction is not None)):
             raise printer.command_error("Experimental X requires an admitted observation-only scope")
     elif axis != 1:
         raise printer.command_error("Unsupported observation axis")
-    direction = 1 if axis == 1 else -1
+    direction = (1 if axis == 1 else -1) if first_direction is None else first_direction
     other = 1 - axis
     report["safe_to_rollback"] = True
     kwargs = {} if adaptive is None else {"adaptive": adaptive}
@@ -389,6 +393,8 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
     report["safe_to_rollback"] = False
     admission = (dict(observation=capability, observation_direction=direction, observation_pair=True)
                  if verification is None else dict(verification=verification))
+    if first_direction is not None:
+        admission["verification_direction"] = first_direction
     limits = sorted((origin + direction * first_budget,
                      origin - direction * (RELEASE_DISTANCE + second_budget)))
     ref = toolhead.begin_homing_reference(axis, tuple(limits), **admission)
@@ -474,25 +480,27 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
             report["final_release"] = _release_pair(printer, ref, second, motors, kin, distances)
         report.update(outcome="pair_observed", stage="complete")
         completed = True
-        if verification is not None and axis == 1:
-            verdict = adaptive.assess(-span[1], complete=True, cleanup_confirmed=True,
+        if verification is not None and (axis == 1 or publish or adaptive.learned is not None):
+            measured = report["commanded_span"]
+            verdict = adaptive.assess(measured, complete=True, cleanup_confirmed=True,
                                       limit_coincident=report["limit_coincident"])
             if verdict != "consistent":
                 raise printer.command_error("Commanded span does not match the saved reference")
-            if previous is not None and abs(-span[1] - previous["commanded_span"]) > adaptive.tolerance + 1.e-9:
+            if previous is not None and abs(measured - previous["commanded_span"]) > adaptive.tolerance + 1.e-9:
                 raise printer.command_error("Verification runs disagree")
             if publish:
                 # The configured positive endstop anchors the frame. The observed
                 # span and final signed displacement locate the held position.
                 from_trigger = xy_displacement(kin, distances, second["trigger"],
                                                report["final_release"]["end"])
-                if abs(from_trigger[0]) > 1.e-9 or from_trigger[1] <= 0:
+                if abs(from_trigger[other]) > 1.e-9:
                     raise printer.command_error("Invalid final release accounting")
-                position = rail.get_homing_info().position_endstop + span[1] + from_trigger[1]
-                if not lo <= position <= hi:
-                    raise printer.command_error("Released position outside the configured Y range")
+                info = rail.get_homing_info()
+                position = released_position(
+                    adaptive, info.position_endstop, 1 if info.positive_dir else -1,
+                    second["direction"], measured, from_trigger[axis], require_working_fit=axis == 0)
                 toolhead.finish_homing_reference(ref, position)
-                report.update(reference_accepted=True, accepted_y=position)
+                report.update(reference_accepted=True, **{f"accepted_{'xy'[axis]}": position})
     finally:
         if not report["reference_accepted"] and (verification is None or not ref.closing):
             toolhead.finish_homing_reference(ref)
@@ -505,7 +513,8 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
             raise printer.command_error("Combined reference closure unconfirmed")
 
 
-def verify_y(printer, policy, profile, capability, reports, *, double_check, between_runs):
+def verify_pairs(printer, policy, profile, capability, reports, *, double_check, between_runs,
+             axis=1, first_direction=None):
     previous = None
     count = 2 if double_check else 1
     for run in range(count):
@@ -515,11 +524,11 @@ def verify_y(printer, policy, profile, capability, reports, *, double_check, bet
         reports.append(report)
         observe_pair(printer, None, report, profile["first_budget"], profile["opposite_cap"],
                      adaptive=policy, verification=capability, previous=previous,
-                     publish=run == count - 1)
+                     publish=run == count - 1, axis=axis, first_direction=first_direction)
         if report["outcome"] != "pair_observed" or not report["safe_to_rollback"]:
             raise printer.command_error("Y verification did not complete")
         previous = report
-    return report["accepted_y"]
+    return report[f"accepted_{'xy'[axis]}"]
 
 
 def wait_between_live_runs(printer):
@@ -574,7 +583,8 @@ def traverse_verified_y(printer, capability, policy, run, target, *, via_gcode=F
             "commanded_xy": xy, "start": start, "end": end}
 
 
-def install_fixture_y_verification(printer, policy, *, double_check=False, experimental_x=False):
+def install_fixture_y_verification(printer, policy, *, double_check=False, experimental_x=False,
+                                   x_policy=None):
     """Register a dedicated command only on the isolated acceptance fixture."""
     toolhead = printer.lookup_object("toolhead")
     if (not toolhead.mcu.is_fileoutput() or printer.get_start_args().get("apiserver")
@@ -598,7 +608,7 @@ def install_fixture_y_verification(printer, policy, *, double_check=False, exper
         reports = []
         printer._kvh_command_active = True
         try:
-            position = verify_y(printer, policy, profile, capability, reports,
+            position = verify_pairs(printer, policy, profile, capability, reports,
                                 double_check=double_check, between_runs=toolhead.wait_moves)
         except Exception:
             if reports and not reports[-1].get("safe_to_rollback"):
@@ -636,11 +646,65 @@ def install_fixture_y_verification(printer, policy, *, double_check=False, exper
             logging.info("Experimental X observation: %s", json.dumps(report, sort_keys=True))
         gcmd.respond_info(f"Observed X commanded span {report['commanded_span']:.6f}. X remains untrusted.")
 
+    def verify_xy(gcmd):
+        from verified_homing import VerificationError, released_position
+
+        check_idle(gcmd)
+        start = gcmd.get("START").lower()
+        if start not in {"clear", "corridor"}:
+            raise gcmd.error("Establish a clear-X or in-corridor start before verified XY")
+        yrail, xrail = (toolhead.get_kinematics().rails[index] for index in (1, 0))
+        if not yrail.get_range()[0] < ARTSY_Y_PARK < yrail.get_range()[1]:
+            raise gcmd.error("Artsy Y park is outside the configured rail")
+        x_clear = (x_policy.low + x_policy.high) / 2.
+        if x_clear <= ARTSY_X_CLEAR:
+            raise gcmd.error("The configured X range has no clear park")
+        try:
+            # Check the learned envelope before any seek. The live captured
+            # span and release are checked again before publication.
+            released_position(x_policy, xrail.get_homing_info().position_endstop, -1,
+                              -1, x_policy.learned, RELEASE_DISTANCE, require_working_fit=True)
+        except VerificationError as error:
+            raise gcmd.error(str(error)) from error
+
+        def run_x(direction):
+            profile = adaptive_profile(printer, x_policy, fixture=True, axis=0)
+            reports = []
+            printer._kvh_command_active = True
+            try:
+                verify_pairs(printer, x_policy, profile, capability, reports, axis=0,
+                         first_direction=direction, double_check=double_check,
+                         between_runs=toolhead.wait_moves)
+            except Exception:
+                if reports and not reports[-1].get("safe_to_rollback"):
+                    printer.invoke_shutdown("Verified X cleanup unconfirmed")
+                raise
+            finally:
+                printer._kvh_command_active = False
+
+        if start == "corridor":
+            run_x(1)
+            toolhead.manual_move((x_clear,), TRAVERSE_SPEED)
+            toolhead.wait_moves()
+            if toolhead.get_position()[0] <= ARTSY_X_CLEAR:
+                raise gcmd.error("X could not establish the clear region")
+            verify(gcmd)
+        else:
+            verify(gcmd)
+            toolhead.manual_move((None, ARTSY_Y_PARK), TRAVERSE_SPEED)
+            toolhead.wait_moves()
+            if toolhead.get_position()[1] != ARTSY_Y_PARK:
+                raise gcmd.error("Y corridor park could not be confirmed")
+            run_x(-1)
+        gcmd.respond_info("Verified XY complete")
+
     printer._kvh_command_active = False
     gcode = printer.lookup_object("gcode")
     gcode.register_command("KVH_VERIFY_Y", verify)
     if experimental_x:
         gcode.register_command("KVH_OBSERVE_X", observe_x)
+    if x_policy is not None and x_policy.learned is not None:
+        gcode.register_command("KVH_VERIFY_XY", verify_xy)
 
 
 def release_xy(printer):
@@ -684,27 +748,28 @@ def release_xy(printer):
         helper.mcu_phase_offset = None
 
 
-def adaptive_policy(printer, extension, tolerance, learned=None):
-    """Read parsed rail values; the experimental fixture remains Y+ first."""
+def adaptive_policy(printer, extension, tolerance, learned=None, *, axis=1):
+    """Read parsed rail values for the selected axis."""
     from verified_homing import AdaptiveSpan
     if not getattr(printer, "_artsy_dev_session", False):
         raise printer.command_error("Adaptive observation requires attended development")
-    rail = printer.lookup_object("toolhead").get_kinematics().rails[1]
+    rail = printer.lookup_object("toolhead").get_kinematics().rails[axis]
     lo, hi = rail.get_range()
     return AdaptiveSpan(lo, hi, extension, tolerance, learned)
 
 
-def adaptive_profile(printer, policy, *, fixture=False):
+def adaptive_profile(printer, policy, *, fixture=False, axis=1):
     first_budget = opposite_cap = policy.ceiling
     toolhead, _, rail, _, _, motors, drivers = observation_context(
-        printer, 1, first_budget, paired=True, adaptive=policy, fixture=fixture)
+        printer, 1 if axis == 1 else -1, first_budget, paired=True,
+        adaptive=policy, fixture=fixture, axis=axis)
     info = rail.get_homing_info()
     return {
         "low": policy.low, "high": policy.high, "ceiling": policy.ceiling,
         "extension": policy.extension, "tolerance": policy.tolerance,
         "first_budget": first_budget, "opposite_cap": opposite_cap,
         "mechanical_profile": {
-            "axis": "y", "direction": 1 if info.positive_dir else -1,
+            "axis": "xy"[axis], "direction": 1 if info.positive_dir else -1,
             "speed": info.speed, "accel": toolhead.max_accel,
             "motor_step_distances": {name: motor.get_step_dist() for name, motor in motors.items()},
             "motor_directions": {name: list(motor.get_dir_inverted()) for name, motor in motors.items()},
@@ -779,9 +844,13 @@ def install(printer, development=False, acceptance_key=""):
         web_request.send(report)
 
     def adaptive_config(web_request):
+        axis_name = web_request.get_str("axis", "y")
+        if axis_name not in {"x", "y"}:
+            raise printer.command_error("Unsupported adaptive axis")
+        axis = "xy".index(axis_name)
         policy = adaptive_policy(printer, web_request.get_float("extension"),
-                                 web_request.get_float("tolerance"))
-        web_request.send(adaptive_profile(printer, policy))
+                                 web_request.get_float("tolerance"), axis=axis)
+        web_request.send(adaptive_profile(printer, policy, axis=axis))
 
     def adaptive_request(web_request):
         nonlocal available, healthy
@@ -826,7 +895,7 @@ def install(printer, development=False, acceptance_key=""):
         toolhead = printer.lookup_object("toolhead")
         printer._kvh_command_active = True
         try:
-            output["accepted_y"] = verify_y(
+            output["accepted_y"] = verify_pairs(
                 printer, policy, profile, printer._artsy_y_verification,
                 reports, double_check=count == 2, between_runs=toolhead.wait_moves)
         finally:
@@ -869,7 +938,7 @@ def install(printer, development=False, acceptance_key=""):
                 position = output["accepted_y"]
                 response["normal_gcode"] = True
             else:
-                position = verify_y(printer, policy, profile, printer._artsy_y_verification,
+                position = verify_pairs(printer, policy, profile, printer._artsy_y_verification,
                                     reports, double_check=count == 2,
                                     between_runs=lambda: wait_between_live_runs(printer))
             response.update(reference_accepted=True, accepted_y=position)
@@ -907,12 +976,15 @@ def install(printer, development=False, acceptance_key=""):
         budget = web_request.get_float("budget")
         opposite = web_request.get("opposite_budget", None, types=(int, float))
         extension = web_request.get("extension", None, types=(int, float))
+        commissioning = web_request.get("commissioning", False, types=(bool,))
         policy = AdaptiveSpan(lo, hi, 0. if extension is None else extension, 0.)
         if extension is not None and (budget != policy.ceiling or opposite != policy.ceiling):
             raise printer.command_error("Adaptive X budgets differ from the active authorized span")
         observation_context(printer, -1, budget, adaptive=policy, axis=0)
         if opposite is not None:
             observation_context(printer, 1, opposite, adaptive=policy, axis=0)
+        if commissioning and extension is None:
+            raise printer.command_error("X commissioning requires an adaptive search allowance")
         park = x_park
         x_park = None
         report = {"axis": "x", "direction": -1, "budget": budget, "uart": [],
@@ -938,6 +1010,9 @@ def install(printer, development=False, acceptance_key=""):
             report["error"] = str(error)
         if not report.get("safe_to_rollback"):
             printer.invoke_shutdown("Artsy X endpoint observation cleanup unconfirmed")
+        if (commissioning and report.get("safe_to_rollback") and report.get("outcome") == "pair_observed"
+                and report.get("limit_coincident") is False and "final_release" in report):
+            x_park = (report["final_release"]["end"], report["legs"][-1]["counter_provenance_after"])
         logging.info("Artsy X endpoint observation: %s", json.dumps(report, sort_keys=True))
         web_request.send(report)
 

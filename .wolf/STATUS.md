@@ -4,7 +4,7 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Run option 18 with a physically contained X span plus extension. Confirm the adaptive X− seek from a clear right-side start and clean release, reverse stop and rollback.
+- Review option 19 and commission the physical X comparison reference. Resolve the physical X anchor and working range before live XY publication. Establish the safe start class independently of unhomed counters.
 
 ## Context
 - The 273.4375 mm adaptive X run completed its motion. The interrupted rollback report confirmed original service running and candidate inactive. It stopped before readiness verification completed and contained no final result. The next launcher can archive that partial report after confirming original readiness and Moonraker live.

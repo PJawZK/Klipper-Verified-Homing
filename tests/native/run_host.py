@@ -334,6 +334,8 @@ def main():
         config_text = Path(__file__).with_name("corexy.cfg").read_text()
         if args.verify and args.verify[1] == "artsy-accept-command-xy":
             config_text += "\n[gcode_macro TEST_VERIFY_Y]\ngcode:\n    KVH_VERIFY_Y\n"
+        if args.verify and args.verify[1] in {"artsy-verify-xy-clear", "artsy-verify-xy-corridor"}:
+            config_text = config_text.replace("position_max: 249.5", "position_max: 243")
         config.write_text(config_text.replace("__FIXTURE_SD__", directory))
         sys.argv = ["klippy.py", str(config),
                     "-i", str(commands), "-o", str(root / "mcu.bin"),

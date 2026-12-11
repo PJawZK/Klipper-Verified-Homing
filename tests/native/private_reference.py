@@ -169,7 +169,8 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
                     "artsy-accept-live-traverse", "artsy-accept-command-xy",
                     "artsy-accept-live-normal-command", "artsy-accept-live-first-x",
                     "artsy-accept-live-first-x-miss", "artsy-accept-live-x-pair",
-                    "artsy-accept-live-x-pair-miss", "artsy-accept-live-x-pair-first-miss", "artsy-accept-live-x-pair-adaptive"):
+                    "artsy-accept-live-x-pair-miss", "artsy-accept-live-x-pair-first-miss", "artsy-accept-live-x-pair-adaptive", "artsy-verify-xy-clear",
+                    "artsy-verify-xy-corridor", "artsy-verify-xy-short-span"):
         check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -575,6 +576,56 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 driver.mcu_tmc, "write_homing_register",
                 side_effect=lambda name, value, deadline, mask=0:
                 "readback_verified" if mask else "write_acknowledged"))
+        if scenario.startswith("artsy-verify-xy-"):
+            stack.enter_context(patch.object(toolhead, "begin_homing_reference", native_begin))
+            stack.enter_context(patch.object(toolhead, "finish_homing_reference", native_finish))
+            stack.enter_context(patch.object(gcode, "get_mutex", return_value=actual_mutex))
+            stack.enter_context(patch.object(gcode, "is_fileinput", False))
+            assert actual_mutex.test()
+            printer._artsy_y_observation = None
+            y_policy = observer.adaptive_policy(printer, 12.5, 1., learned=240.)
+            short = scenario.endswith("short-span")
+            x_policy = observer.adaptive_policy(printer, 13., 1., learned=273.425 if short else 280., axis=0)
+            observer.install_fixture_y_verification(printer, y_policy, x_policy=x_policy)
+            corridor = scenario.endswith("corridor")
+            native_drip = toolhead.drip_move
+            seeks = []
+
+            def trigger(target, *args, **kwargs):
+                ref = kwargs["homing_ref"]
+                axis = ref.axis
+                assert "xy"[axis] not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
+                pos = toolhead.get_position(homing_ref=ref)
+                direction = 1 if target[axis] > pos[axis] else -1
+                seeks.append((axis, direction))
+                if axis == 0 and not corridor:
+                    assert pos[1] == observer.ARTSY_Y_PARK
+                if axis == 1 and corridor:
+                    assert pos[0] > -14.
+                target = list(target)
+                target[axis] -= direction * (11. if axis == 1 and direction < 0 else 10.)
+                return native_drip(target, *args, **kwargs)
+
+            with patch.object(toolhead, "drip_move", side_effect=trigger):
+                expect_error(printer, "Establish a clear-X", lambda: gcode.run_script_from_command(
+                    "KVH_VERIFY_XY START=unknown"))
+                if short:
+                    expect_error(printer, "exceeds the verified contacts", lambda: gcode.run_script_from_command(
+                        "KVH_VERIFY_XY START=clear"))
+                else:
+                    start = "corridor" if corridor else "clear"
+                    gcode.run_script_from_command(f"KVH_VERIFY_XY START={start}")
+            expected = ([(0, 1), (0, -1), (1, 1), (1, -1)] if corridor
+                        else [(1, 1), (1, -1), (0, -1), (0, 1)])
+            assert seeks == ([] if short else expected)
+            if not short:
+                assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "xy"
+                gcode.run_script_from_command("G1 X100 Y100 F600")
+                toolhead.wait_moves()
+                assert toolhead.get_position()[:2] == [100., 100.]
+            gcode.run_script_from_command("M112")
+            finish(printer, gcode)
+            return
         if scenario.startswith(("artsy-accept-", "artsy-reject-")):
             # Exercise the real isolated admission path, without spoofing a live host.
             stack.enter_context(patch.object(toolhead, "begin_homing_reference", native_begin))
@@ -607,7 +658,7 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                     if x_pair:
                         x_params["opposite_budget"] = 270.
                     if adaptive_x:
-                        x_params.update(budget=290., opposite_budget=290., extension=6.5)
+                        x_params.update(budget=290., opposite_budget=290., extension=6.5, commissioning=True)
                     x_request.get.side_effect = lambda name, default, **kwargs: x_params.get(name, default)
                     x_request.get_str.side_effect = x_params.__getitem__
                     x_request.get_float.side_effect = x_params.__getitem__
@@ -777,7 +828,17 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 else:
                     assert result["commanded_halt_xy"] == [-120. if miss else -110., 0.]
                 assert not any(call.args[0] == "toolhead:set_position" for call in event.call_args_list)
-                expect_error(printer, "requires a verified Y corridor park", lambda: x_endpoint(x_request))
+                if adaptive_x:
+                    x_legs.clear()
+                    with (patch.object(toolhead, "drip_move", side_effect=x_drip),
+                          patch.object(endstop, "home_wait", side_effect=x_wait)):
+                        x_endpoint(x_request)
+                    repeat = x_request.send.call_args.args[0]
+                    assert repeat["outcome"] == "pair_observed" and repeat["y_retained"]
+                    assert repeat["legs"][0]["start"] == result["final_release"]["end"]
+                else:
+                    expect_error(printer, "requires a verified Y corridor park", lambda: x_endpoint(x_request))
+
             if xmode:
                 expect_error(printer, "inside the Y59", lambda: gcode.run_script_from_command(
                     "KVH_OBSERVE_X EXTENSION=10"))
