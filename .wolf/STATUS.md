@@ -4,9 +4,10 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Run the attended cold START_PRINT check after reviewed CI. Review the actual slicer preamble and job envelope before heated validation.
+- Review the actual slicer preamble, purge path and job envelope against the candidate X237 limit before heated validation.
 
 ## Context
+- Attended cold START_PRINT passed on 4f1f8c8. The saved default mesh loaded with XYZ unchanged at X91.240/Y118.500/Z0.280. The owner observed intended operation. Original Klipper recovered alone and Moonraker reconnected.
 - The owner witnessed successful option 20 XY motion on 7113f2b. The report logged commanded spans of Y241.000 and X273.4125 mm, accepted readback X234.425/Y118.5 with both axes homed, restored XY current, and clean original-host/Moonraker rollback.
 - The owner confirmed the full attended cycle on debe950, including the inward park, 15 mm lift and native BDsensor Z approach. The candidate read back X91.240/Y118.500/Z0.280 with xyz homed and unchanged XY counters during Z. Original Klipper recovered alone and Moonraker reconnected.
 - The first X237 candidate stopped during configuration loading. Exact archived-config parsing showed that the include wrapper lost the main-file autosave BDsensor Z offset. The corrected candidate changes X maximum after normal parsing and preserves calibration.
