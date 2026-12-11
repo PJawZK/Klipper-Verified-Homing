@@ -133,12 +133,44 @@ class AdaptiveSupervisorTest(unittest.TestCase):
                 patch.object(trial, "check_session_candidate"), patch.object(trial, "settled_snapshot"), \
                 patch.object(trial, "rpc", return_value=profile), \
                 patch.object(trial, "load_adaptive_policy", return_value=self.policy), \
-                patch.object(trial, "adaptive_observation", side_effect=[first, second]), \
+                patch.object(trial, "adaptive_observation", side_effect=[first, first, second, second]), \
                 patch.object(trial, "save_adaptive_policy") as save:
             trial.development_session("candidate", 42, trial.time.monotonic() + 300)
         save.assert_called_once()
         self.assertAlmostEqual(save.call_args.args[1].learned, 240.0125)
         self.assertEqual(save.call_args.kwargs["samples"], (240., 240.025))
+
+    def test_established_auto_uses_one_pair_and_double_check_uses_two(self):
+        profile = dict(self.profile, mechanical_profile={"speed": 75})
+        policy = self.policy.learn(240., complete=True, cleanup_confirmed=True, inspected=True)
+        result = dict(self.reply, profile=profile, validation="consistent", final_release={"ok": True})
+        choices = ["9", "5", "1", "10", "1", "13", "2", "10", "1", "6"]
+        with patch.object(trial, "read_session_input", side_effect=choices), \
+                patch.object(trial, "check_session_candidate"), patch.object(trial, "settled_snapshot") as idle, \
+                patch.object(trial, "rpc", return_value=profile), \
+                patch.object(trial, "load_adaptive_policy", return_value=policy), \
+                patch.object(trial, "adaptive_observation", return_value=result) as observe:
+            trial.development_session("candidate", 42, trial.time.monotonic() + 300)
+        self.assertEqual(observe.call_count, 3)
+        self.assertEqual(idle.call_count, 3)
+
+    def test_first_failure_prevents_second_run_and_disagreement_rejects_batch(self):
+        policy = self.policy.learn(240., complete=True, cleanup_confirmed=True, inspected=True)
+        result = dict(self.reply, validation="consistent", final_release={"ok": True})
+        deadline = trial.time.monotonic() + 300
+        for verdict in ("no_trigger", "suspect_trigger", "review"):
+            rejected = dict(result, validation=verdict)
+            with patch.object(trial, "check_session_candidate"), patch.object(trial, "settled_snapshot"), \
+                    patch.object(trial, "adaptive_observation", return_value=rejected) as observe:
+                latest, reason = trial.adaptive_checks("candidate", 42, self.profile, policy, 2, 40, deadline)
+            self.assertIsNone(latest)
+            self.assertEqual(reason, "reference mismatch" if verdict == "review" else verdict)
+            observe.assert_called_once()
+        low, high = (dict(result, commanded_span=value) for value in (239.25, 240.75))
+        with patch.object(trial, "check_session_candidate"), patch.object(trial, "settled_snapshot"), \
+                patch.object(trial, "adaptive_observation", side_effect=[low, high]):
+            self.assertEqual(trial.adaptive_checks("candidate", 42, self.profile, policy, 2, 40, deadline),
+                             (None, "run-to-run mismatch"))
 
     def test_limit_coincident_result_is_reported_but_not_eligible_to_learn(self):
         self.reply["limit_coincident"] = True

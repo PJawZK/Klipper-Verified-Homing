@@ -1039,6 +1039,31 @@ def propose_learned_policy(policy, samples):
     return policy.learn(median(samples), complete=True, cleanup_confirmed=True, inspected=True)
 
 
+def adaptive_checks(api, pid, profile, policy, count, timeout, deadline):
+    spans = []
+    first = None
+    for run in range(1, count + 1):
+        check_session_candidate(api, pid)
+        settled_snapshot(api, True)
+        require(time.monotonic() + timeout < deadline,
+                "Adaptive check exceeds remaining session time")
+        print(f"Adaptive bidirectional run {run}/{count}.", flush=True)
+        result = adaptive_observation(api, profile, policy, timeout=timeout)
+        verdict = result["validation"]
+        if verdict in {"no_trigger", "suspect_trigger", "fault"}:
+            return None, verdict
+        span = learning_sample(result, profile)
+        if policy.learned is not None and verdict != "consistent":
+            return None, "reference mismatch"
+        if spans and abs(span - spans[0]) > policy.tolerance + 1.e-9:
+            return None, "run-to-run mismatch"
+        if first is None:
+            first = result
+        spans.append(span)
+    print("Adaptive check passed. Commanded spans:", spans, flush=True)
+    return first, "passed"
+
+
 def read_session_input(prompt, api, pid, motion_deadline):
     print(prompt, end="", flush=True)
     while time.monotonic() < motion_deadline:
@@ -1069,12 +1094,14 @@ def development_session(api, pid, motion_deadline):
     adaptive_policy = None
     learning_samples = []
     reviewed_pair = None
+    double_check = False
     while True:
         print(f"Independent Y+ / Y- settings: {budget:g} mm, {SPEED:g} mm/s, {CURRENT:g} A, SGTHRS {THRESHOLD}")
         print("1 Observe Y+  2 Set independent search ceiling  3 Release XY  4 Latest  5 Status  6 End session")
         print("7 Observe Y-  8 Observe combined Y+ / release / Y- (requires independent Y- trigger)")
         print("9 Configure adaptive Y  10 Observe adaptive Y")
         print("11 Review latest pair for learning  12 Review and save learned span")
+        print("13 Select adaptive mode (current: " + ("Always double-check" if double_check else "Auto") + ")")
         try:
             choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
         except EOFError:
@@ -1100,7 +1127,7 @@ def development_session(api, pid, motion_deadline):
         if choice == "4":
             print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
             continue
-        if choice not in {"1", "3", "5", "7", "8", "9", "10", "11", "12"}:
+        if choice not in {"1", "3", "5", "7", "8", "9", "10", "11", "12", "13"}:
             print("Select a menu number.")
             continue
         check_session_candidate(api, pid)
@@ -1162,29 +1189,35 @@ def development_session(api, pid, motion_deadline):
             if adaptive_policy is None:
                 print("Configure adaptive Y with option 9 first.")
                 continue
-            print("Confirm both intended contacts, fixed X/Z clearance, and missed-trigger containment.")
+            count = 2 if double_check or adaptive_policy.learned is None else 1
+            print(f"This check requests {count} complete bidirectional run(s). "
+                  "A second run starts automatically from the first inward-release position.")
+            print("Confirm both intended contacts, fixed X/Z clearance, and missed-trigger containment "
+                  "for every seek and release. Keep hands clear until the menu returns.")
             print(f"Active span {adaptive_policy.span:g} mm + extension {adaptive_policy.extension:g} mm "
-                  f"= {adaptive_policy.ceiling:g} mm maximum first seek.")
+                  f"= {adaptive_policy.ceiling:g} mm maximum first seek per run.")
             print("The opposite allowance subtracts net inward displacement and rounds down to a motor step.")
-            print("A valid Y- trigger is followed by a 5 mm inward release. Do not touch the toolhead during movement.")
-            if read_session_input("1 Execute adaptive observation / anything else cancels: ",
+            if read_session_input("1 Execute adaptive check / anything else cancels: ",
                                   api, pid, motion_deadline).strip() != "1":
                 continue
-            check_session_candidate(api, pid)
-            require(time.monotonic() < motion_deadline, "Development motion window expired")
-            settled_snapshot(api, True)
-            # Retain the transport allowance and add the worst-case cruise
-            # time for both legs before checking the existing session deadline.
             speed = adaptive_profile["mechanical_profile"]["speed"]
             timeout = 40 + 2 * (adaptive_policy.ceiling / speed)
-            if time.monotonic() + timeout >= motion_deadline:
-                print("Adaptive observation needs more time than remains in this attended session.")
+            if time.monotonic() + count * timeout >= motion_deadline:
+                print("Adaptive check needs more time than remains in this attended session.")
                 continue
-            latest = adaptive_observation(api, adaptive_profile, adaptive_policy, timeout=timeout)
+            latest, verdict = adaptive_checks(api, pid, adaptive_profile, adaptive_policy,
+                                              count, timeout, motion_deadline)
             can_release = True
-            if latest["validation"] in {"fault", "suspect_trigger"}:
-                print("Untrusted observation: inspect before any further movement; ending session.")
-                return
+            if verdict != "passed":
+                learning_samples.clear()
+                print(f"Adaptive check failed: {verdict}. Y remains untrusted.", flush=True)
+                if verdict != "no_trigger":
+                    return
+        elif choice == "13":
+            mode = read_session_input("1 Auto / 2 Always double-check / anything else cancels: ",
+                                      api, pid, motion_deadline).strip()
+            if mode in {"1", "2"}:
+                double_check = mode == "2"
         elif choice == "11":
             if adaptive_policy is None or latest is reviewed_pair:
                 print("Run a new adaptive pair before reviewing a learning sample.")
@@ -1194,7 +1227,7 @@ def development_session(api, pid, motion_deadline):
             except TrialError as error:
                 print(error, flush=True)
                 continue
-            print(f"Observed commanded span: {span:.6f} mm.")
+            print(f"First run from the selected start: {span:.6f} mm commanded span.")
             if read_session_input(
                     "1 Confirm both contacts were seen and the safe start differs from prior samples "
                     "/ anything else cancels: ", api, pid, motion_deadline).strip() != "1":

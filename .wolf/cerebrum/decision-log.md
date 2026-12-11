@@ -18,3 +18,5 @@
 - The adaptive menu uses the native configured span plus the owner's selected extension directly. Remove the provisional Artsy adaptive setting and leg caps. Preserve the opposite release debit, finite commanded trajectory, near-limit diagnosis and separate observation-only validation.
 
 - Learn a private adaptive Y comparison span only after at least two fresh operator-confirmed pairs from distinct safe starts, completed release and cleanup, and a sample spread within the configured tolerance. Save the median on separate confirmation. Keep search bounds and coordinate trust independent of the learned reference.
+
+- Auto uses two complete runs without a saved reference and one with a compatible reference. Always double-check uses two. Both runs must pass and agree within tolerance. An automatic repeat from the inward release does not provide a second distinct-start learning sample.

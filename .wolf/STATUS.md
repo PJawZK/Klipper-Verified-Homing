@@ -4,9 +4,11 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- After review, use separately authorized attended adaptive Y observations to validate the final inward Y− release and record two or more witnessed pairs from distinct safe starts. The operator may save a repeatable comparison span. Y stays untrusted.
+- After review, validate the automatic two-run check in a separately authorized attended session. Check uninterrupted restart from the inward release and comparison with the saved reference. Y stays untrusted.
 
 ## Context
+
+- The attended reference-learning session completed four adaptive pairs, including each final 5 mm inward release. Commanded spans were 240.8125–240.8250 mm. Two operator-confirmed samples produced a 240.818750 mm comparison reference. A fresh run was consistent and rollback confirmed original Klippy ready alone and Moonraker connected.
 
 - Five attended adaptive observations returned commanded spans of 240.8000–240.8250 mm. The owner observed normal operation. Primary, CB1, EBB36 and HBB sampled zero invalid bytes, and HBB's nine cumulative retransmitted bytes were unchanged in the sample window. The previous rollback report specifically showed print standby and inactive virtual SD with the original host idle timer still in Printing. The follow-up confirmed original Klippy ready alone.
 
