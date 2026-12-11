@@ -80,3 +80,14 @@ The report includes the trigger margin and provisional guard for each triggered 
 
 
 The next paired observer also commands a final 5 mm inward movement toward Y+ after a confirmed Y− stop, at 20 mm/s with a one-second settle. The native reference remains active through this release and verifies its counters. The release is excluded from the already captured trigger span. The adaptive path skips the final release if the Y− trigger is absent or inside its near-limit guard. Independent one-direction seeks are unchanged.
+
+
+### Isolated Y coordinate acceptance
+
+The experimental `KVH_VERIFY_Y` command is registered only by the native fixture. The separate `artsy-y-acceptance-fixture.patch` applies after the existing Artsy legacy observation patch in CI. The acceptance capability requires MCU file output with no API server. The deployed observer supervisor and candidate patch do not expose this command.
+
+The positive contact retains the configured native Y+ endstop coordinate. Subtract the final run's commanded trigger-to-trigger span to locate the Y− trigger in that frame. Then add the signed counter displacement from the Y− trigger to the held position after the inward release, including the stopping overrun. The saved span only supplies the comparison tolerance check. No rail limits are redefined, and the final candidate coordinate must fit the configured working range.
+
+The fixture uses one complete run in Auto with a saved reference. Double-check holds Y untrusted between the two runs, checks counter provenance and continuity across the repeat, and commits only after both runs agree and the final release and cleanup succeed. A reference mismatch leaves Y untrusted. A publication callback failure clears Y trust and shuts down. Native tests exercise both successful modes, second-run rejection and publication failure. They generate ordinary G-code motion in file output after a successful commit. Endpoint timing and UART acknowledgements are fixture inputs.
+
+The next hardware gate requires review of a separately enabled live command and owner confirmation that the calculated released position matches Artsy's physical Y reference. The first subsequent physical move would require its own explicit selection and a clear travel envelope.

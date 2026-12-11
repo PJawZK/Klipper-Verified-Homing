@@ -163,7 +163,9 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
     if scenario in ("artsy-observer-wrapper", "artsy-observer-no-trigger", "artsy-development-session"):
         check_artsy_observer_wrapper(printer, toolhead, gcode, scenario)
         return
-    if scenario in ("artsy-bidirectional-session", "artsy-adaptive-session"):
+    if scenario in ("artsy-bidirectional-session", "artsy-adaptive-session",
+                    "artsy-accept-auto", "artsy-accept-double", "artsy-reject-double",
+                    "artsy-accept-callback-failure"):
         check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -568,6 +570,73 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 driver.mcu_tmc, "write_homing_register",
                 side_effect=lambda name, value, deadline, mask=0:
                 "readback_verified" if mask else "write_acknowledged"))
+        if scenario.startswith(("artsy-accept-", "artsy-reject-")):
+            # Exercise the real isolated admission path, without spoofing a live host.
+            stack.enter_context(patch.object(toolhead, "begin_homing_reference", native_begin))
+            stack.enter_context(patch.object(toolhead, "finish_homing_reference", native_finish))
+            stack.enter_context(patch.object(observer, "_is_live_host", return_value=False))
+            printer._artsy_y_observation = None
+            toolhead.set_position(origin, homing_axes=(0,))
+            policy = observer.adaptive_policy(printer, 12.5, 1., learned=240.)
+            commit_failure = scenario == "artsy-accept-callback-failure"
+            double = scenario in ("artsy-accept-double", "artsy-reject-double")
+            observer.install_fixture_y_verification(printer, policy, double_check=double)
+            native_drip = toolhead.drip_move
+            calls = []
+            published = []
+
+            def trigger(target, *args, **kwargs):
+                now = printer.get_reactor().monotonic()
+                assert "y" not in toolhead.get_status(now)["homed_axes"]
+                assert toolhead.get_position() == origin
+                target = list(target)
+                shortfall = (10., 11., 10., 13. if scenario == "artsy-reject-double" else 11.)[len(calls)]
+                target[1] += -shortfall if len(calls) % 2 == 0 else shortfall
+                calls.append(target[1])
+                return native_drip(target, *args, **kwargs)
+
+            def check_private(*args):
+                now = printer.get_reactor().monotonic()
+                assert toolhead.get_position() == origin
+                assert "y" not in toolhead.get_status(now)["homed_axes"]
+
+            def publication():
+                published.append(toolhead.get_position()[1])
+                if commit_failure:
+                    raise printer.command_error("Fixture publication failure")
+
+
+            printer.register_event_handler("homing:homing_move_begin", check_private)
+            printer.register_event_handler("homing:homing_move_end", check_private)
+            printer.register_event_handler("toolhead:set_position", publication)
+            with patch.object(toolhead, "drip_move", side_effect=trigger):
+                if scenario == "artsy-reject-double":
+                    expect_error(printer, "does not match", lambda: gcode.run_script_from_command("KVH_VERIFY_Y"))
+                elif commit_failure:
+                    expect_error(printer, "publication failure",
+                                 lambda: gcode.run_script_from_command("KVH_VERIFY_Y"))
+                else:
+                    gcode.run_script_from_command("KVH_VERIFY_Y")
+            assert len(calls) == (4 if double else 2)
+            axes = toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
+            if commit_failure:
+                assert printer.is_shutdown() and "y" not in axes and published == [3.5]
+                assert toolhead.get_position() == origin
+            elif scenario == "artsy-reject-double":
+                assert "x" in axes and "y" not in axes and not published
+                assert toolhead.get_position() == origin
+            else:
+                assert "y" in axes and "x" in axes
+                assert published == [3.5], published
+                position = toolhead.get_position()
+                assert position[1] == 3.5
+                gcode.run_script_from_command("G1 Y4.5 F600")
+                toolhead.wait_moves()
+                assert toolhead.get_position()[1] == 4.5
+            if not printer.is_shutdown():
+                gcode.run_script_from_command("M112")
+            finish(printer, gcode)
+            return
         if scenario == "artsy-adaptive-session":
             policy = observer.adaptive_policy(printer, 12.5, 1.)
             profile = observer.adaptive_profile(printer, policy)

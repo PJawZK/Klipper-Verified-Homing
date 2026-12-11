@@ -20,3 +20,5 @@
 - Learn a private adaptive Y comparison span only after at least two fresh operator-confirmed pairs from distinct safe starts, completed release and cleanup, and a sample spread within the configured tolerance. Save the median on separate confirmation. Keep search bounds and coordinate trust independent of the learned reference.
 
 - Auto uses two complete runs without a saved reference and one with a compatible reference. Always double-check uses two. Both runs must pass and agree within tolerance. An automatic repeat from the inward release does not provide a second distinct-start learning sample.
+
+- Preserve the native configured positive Y endstop as the machine anchor. Compute the accepted held coordinate from the final run's signed trigger span and negative-trigger-to-release counter displacement. Keep the saved span as comparison evidence and retain the configured working range. Qualify publication in the isolated native fixture before enabling a live command.

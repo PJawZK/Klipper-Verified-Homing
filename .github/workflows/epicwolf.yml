@@ -201,3 +201,11 @@ jobs:
           timeout 45 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-bidirectional-session --readiness
           timeout 45 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-adaptive-session --readiness
           timeout 60 python -B tests/native/run_host.py klipper-pin "$dictionary" --expect-cleanup
+      - name: Native isolated Artsy Y coordinate acceptance
+        if: ${{ matrix.artsy_protocol }}
+        run: |
+          git -C klipper-pin apply "$GITHUB_WORKSPACE/patches/artsy-y-acceptance-fixture.patch"
+          dictionary="$RUNNER_TEMP/kvh-mcu/klipper.dict"
+          for scenario in artsy-accept-auto artsy-accept-double artsy-reject-double artsy-accept-callback-failure; do
+            timeout 45 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y "$scenario" --readiness
+          done
