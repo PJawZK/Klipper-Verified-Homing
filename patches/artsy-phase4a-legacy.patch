@@ -51,7 +51,7 @@
 +        live_observation = (
 +            observation is not None and not self.mcu.is_fileoutput()
 +            and ((axis == 1 and observation is getattr(self.printer, "_artsy_y_observation", None))
-+                 or (axis == 0 and not observation_pair and observation_direction == -1
++                 or (axis == 0 and observation_direction == -1
 +                     and getattr(self.printer, "_artsy_dev_session", False)
 +                     and observation is getattr(self.printer, "_artsy_x_observation", None))))
 +        # Only the dedicated attended observer may reverse the initial seek
@@ -60,7 +60,7 @@
 +            if (not live_observation or not getattr(self.printer, "_artsy_dev_session", False)
 +                    or type(observation_direction) is not int
 +                    or observation_direction not in (-1, 1)
-+                    or (observation_pair and observation_direction != 1)):
++                    or (observation_pair and observation_direction != (1 if axis == 1 else -1))):
 +                raise self.printer.command_error("Unsupported Artsy observation mode")
 +        isolated_fixture = (self.mcu.is_fileoutput()
 +                            and not self.printer.get_start_args().get("apiserver"))

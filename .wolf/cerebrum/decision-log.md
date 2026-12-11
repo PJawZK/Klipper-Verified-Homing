@@ -32,3 +32,5 @@
 - Use the existing authenticated supervisor for the first live normal-command checkpoint. Dispatch verified Y and one ordinary G1 to the established Y118.5 park, with an exact one-use toolhead permit. End with rollback while live X containment awaits review.
 
 - Admit one attended X− observation only after the normal verified Y park and exact continuity with its held motor counters. Require a separately entered contained travel ceiling. Keep Y trusted during the X observation, leave X unhomed, and perform no automatic release or reverse move.
+
+- Run the first bidirectional X observation in one session after verified Y and the corridor park. Require separate X− and X+ ceilings and confirm both releases. A miss or suspect trigger prevents continuation at that end. Preserve X as unhomed while collecting repeatability evidence.

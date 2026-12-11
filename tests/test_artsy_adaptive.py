@@ -242,6 +242,23 @@ class AdaptiveSupervisorTest(unittest.TestCase):
             self.assertEqual(motion.call_args.args[2]["budget"], 120.)
             self.assertFalse(receipt.exists())
 
+    def test_paired_x_confirmation_checks_opposite_leg_ceiling(self):
+        result = dict(axis="x", direction=-1, budget=150., x_untrusted=True, y_retained=True,
+                      reference_accepted=False, safe_to_rollback=True, outcome="pair_observed",
+                      opposite_ceiling=275., legs=[{"leg_confirmed": True},
+                                                  {"leg_confirmed": True, "budget": 276.}])
+        with patch.object(trial, "rpc_once", return_value=result) as motion:
+            with self.assertRaisesRegex(trial.TrialError, "Paired X stop or ceiling unconfirmed"):
+                trial.live_first_x("candidate", 150., "key", timeout=100, opposite=275.)
+            receipt = trial.STATE / "motion-pending"
+            self.assertTrue(receipt.exists())
+            receipt.unlink()
+            result["legs"][1]["budget"] = 275.
+            self.assertEqual(trial.live_first_x("candidate", 150., "key", timeout=100,
+                                                opposite=275.)["outcome"], "pair_observed")
+            self.assertEqual(motion.call_args.args[2]["opposite_budget"], 275.)
+            self.assertFalse(receipt.exists())
+
     def test_limit_coincident_result_is_reported_but_not_eligible_to_learn(self):
         self.reply["limit_coincident"] = True
         with patch.object(trial, "rpc_once", return_value=self.reply):

@@ -168,7 +168,8 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
                     "artsy-accept-callback-failure", "artsy-accept-live-admission",
                     "artsy-accept-live-traverse", "artsy-accept-command-xy",
                     "artsy-accept-live-normal-command", "artsy-accept-live-first-x",
-                    "artsy-accept-live-first-x-miss"):
+                    "artsy-accept-live-first-x-miss", "artsy-accept-live-x-pair",
+                    "artsy-accept-live-x-pair-miss", "artsy-accept-live-x-pair-first-miss"):
         check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -580,7 +581,8 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             stack.enter_context(patch.object(toolhead, "finish_homing_reference", native_finish))
             stack.enter_context(patch.object(observer, "_is_live_host", return_value=False))
             printer._artsy_y_observation = None
-            first_x = scenario.startswith("artsy-accept-live-first-x")
+            x_pair = scenario.startswith("artsy-accept-live-x-pair")
+            first_x = x_pair or scenario.startswith("artsy-accept-live-first-x")
             normal_trial = scenario == "artsy-accept-live-normal-command" or first_x
             traverse = scenario == "artsy-accept-live-traverse" or normal_trial
             xmode = scenario == "artsy-accept-command-xy"
@@ -601,6 +603,9 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                     x_endpoint = endpoints[observer.ENDPOINT_X_FIRST]
                     x_request = Mock()
                     x_params = {"key": "reviewed-key", "budget": 120.}
+                    if x_pair:
+                        x_params["opposite_budget"] = 270.
+                    x_request.get.side_effect = lambda name, default, **kwargs: x_params.get(name, default)
                     x_request.get_str.side_effect = x_params.__getitem__
                     x_request.get_float.side_effect = x_params.__getitem__
                     expect_error(printer, "requires a verified Y corridor park", lambda: x_endpoint(x_request))
@@ -724,30 +729,47 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             if first_x:
                 park = toolhead.get_position()
                 miss = scenario.endswith("-miss")
+                first_miss = scenario.endswith("-first-miss")
                 endstop, _ = toolhead.get_kinematics().rails[0].get_endstops()[0]
                 native_wait = endstop.home_wait
+
+                x_legs = []
 
                 def x_drip(target, *args, **kwargs):
                     assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "y"
                     assert target[1] == park[1]
-                    if not miss:
+                    x_legs.append(target[0])
+                    second = len(x_legs) == 2
+                    if not miss or (x_pair and not second and not first_miss):
                         target = list(target)
-                        target[0] += 10.
+                        target[0] += -10. if second else 10.
                     return native_drip(target, *args, **kwargs)
 
                 def x_wait(*args, **kwargs):
                     when = native_wait(*args, **kwargs)
-                    return 0. if miss else when
+                    return 0. if miss and (first_miss or not x_pair or len(x_legs) == 2) else when
 
                 with (patch.object(toolhead, "drip_move", side_effect=x_drip) as seek,
                       patch.object(endstop, "home_wait", side_effect=x_wait),
                       patch.object(printer, "send_event", wraps=printer.send_event) as event):
                     x_endpoint(x_request)
-                seek.assert_called_once()
+                assert seek.call_count == (2 if x_pair and not first_miss else 1)
                 result = x_request.send.call_args.args[0]
-                assert result["outcome"] == ("no_trigger" if miss else "trigger"), result
+                expected = "pair_observed" if x_pair else "trigger"
+                assert result["outcome"] == ("no_trigger" if miss else expected), result
                 assert result["x_untrusted"] and result["y_retained"] and result["safe_to_rollback"], result
-                assert result["commanded_halt_xy"] == [-120. if miss else -110., 0.]
+                if first_miss:
+                    assert "release" not in result and len(result["legs"]) == 1
+                elif x_pair:
+                    assert result["release"]["commanded_xy"] == [5., 0.]
+                    assert result["legs"][1]["budget"] <= 270.
+                    if miss:
+                        assert "final_release" not in result
+                    else:
+                        assert result["trigger_to_trigger_xy"] == [265., 0.]
+                        assert result["final_release"]["commanded_xy"] == [-5., 0.]
+                else:
+                    assert result["commanded_halt_xy"] == [-120. if miss else -110., 0.]
                 assert not any(call.args[0] == "toolhead:set_position" for call in event.call_args_list)
                 expect_error(printer, "requires a verified Y corridor park", lambda: x_endpoint(x_request))
             if xmode:

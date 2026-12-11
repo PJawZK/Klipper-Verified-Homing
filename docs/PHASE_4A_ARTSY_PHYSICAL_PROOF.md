@@ -129,3 +129,12 @@ Option 17 runs the accepted normal Y sequence and parks at Y118.5, then prompts 
 The candidate requires a successful supervised Y park in that session and checks the X start counters and provenance against the end of the park. The native X rail supplies direction, speed and endstop. The one-shot observation captures trigger and halt counters (or a finite clean miss), confirms native stop and TMC restoration, and retains Y trust while leaving X unhomed. There is no release or return move. An X− stop can leave X in the restricted region even after original Klipper starts. Keep Y within the corridor until X is back in the clear region.
 
 The simulated live admission cases cover a hit and a clean miss, Y preservation, and rejection before park or on a second request. Do not infer a physical X travel span or X+ containment from this first observation.
+
+
+### Combined attended Y and X observation
+
+Option 18 uses the same verified Y and normal G-code park at Y118.5. Enter the X− ceiling for the actual starting pose and the X+ ceiling from the inward-release position. Confirm the whole displayed X sequence once. Both ceilings are constrained by the configured X span. The reverse ceiling can only decrease after checking inward displacement and rounding down to a motor step. Physical missed-trigger containment must cover both seeks and clearance must cover both releases.
+
+The candidate verifies continuity from the end of the Y park through X−, the 5 mm inward release, X+, and its final 5 mm inward release. A missed or near-limit first trigger suppresses all continuation. A missed or near-limit second trigger suppresses the final release. It reports the signed commanded X span and restores original Klipper. X is observation-only. Y remains fixed and trusted until rollback. Keep Y in the corridor if a fault stops the gantry in the restricted region.
+
+The first standalone X− run on Artsy contacted the intended endpoint after 142.6125 mm within its 150 mm ceiling, with zero commanded trigger-to-halt overrun and successful rollback. The combined fixture tests both confirmed triggers and either-leg misses. These results do not establish the physical X+ allowance. The owner selects both ceilings for the actual attended pose.

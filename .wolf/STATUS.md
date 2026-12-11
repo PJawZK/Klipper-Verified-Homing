@@ -4,9 +4,11 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Review and run opt-in option 17 from a physically clear starting pose with an owner-justified X− ceiling. Observe the first X− native stop with Y parked at 118.5 mm and confirm rollback.
+- Run option 18 with separately justified X− and X+ ceilings. Witness both X contacts, inward releases and clean rollback after verified Y and the Y118.5 park.
 
 ## Context
+
+- The first live X− observation hit the intended contact at 142.6125 mm commanded within the 150 mm ceiling. The owner witnessed it. Y stayed at 118.5 mm, driver restoration passed, X stayed unhomed and original Klipper recovered.
 
 - Artsy option 16 passed: normal G-code accepted Y at 2.675 mm, issued G1 to Y118.5 and read back 118.5 before clean rollback. The commanded Y displacement was 115.825 mm.
 

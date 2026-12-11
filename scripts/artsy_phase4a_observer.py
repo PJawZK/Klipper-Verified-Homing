@@ -358,14 +358,19 @@ def _release_pair(printer, ref, leg, motors, kin, distances):
 
 
 def observe_pair(printer, capability, report, first_budget, second_budget, *, adaptive=None,
-                 verification=None, previous=None, publish=False, axis=1):
+                 verification=None, previous=None, publish=False, axis=1, park=None):
     """Observe both endpoints, with optional isolated fixture verification."""
     from mcu import MCU_trsync
     from verified_homing import xy_displacement
 
-    if axis != 1 and (axis != 0 or verification is None or publish
-                      or not printer.lookup_object("toolhead").mcu.is_fileoutput()):
-        raise printer.command_error("Experimental X is isolated and observation-only")
+    if axis == 0:
+        isolated = verification is not None and printer.lookup_object("toolhead").mcu.is_fileoutput()
+        attended = (park is not None and capability is not None
+                    and capability is getattr(printer, "_artsy_x_observation", None))
+        if publish or not (isolated or attended):
+            raise printer.command_error("Experimental X requires an admitted observation-only scope")
+    elif axis != 1:
+        raise printer.command_error("Unsupported observation axis")
     direction = 1 if axis == 1 else -1
     other = 1 - axis
     report["safe_to_rollback"] = True
@@ -382,7 +387,7 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
                   release_distance=RELEASE_DISTANCE, release_speed=RELEASE_SPEED)
     origin = toolhead.get_position()[axis]
     report["safe_to_rollback"] = False
-    admission = (dict(observation=capability, observation_direction=1, observation_pair=True)
+    admission = (dict(observation=capability, observation_direction=direction, observation_pair=True)
                  if verification is None else dict(verification=verification))
     limits = sorted((origin + direction * first_budget,
                      origin - direction * (RELEASE_DISTANCE + second_budget)))
@@ -392,14 +397,16 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
         first = {"direction": direction, "budget": first_budget, "uart": []}
         report["legs"].append(first)
         report["stage"] = "first"
-        continuity = {} if previous is None else {
-            "expected_start": previous["final_release"]["end"],
-            "expected_provenance": previous["legs"][-1]["counter_provenance_after"],
-        }
+        continuity = dict(zip(("expected_start", "expected_provenance"), park)) if park is not None else {}
+        if previous is not None:
+            continuity = {
+                "expected_start": previous["final_release"]["end"],
+                "expected_provenance": previous["legs"][-1]["counter_provenance_after"],
+            }
         observe(printer, capability, first, first_budget, ref=ref, **continuity, **kwargs)
-        if previous is not None and (first["start"] != continuity["expected_start"]
+        if continuity and (first["start"] != continuity["expected_start"]
                                      or first["counter_provenance_after"] != continuity["expected_provenance"]):
-            raise printer.command_error("Counter continuity lost between verification runs")
+            raise printer.command_error("Counter continuity lost at the start of the first seek")
         if not first["leg_confirmed"]:
             raise printer.command_error("First seek stop or cleanup unconfirmed")
         if first["outcome"] == "no_trigger":
@@ -898,15 +905,26 @@ def install(printer, development=False, acceptance_key=""):
             raise printer.command_error("Verified Y is outside the X corridor")
         lo, hi = toolhead.get_kinematics().rails[0].get_range()
         budget = web_request.get_float("budget")
+        opposite = web_request.get("opposite_budget", None, types=(int, float))
         policy = AdaptiveSpan(lo, hi, 0., 0.)
         observation_context(printer, -1, budget, adaptive=policy, axis=0)
-        expected_start, expected_provenance = x_park
+        if opposite is not None:
+            observation_context(printer, 1, opposite, adaptive=policy, axis=0)
+        park = x_park
         x_park = None
         report = {"axis": "x", "direction": -1, "budget": budget, "uart": [],
                   "park_y": status["position"][1], "reference_accepted": False}
         try:
-            observe(printer, printer._artsy_x_observation, report, budget, adaptive=policy,
-                    axis=0, expected_start=expected_start, expected_provenance=expected_provenance)
+            if opposite is None:
+                observe(printer, printer._artsy_x_observation, report, budget, adaptive=policy,
+                        axis=0, expected_start=park[0], expected_provenance=park[1])
+            else:
+                # The X+ ceiling starts after release. Include that inward
+                # travel in the overall trigger-to-halt envelope.
+                pair_policy = AdaptiveSpan(lo, hi, RELEASE_DISTANCE, 0.)
+                report["opposite_ceiling"] = opposite
+                observe_pair(printer, printer._artsy_x_observation, report, budget, opposite,
+                             adaptive=pair_policy, axis=0, park=park)
             final = toolhead.get_status(printer.get_reactor().monotonic())
             report["y_retained"] = (final["homed_axes"] == "y" and final["position"][1] == report["park_y"])
             report["safe_to_rollback"] = report["safe_to_rollback"] and report["y_retained"]

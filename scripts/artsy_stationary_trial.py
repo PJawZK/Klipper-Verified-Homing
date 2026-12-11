@@ -47,7 +47,7 @@ BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 # Exact patched files from patches/artsy-phase4a-legacy.patch.
 PHASE4A_CORE = {
-    "klippy/toolhead.py": "3fdd0dd8facf9d40fdf37d97b2b43d60c602e470bb169128408422f1c90a7e04",
+    "klippy/toolhead.py": "196d444cd30219bbd14c9a850302c879e02c4816aa982cfdc7c503e2debe0690",
     "klippy/extras/homing.py": "c8abad61c1bd0f8f1968108a94c9e189c1b9ddb4b21ef820ca814d339cb2526f",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
     "klippy/extras/tmc.py": "a176a70a04858734bd2d573aa26d65a60104a5dd85ada9c7b438bd895236f90e",
@@ -1133,17 +1133,31 @@ def live_y_acceptance(api, profile, policy, count, key, *, timeout, target=None,
     return final
 
 
-def live_first_x(api, budget, key, *, timeout):
+def live_first_x(api, budget, key, *, timeout, opposite=None):
     from observer import ENDPOINT_X_FIRST
-    result = protected_motion_rpc(api, ENDPOINT_X_FIRST, {"key": key, "budget": budget}, timeout=timeout)
-    print("Physical X− endpoint observation:", json.dumps(result, sort_keys=True), flush=True)
+    params = {"key": key, "budget": budget}
+    if opposite is not None:
+        params["opposite_budget"] = opposite
+    result = protected_motion_rpc(api, ENDPOINT_X_FIRST, params, timeout=timeout)
+    print("Physical X endpoint observation:", json.dumps(result, sort_keys=True), flush=True)
     require(result.get("axis") == "x" and result.get("direction") == -1
-            and result.get("budget") == budget and result.get("leg_confirmed") is True
+            and result.get("budget") == budget
             and result.get("x_untrusted") is True and result.get("y_retained") is True
             and result.get("reference_accepted") is False
             and result.get("safe_to_rollback") is True
-            and result.get("outcome") in {"trigger", "no_trigger"}
             and "error" not in result, "X endpoint observation stop or restoration unconfirmed")
+    outcome = result.get("outcome")
+    if opposite is None:
+        require(result.get("leg_confirmed") is True and outcome in {"trigger", "no_trigger"},
+                "X endpoint observation stop or restoration unconfirmed")
+    else:
+        legs = result.get("legs", [])
+        require(result.get("opposite_ceiling") == opposite and 1 <= len(legs) <= 2
+                and all(leg.get("leg_confirmed") is True for leg in legs)
+                and (len(legs) == 1 or 0 < legs[1]["budget"] <= opposite)
+                and outcome in {"pair_observed", "no_trigger", "suspect_trigger"}
+                and (outcome != "pair_observed" or len(legs) == 2),
+                "Paired X stop or ceiling unconfirmed")
     (STATE / "motion-pending").unlink()
     return result
 
@@ -1171,7 +1185,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
         if acceptance_key:
             print("14 Verify and publish Y for stationary inspection  15 Verify and traverse Y+")
             print("16 Verify through normal G-code and park Y in the corridor")
-            print("17 Park verified Y, then offer one attended X− observation")
+            print("17 Park verified Y, then observe X−  18 Verify Y and observe both X endpoints")
         try:
             choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
         except EOFError:
@@ -1198,7 +1212,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
             continue
         if (choice not in {"1", "3", "5", "7", "8", "9", "10", "11", "12", "13"}
-                and (choice not in {"14", "15", "16", "17"} or not acceptance_key)):
+                and (choice not in {"14", "15", "16", "17", "18"} or not acceptance_key)):
             print("Select a menu number.")
             continue
         check_session_candidate(api, pid)
@@ -1327,7 +1341,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             adaptive_policy = proposed
             print(f"Saved learned comparison span {proposed.learned:.6f} mm.", flush=True)
             learning_samples.clear()
-        elif choice in {"14", "15", "16", "17"}:
+        elif choice in {"14", "15", "16", "17", "18"}:
             if adaptive_policy is None or adaptive_policy.learned is None:
                 print("Configure adaptive Y with an approved saved reference first.")
                 continue
@@ -1335,9 +1349,9 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             speed = adaptive_profile["mechanical_profile"]["speed"]
             timeout = 5 + count * (40 + 2 * adaptive_policy.ceiling / speed)
             target = None
-            if choice in {"15", "16", "17"}:
+            if choice in {"15", "16", "17", "18"}:
                 from observer import ARTSY_Y_PARK, TRAVERSE_SPEED
-            if choice in {"16", "17"}:
+            if choice in {"16", "17", "18"}:
                 target = ARTSY_Y_PARK
                 timeout += 10 + adaptive_policy.span / min(TRAVERSE_SPEED, speed)
                 print(f"After verified Y, issue one normal G1 to Y={target:g} mm. X and Z stay fixed.")
@@ -1371,8 +1385,8 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
                     "Y acceptance exceeds remaining session time")
             position = live_y_acceptance(api, adaptive_profile, adaptive_policy,
                                          count, acceptance_key, timeout=timeout, target=target,
-                                         normal_gcode=choice in {"16", "17"})
-            if choice == "17":
+                                         normal_gcode=choice in {"16", "17", "18"})
+            if choice in {"17", "18"}:
                 print(f"Verified Y parked at {position:.6f} mm. X and Z have stayed fixed.", flush=True)
                 settings = rpc(api, "objects/query", {"objects": {"configfile": ["settings"]}})
                 rail = settings["status"]["configfile"]["settings"]["stepper_x"]
@@ -1391,19 +1405,39 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
                 if not 0. < x_budget <= x_span or not math.isfinite(x_speed) or x_speed <= 0.:
                     print("Invalid X travel ceiling. Ending session.", flush=True)
                     return
-                print(f"One X− seek up to {x_budget:g} mm at {x_speed:g} mm/s. Confirm clear Z and safe exposure "
-                      "if the trigger never arrives. Keep hands clear. No release or reverse seek follows.")
+                opposite = None
+                if choice == "18":
+                    raw = read_session_input(
+                        "Authorized X+ ceiling from the inward release (mm, blank ends session): ",
+                        api, pid, motion_deadline).strip()
+                    try:
+                        opposite = float(raw)
+                    except ValueError:
+                        return
+                    if not 0. < opposite <= x_span:
+                        print("Invalid X+ travel ceiling. Ending session.", flush=True)
+                        return
+                    print(f"X− ≤ {x_budget:g} mm, inward release {RELEASE_DISTANCE:g} mm, "
+                          f"X+ ≤ {opposite:g} mm and final inward release on a valid X+ stop. "
+                          f"Seek speed is {x_speed:g} mm/s.")
+                else:
+                    print(f"One X− seek up to {x_budget:g} mm at {x_speed:g} mm/s.")
+                print("Confirm Z clearance and safe exposure if a trigger never arrives. Keep hands clear.")
                 print("After the seek, keep Y in the corridor until X is back in the clear region.")
-                if read_session_input("1 Execute the X− seek / anything else ends session: ",
+                if read_session_input("1 Execute the displayed X sequence / anything else ends session: ",
                                       api, pid, motion_deadline).strip() != "1":
                     return
                 check_session_candidate(api, pid)
                 timeout = 40 + x_budget / x_speed
+                if opposite is not None:
+                    timeout += 45 + opposite / x_speed
                 require(time.monotonic() + timeout < motion_deadline,
                         "X observation exceeds remaining session time")
-                result = live_first_x(api, x_budget, acceptance_key, timeout=timeout)
-                if result.get("limit_coincident"):
+                result = live_first_x(api, x_budget, acceptance_key, timeout=timeout, opposite=opposite)
+                if result.get("limit_coincident") or result["outcome"] == "suspect_trigger":
                     print("X trigger was near the limit. Treat it as inconclusive.", flush=True)
+                elif opposite is not None and result["outcome"] == "pair_observed":
+                    print(f"Observed commanded X span: {result['commanded_span']:.6f} mm.", flush=True)
                 return
             if target is not None:
                 print(f"Completed traverse at reported Y={position:.6f} mm. Starting rollback.", flush=True)
