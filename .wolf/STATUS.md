@@ -4,7 +4,7 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Review the actual slicer preamble, purge path and job envelope against the candidate X237 limit before heated validation.
+- Regenerate the reviewed Orca cube with a nozzle temperature wait before purge and explicit purge coordinate/extrusion modes. Confirm nozzle configuration and off-bed purge clearance before separately authorizing heat.
 
 ## Context
 - The cold-start report recorded X273.625 mm against 273.425 mm (+0.200 mm) and Y240.8125 mm against 240.81875 mm (−0.00625 mm). Both passed the existing 1 mm tolerance. The references and tolerance are unchanged.
