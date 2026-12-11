@@ -1,4 +1,5 @@
 import os
+from subprocess import TimeoutExpired
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -35,6 +36,15 @@ class NativeConfigTest(unittest.TestCase):
                 installer.edit_config(CONFIG_TEXT.replace(old, new))
         with self.assertRaises(installer.checks.TrialError):
             installer.edit_config(installer.edit_config(CONFIG_TEXT))
+
+    def test_copy_and_parser_timeout_name_the_operation_without_logging_payload(self):
+        expired = TimeoutExpired(["private argument"], 35)
+        with patch.object(installer.subprocess, "run", side_effect=expired):
+            with self.assertRaisesRegex(installer.checks.TrialError, "^clone pinned local Klipper repository timed out after 90s$"):
+                installer.as_owner("/usr/bin/git", "clone", "/private", deadline=90,
+                                   operation="clone pinned local Klipper repository")
+            with self.assertRaisesRegex(installer.checks.TrialError, "^parse proposed config timed out after 35s$"):
+                installer.parsed_config(Path("/private"), b"private config", proposed=True)
 
     def test_includes_or_macro_changes_fail_closed(self):
         running = {"stepper_x": {"position_max": "249.5"}, "stepper_z": {"position_max": "235.1"},

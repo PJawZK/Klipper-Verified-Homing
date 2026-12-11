@@ -104,12 +104,20 @@ def replace_config(data):
     atomic(CONFIG, data, stat.S_IMODE(info.st_mode), (info.st_uid, info.st_gid))
 
 
-def action(*args, deadline=25):
-    subprocess.run(args, timeout=deadline, check=True)
+def action(*args, deadline=25, operation=None, **options):
+    label = operation or Path(args[0]).name
+    print(f"Preflight: {label} (deadline {deadline}s)", flush=True)
+    try:
+        return subprocess.run(args, timeout=deadline, check=True, **options)
+    except subprocess.TimeoutExpired as error:
+        raise checks.TrialError(f"{label} timed out after {deadline}s") from error
+    except subprocess.CalledProcessError as error:
+        raise checks.TrialError(f"{label} failed (exit {error.returncode})") from error
 
 
-def as_owner(*args, deadline=60):
-    action("/usr/sbin/runuser", "-u", "biqu", "--", *map(str, args), deadline=deadline)
+def as_owner(*args, deadline=60, operation=None, **options):
+    return action("/usr/sbin/runuser", "-u", "biqu", "--", *map(str, args),
+                  deadline=deadline, operation=operation or Path(args[0]).name, **options)
 
 
 def baseline():
@@ -134,7 +142,7 @@ def native_status(objects):
     return checks.rpc(SOCKET, "objects/query", {"objects": objects}, timeout=4)["status"]
 
 
-def parsed_config(source, contents):
+def parsed_config(source, contents, *, proposed=False):
     # Exercise the native parser as biqu, with no reactor, MCU or config loading.
     code = """
 import json, sys
@@ -153,10 +161,9 @@ parsed = reader.read_main_config()
 reader._build_status(parsed)
 print(json.dumps(reader.get_status(0)["config"]))
 """
-    proc = subprocess.run(
-        ["/usr/sbin/runuser", "-u", "biqu", "--", str(checks.NEW_PY), "-I", "-B", "-c",
-         code, str(source / "klippy"), str(CONFIG)],
-        input=contents, capture_output=True, timeout=12, check=True)
+    proc = as_owner(checks.NEW_PY, "-I", "-B", "-c", code, source / "klippy", CONFIG,
+                    input=contents, capture_output=True, deadline=35,
+                    operation="parse proposed config" if proposed else "parse current config")
     return json.loads(proc.stdout)
 
 
@@ -192,6 +199,7 @@ def stage(job):
     require(not os.path.lexists(native), "Native staging destination already exists")
     require(checks.command("/usr/bin/git", "-C", str(checks.NEW_SRC), "rev-parse", "HEAD",
                            as_user=True) == checks.REVISION, "Staged source revision differs")
+    print("Preflight: verify staged tracked code and add-on fingerprints", flush=True)
     require(not checks.candidate_tracked_changes(), "Staged tracked files differ")
     # Staged config is intentionally unused. Check the reviewed add-on inputs.
     import hashlib
@@ -201,9 +209,24 @@ def stage(job):
             require(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest,
                     f"Reviewed staged add-on differs: {name}")
     require(checks.NEW_PY.is_file(), "Staged Python environment is missing")
-    as_owner("/usr/bin/mkdir", native)
-    as_owner("/usr/bin/cp", "-a", checks.NEW_SRC, source)
-    as_owner("/usr/bin/cp", "-a", checks.STAGED / "addons", native / "addons")
+    as_owner("/usr/bin/mkdir", native, operation="create isolated native source directory")
+    # Local clone hardlinks Git objects where possible and checks out only the
+    # pinned tracked tree. It does not recursively copy staged build/cache data.
+    as_owner("/usr/bin/git", "clone", "--local", "--no-checkout", "--", checks.NEW_SRC, source,
+             deadline=90, operation="clone pinned local Klipper repository")
+    as_owner("/usr/bin/git", "-C", source, "checkout", "--detach", checks.REVISION,
+             deadline=60, operation="check out pinned legacy source")
+    as_owner("/usr/bin/cp", "-a", checks.STAGED / "addons", native / "addons",
+             operation="copy staged add-ons")
+    for relative in ("klippy/extras/BDsensor.py", "klippy/extras/shaketune",
+                     "klippy/chelper/c_helper.so"):
+        staged = checks.NEW_SRC / relative
+        if not staged.exists() and relative.endswith("c_helper.so"):
+            continue
+        require(staged.exists() and not os.path.lexists(source / relative),
+                f"Staged runtime file missing or conflicts with tracked code: {relative}")
+        as_owner("/usr/bin/cp", "-a", staged, source / relative,
+                 operation=f"copy staged {Path(relative).name}")
     # Keep original loose extensions that are absent from the pinned candidate.
     source_extras = checks.ORIG_SRC / "klippy/extras"
     destination = source / "klippy/extras"
@@ -219,13 +242,13 @@ def stage(job):
     # Patches and modules are provided over the authenticated owner submission.
     # Run source writes as the eventual service account.
     for patch in ("artsy-phase4a-legacy.patch", "native-verified-homing-legacy.patch"):
-        as_owner("/usr/bin/git", "-C", source, "apply", job / patch)
+        as_owner("/usr/bin/git", "-C", source, "apply", job / patch, operation=f"apply {patch}")
     for payload, destination in (("extra.py", "extras/verified_homing.py"),
                                  ("kvh_pair_engine.py", "kvh_pair_engine.py"),
                                  ("verified_homing.py", "verified_homing.py")):
         path = source / "klippy" / destination
         require(not os.path.lexists(path), f"Candidate already supplies {destination}")
-        as_owner("/usr/bin/install", "-m", "0644", job / payload, path)
+        as_owner("/usr/bin/install", "-m", "0644", job / payload, path, operation=f"stage {payload}")
 
     return source
 
@@ -295,7 +318,7 @@ def install(job):
     (job / "original-unit.txt").write_text(checks.systemctl("cat", ORIGINAL))
     source = stage(job)
     compare_live_config(parsed_config(source, original), running)
-    expected_config = parsed_config(source, candidate)
+    expected_config = parsed_config(source, candidate, proposed=True)
     require(expected_config["verified_homing"] == OPTIONS
             and float(expected_config["stepper_x"]["position_max"]) == 237.,
             "Native include graph overrides intended candidate settings")
@@ -311,6 +334,7 @@ def install(job):
               + "\n")
     (job / "native-dropin.txt").write_text(dropin)
     atomic(RECEIPT, job.name.encode(), 0o600)
+    print("Cutover armed: stopping original Klipper", flush=True)
     checks.systemctl("stop", ORIGINAL, deadline=20)
     require(checks.stopped(ORIGINAL) and not checks.klippy_processes(),
             "Original host stop is unconfirmed")
@@ -444,6 +468,8 @@ def main():
         success = os.environ.get("SERVICE_RESULT") == "success"
         try:
             if mode == "install" and not success:
+                if not RECEIPT.exists():
+                    print("Preflight ended before service or config changes were armed.", flush=True)
                 rollback(job, automatic=True)
             result = ("installed-stationary" if mode == "install" else "rolled-back") if success else "failed"
         except Exception as error:
