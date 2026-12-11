@@ -7,6 +7,7 @@ _Updated 2026-12-11_
 - Run option 18 with a physically contained X span plus extension. Confirm the adaptive X− seek from a clear right-side start and clean release, reverse stop and rollback.
 
 ## Context
+- The 273.4375 mm adaptive X run completed its motion. The interrupted rollback report confirmed original service running and candidate inactive. It stopped before readiness verification completed and contained no final result. The next launcher can archive that partial report after confirming original readiness and Moonraker live.
 - The first live combined sequence logged 273.4125 mm commanded X span and clean rollback. The owner observed no physical issue. A subsequent menu editing report showed literal Backspace control bytes. Interactive worker submission now requests a dedicated PTY.
 
 - The first live X− observation hit the intended contact at 142.6125 mm commanded within the 150 mm ceiling. The owner witnessed it. Y stayed at 118.5 mm, driver restoration passed, X stayed unhomed and original Klipper recovered.

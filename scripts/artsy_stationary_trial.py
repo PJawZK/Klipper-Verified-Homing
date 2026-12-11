@@ -1611,16 +1611,22 @@ def archive_prior_attempt():
     files = {path.name for path in STATE.iterdir()}
     require(all(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.geteuid()
                 for path in STATE.iterdir()), "Prior trial files are not trusted")
-    basic = {"worker.py", "report", "result"}
-    allowed = basic | {"attempt", "baseline", "rollback-armed", "candidate-start", "measurement-pass", "session-complete"}
+    basic = {"worker.py", "report"}
+    allowed = basic | {"result", "attempt", "baseline", "rollback-armed", "candidate-start",
+                       "measurement-pass", "session-complete"}
     observer_files = {"phase4a", "observer.py", "verified_homing.py", "legacy.patch", "development-session"}
     require(basic <= files <= allowed | observer_files, "Prior trial has unexpected or missing evidence")
-    result = (STATE / "result").read_text().strip()
+    result = (STATE / "result").read_text().strip() if "result" in files else None
     report = (STATE / "report").read_text().splitlines()
-    preflight_only = (files <= basic | {"attempt"} | observer_files and result == "trial-failed"
+    preflight_only = (files <= basic | {"result", "attempt"} | observer_files and result == "trial-failed"
                       and "Rollback: preflight ended before service changes." in report)
+    interrupted_report = (result is None
+                          and {"development-session", "session-complete", "candidate-start"} <= files
+                          and "Rollback: candidate unit stopped. Checking Klippy process exclusivity." in report
+                          and "Rollback: original unit start completed; checking readiness and measurements." in report)
     ran_candidate = ({"baseline", "rollback-armed"} <= files
-                     and result in {"pass", "session-complete", "trial-failed", "rollback-unconfirmed"}
+                     and (result in {"pass", "session-complete", "trial-failed", "rollback-unconfirmed"}
+                          or interrupted_report)
                      and "Original fenced and stopped. Starting one bounded stationary candidate." in report)
     require(preflight_only or ran_candidate, "Prior trial outcome is not eligible for archival")
     require(not queued(SUPERVISOR) and (property_of(SUPERVISOR, "LoadState") == "not-found"

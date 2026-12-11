@@ -434,6 +434,29 @@ class StationaryTrialTest(unittest.TestCase):
         }.items():
             (state / name).write_text(value)
 
+    def test_interrupted_rollback_report_requires_live_readiness_before_archival(self):
+        with tempfile.TemporaryDirectory() as parent:
+            state = Path(parent) / "trial"
+            state.mkdir()
+            self.previous_candidate_timeout(state)
+            (state / "result").unlink()
+            for name in ("development-session", "session-complete", "candidate-start"):
+                (state / name).touch()
+            with (state / "report").open("a") as report:
+                report.write("Rollback: candidate unit stopped. Checking Klippy process exclusivity.\n"
+                             "Rollback: original unit start completed; checking readiness and measurements.\n")
+            with (patch.object(trial, "STATE", state),
+                  patch.object(trial, "check_moonraker") as moonraker):
+                moonraker.side_effect = trial.TrialError("Moonraker unavailable")
+                with self.assertRaisesRegex(trial.TrialError, "Moonraker unavailable"):
+                    trial.archive_prior_attempt()
+                self.assertTrue(state.exists())
+                moonraker.side_effect = None
+                trial.archive_prior_attempt()
+            saved, = Path(parent).glob("trial.archived-*")
+            self.assertFalse((saved / "result").exists())
+            self.assertFalse(state.exists())
+
     def test_candidate_timeout_can_be_archived_after_verified_recovery(self):
         with tempfile.TemporaryDirectory() as parent:
             state = Path(parent) / "trial"
