@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# JZ-Main only. Submit the one-time cutover to PID 1 and collect its private report.
+set -euo pipefail
+umask 077
+mode=${1:-install}
+worker_rev=${2:?Supply the reviewed installer commit}
+worker_hash=${3:?Supply the reviewed worker SHA256}
+target=${KVH_SSH_TARGET:?Set the Artsy SSH destination}
+[[ $mode =~ ^(install|rollback|collect)$ && $worker_rev =~ ^[0-9a-f]{40}$ &&
+   $worker_hash =~ ^[0-9a-f]{64}$ && $target =~ ^[[:alnum:]_][[:alnum:]_.@-]*$ ]]
+desktop=$(xdg-user-dir DESKTOP 2>/dev/null || true)
+desktop=${desktop:-"$HOME/Desktop"}
+test -d "$desktop"
+report="$desktop/Artsy-Native-Installation.txt"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+ssh_args=(-o StrictHostKeyChecking=yes -o ConnectTimeout=5 -o ServerAliveInterval=5
+          -o ServerAliveCountMax=2 -o ControlMaster=auto -o ControlPersist=90
+          -o "ControlPath=$work/ssh" -o PreferredAuthentications=password,keyboard-interactive
+          -o PubkeyAuthentication=no)
+
+if [[ $mode == collect ]]; then
+    attempt=$(sed -n 's/^Attempt: //p' "$report" | head -n 1)
+    [[ $attempt =~ ^[0-9a-f]{32}$ ]]
+else
+    attempt=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    printf 'Artsy native %s\nAttempt: %s\n' "$mode" "$attempt" >"$report"
+    chmod 600 "$report"
+    upstream=https://raw.githubusercontent.com/PJawZK/Klipper-Verified-Homing
+    reviewed="$upstream/99e40be0de0198543c85fcc43eb1989cac70e646"
+    curl -fsSLo artsy_native_install.py "$upstream/$worker_rev/scripts/artsy_native_install.py"
+    printf '%s  artsy_native_install.py\n' "$worker_hash" | sha256sum -c
+    curl -fsSLo artsy_stationary_trial.py "$reviewed/scripts/artsy_stationary_trial.py"
+    curl -fsSLo artsy-phase4a-legacy.patch "$reviewed/patches/artsy-phase4a-legacy.patch"
+    curl -fsSLo native-verified-homing-legacy.patch "$reviewed/patches/native-verified-homing-legacy.patch"
+    curl -fsSLo extra.py "$reviewed/extras/verified_homing.py"
+    curl -fsSLo kvh_pair_engine.py "$reviewed/scripts/artsy_phase4a_observer.py"
+    curl -fsSLo verified_homing.py "$reviewed/offline/verified_homing.py"
+    sha256sum -c <<'HASHES'
+b042147bb159b262653cde40b59a40b8fce77b3eb5fd78f0b6e990a08deb06fe  artsy_stationary_trial.py
+171fba6a0e8e36065ab19e46006545c25087246815a5227081c2d0cbe9205fea  artsy-phase4a-legacy.patch
+a70c05f7319fd3f3a61c564d07f6fe7d63960c059b59f0430ebc03854bf2339a  native-verified-homing-legacy.patch
+148f637c429540ec762cd2a37a57cfe3020afc5d8ffc9a3b2f7b5656f4e0b5eb  extra.py
+9ccaa4f39cdc997fc00e11609a8d1f15fbaedb280b8c446fcf45663024ce5eb9  kvh_pair_engine.py
+daabee1d7ac0d91c9c79c2d7fcd744218cc091c87b9a400294364b13cfa6a5dd  verified_homing.py
+HASHES
+    tar -czf payload.tar.gz artsy_native_install.py artsy_stationary_trial.py \
+        artsy-phase4a-legacy.patch native-verified-homing-legacy.patch extra.py \
+        kvh_pair_engine.py verified_homing.py
+    bootstrap='import io,subprocess,sys,tarfile,tempfile
+from pathlib import Path
+payload=sys.stdin.buffer.read(1048577)
+assert 0<len(payload)<=1048576
+with tempfile.TemporaryDirectory() as directory:
+    with tarfile.open(fileobj=io.BytesIO(payload),mode="r:gz") as archive:
+        for name in ("artsy_native_install.py","artsy_stationary_trial.py"):
+            member=archive.getmember(name)
+            assert member.isfile() and 0<member.size<=1048576
+            Path(directory,name).write_bytes(archive.extractfile(member).read())
+    sys.exit(subprocess.run(["/usr/bin/python3","-I","-B",str(Path(directory,"artsy_native_install.py")),"submit",*sys.argv[1:]],input=payload).returncode)'
+    printf -v remote 'sudo -n /usr/bin/python3 -I -B -c %q %q %q' "$bootstrap" "$mode" "$attempt"
+    printf '%s\n' 'Be beside Artsy with the power cutoff within reach. Keep heaters off, virtual SD idle and all HBB buttons untouched.' \
+        'SSH password entry authorizes this stationary service change. Normal firmware initialization will occur.'
+    if ! ssh "${ssh_args[@]}" -T -- "$target" "$remote" <payload.tar.gz 2>&1 | tee -a "$report"; then
+        printf '%s\n' 'Submission was not confirmed. Collecting by attempt ID without resubmitting.' | tee -a "$report"
+    fi
+fi
+
+collect="d=/var/lib/kvh-artsy-native/$attempt; test -r \"\$d/result\" || exit 3; cat \"\$d/report\""
+for ((poll=0; poll<100; poll++)); do
+    batch=yes
+    if (( poll == 0 )); then batch=no; fi
+    if ssh "${ssh_args[@]}" -o "BatchMode=$batch" -T -- "$target" "$collect" >result.txt 2>/dev/null; then
+        { printf 'Artsy native installation report\nAttempt: %s\n' "$attempt"; cat result.txt; } >"$report"
+        cat result.txt
+        printf '\nPrivate report: %s\n' "$report"
+        grep -Eq '^FINAL: (installed-stationary|rolled-back)$' result.txt
+        exit
+    fi
+    sleep 4
+done
+printf 'No final report was retrieved for attempt %s. Use collect to resume.\nPrivate report: %s\n' "$attempt" "$report" | tee -a "$report"
+exit 3
