@@ -171,7 +171,7 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
                     "artsy-accept-live-first-x-miss", "artsy-accept-live-x-pair",
                     "artsy-accept-live-x-pair-miss", "artsy-accept-live-x-pair-first-miss", "artsy-accept-live-x-pair-adaptive", "artsy-verify-xy-clear",
                     "artsy-verify-xy-corridor", "artsy-verify-xy-short-span",
-                    "artsy-verify-xy-print-handoff"):
+                    "artsy-verify-xy-print-handoff", "artsy-accept-live-xy"):
         check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -651,7 +651,8 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             stack.enter_context(patch.object(toolhead, "finish_homing_reference", native_finish))
             stack.enter_context(patch.object(observer, "_is_live_host", return_value=False))
             printer._artsy_y_observation = None
-            x_pair = scenario.startswith("artsy-accept-live-x-pair")
+            direct_x_accept = scenario == "artsy-accept-live-xy"
+            x_pair = direct_x_accept or scenario.startswith("artsy-accept-live-x-pair")
             adaptive_x = scenario.endswith("-adaptive")
             first_x = x_pair or scenario.startswith("artsy-accept-live-first-x")
             normal_trial = scenario == "artsy-accept-live-normal-command" or first_x
@@ -667,11 +668,12 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             if live:
                 webhooks = printer.lookup_object("webhooks")
                 with patch.object(webhooks, "register_endpoint") as register:
-                    observer.install(printer, development=True, acceptance_key="reviewed-key")
+                    observer.install(printer, development=True, acceptance_key="reviewed-key",
+                                     x_acceptance=direct_x_accept)
                 endpoints = {call.args[0]: call.args[1] for call in register.call_args_list}
                 endpoint = endpoints[observer.ENDPOINT_VERIFY_Y]
                 if first_x:
-                    x_endpoint = endpoints[observer.ENDPOINT_X_FIRST]
+                    x_endpoint = endpoints[observer.ENDPOINT_X_ACCEPT if direct_x_accept else observer.ENDPOINT_X_FIRST]
                     x_request = Mock()
                     x_params = {"key": "reviewed-key", "budget": 120.}
                     if x_pair:
@@ -680,6 +682,7 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                         x_params.update(budget=290., opposite_budget=290., extension=6.5, commissioning=True)
                     x_request.get.side_effect = lambda name, default, **kwargs: x_params.get(name, default)
                     x_request.get_str.side_effect = x_params.__getitem__
+                    x_request.get_dict.side_effect = x_params.__getitem__
                     x_request.get_float.side_effect = x_params.__getitem__
                     expect_error(printer, "requires a verified Y corridor park", lambda: x_endpoint(x_request))
                 stack.enter_context(patch.object(observer, "_is_live_host", return_value=True))
@@ -800,6 +803,10 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                     toolhead.wait_moves()
                     assert toolhead.get_position()[1] == 4.5
             if first_x:
+                if direct_x_accept:
+                    x_policy = observer.adaptive_policy(printer, 19., 1., learned=273.425, axis=0)
+                    x_params.update(extension=19., tolerance=1., learned=273.425, x_max=237.,
+                                    profile=observer.adaptive_profile(printer, x_policy, axis=0))
                 park = toolhead.get_position()
                 miss = scenario.endswith("-miss")
                 first_miss = scenario.endswith("-first-miss")
@@ -815,7 +822,7 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                     second = len(x_legs) == 2
                     if not miss or (x_pair and not second and not first_miss):
                         target = list(target)
-                        target[0] += -10. if second else 10.
+                        target[0] += (-16.575 if direct_x_accept else -10.) if second else 10.
                     return native_drip(target, *args, **kwargs)
 
                 def x_wait(*args, **kwargs):
@@ -830,23 +837,27 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 result = x_request.send.call_args.args[0]
                 expected = "pair_observed" if x_pair else "trigger"
                 assert result["outcome"] == ("no_trigger" if miss else expected), result
-                assert result["x_untrusted"] and result["y_retained"] and result["safe_to_rollback"], result
+                assert result["x_untrusted"] is not direct_x_accept
+                assert result["y_retained"] and result["safe_to_rollback"], result
+                if direct_x_accept:
+                    assert result["homed_axes"] == "xy" and result["reference_accepted"]
+                    assert abs(result["accepted_x"] - 234.425) < 1.e-9
                 if first_miss:
                     assert "release" not in result and len(result["legs"]) == 1
                 elif x_pair:
                     assert result["release"]["commanded_xy"] == [5., 0.]
-                    assert result["legs"][1]["budget"] <= (285. if adaptive_x else 270.)
+                    assert result["legs"][1]["budget"] <= (285. if adaptive_x or direct_x_accept else 270.)
                     if adaptive_x:
                         assert result["search_extension"] == 6.5
                         assert result["legs"][0]["trigger_distance"] == 280.
                     if miss:
                         assert "final_release" not in result
                     else:
-                        assert result["trigger_to_trigger_xy"] == [280. if adaptive_x else 265., 0.]
+                        assert result["trigger_to_trigger_xy"] == [273.425 if direct_x_accept else 280. if adaptive_x else 265., 0.]
                         assert result["final_release"]["commanded_xy"] == [-5., 0.]
                 else:
                     assert result["commanded_halt_xy"] == [-120. if miss else -110., 0.]
-                assert not any(call.args[0] == "toolhead:set_position" for call in event.call_args_list)
+                assert any(call.args[0] == "toolhead:set_position" for call in event.call_args_list) is direct_x_accept
                 if adaptive_x:
                     x_legs.clear()
                     with (patch.object(toolhead, "drip_move", side_effect=x_drip),

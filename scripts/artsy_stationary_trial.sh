@@ -85,6 +85,8 @@ case "$action" in
       if $development; then mode=submit-session; fi
       python3 -I - "$worker" "$2" "$3" "$4" "${KVH_ARTSY_ACCEPT_Y:-0}" >"$work/worker.py" <<'PYTHON'
 import base64
+import json
+import os
 from pathlib import Path
 import sys
 worker, *files = map(Path, sys.argv[1:-1])
@@ -97,6 +99,12 @@ assert source.count("PHASE4A_PAYLOAD = None") == 1
 if acceptance == "1":
     assert source.count("LIVE_Y_ACCEPTANCE = False") == 1
     source = source.replace("LIVE_Y_ACCEPTANCE = False", "LIVE_Y_ACCEPTANCE = True", 1)
+proposal_path = os.environ.get("KVH_ARTSY_X_PROPOSAL")
+if proposal_path:
+    assert acceptance == "1"
+    proposal = json.loads(Path(proposal_path).read_text())
+    assert source.count("LIVE_X_PROPOSAL = None") == 1
+    source = source.replace("LIVE_X_PROPOSAL = None", "LIVE_X_PROPOSAL = " + repr(proposal), 1)
 print(source.replace("PHASE4A_PAYLOAD = None", "PHASE4A_PAYLOAD = " + repr(payload), 1))
 PYTHON
       worker="$work/worker.py"

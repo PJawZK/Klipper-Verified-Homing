@@ -47,7 +47,7 @@ BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 # Exact patched files from patches/artsy-phase4a-legacy.patch.
 PHASE4A_CORE = {
-    "klippy/toolhead.py": "cec3814474c0589fb6997efff89fac3c5e17fc48cee5b841d1a99c168601afb0",
+    "klippy/toolhead.py": "26f1aae52334ebfaaa452c5f8c91093561c2d906295652d32fa1a7344281ae11",
     "klippy/extras/homing.py": "d728dfbc31a0a58075be68b43e8c3987e298b555f3cb2b4e919e2c76e6a0d50c",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
     "klippy/extras/tmc.py": "a176a70a04858734bd2d573aa26d65a60104a5dd85ada9c7b438bd895236f90e",
@@ -56,6 +56,7 @@ PHASE4A_CORE = {
 # Populated by the independently reviewed owner launcher, never by stationary mode.
 PHASE4A_PAYLOAD = None
 LIVE_Y_ACCEPTANCE = False
+LIVE_X_PROPOSAL = None
 # Accepted Phase 3B.2 export manifest. Fingerprints only.
 INPUTS = {
     'addons/shaketune/__init__.py':
@@ -1233,6 +1234,48 @@ def commission_x(api, pid, deadline, key, profile):
                 print("X reference saved. Select 1 for a fresh comparison or 6 to finish.", flush=True)
 
 
+def live_x_acceptance(api, key, proposal, *, deadline):
+    from observer import ENDPOINT_ADAPTIVE_CONFIG, ENDPOINT_X_ACCEPT, RELEASE_DISTANCE
+    from verified_homing import AdaptiveSpan, released_position
+
+    anchor = proposal["anchor"]
+    upper = proposal["candidate_x_max"]
+    learned = proposal["learned_span"]
+    tolerance = proposal["comparison_tolerance"]
+    ceiling = proposal["search_ceiling"]
+    extension = ceiling - (upper - anchor)
+    policy = AdaptiveSpan(anchor, upper, extension, tolerance, learned)
+    released_position(policy, anchor, -1, 1, learned, -RELEASE_DISTANCE, require_working_fit=True)
+    profile = rpc(api, ENDPOINT_ADAPTIVE_CONFIG, {"axis": "x", "extension": extension,
+                                                 "tolerance": tolerance})
+    observed = proposal["observed_motion"]
+    mechanical = profile["mechanical_profile"]
+    require(profile["low"] == anchor and profile["high"] == upper
+            and (mechanical["speed"], mechanical["sgthrs"], mechanical["release_speed"],
+                 mechanical["release_settle"]) ==
+                (observed["speed"], observed["sgthrs"], observed["release_speed"], observed["release_settle"]),
+            "Candidate X settings differ from the witnessed proposal")
+    timeout = 85 + 2 * ceiling / mechanical["speed"]
+    require(time.monotonic() + timeout < deadline, "X acceptance exceeds remaining session time")
+    result = protected_motion_rpc(api, ENDPOINT_X_ACCEPT, {
+        "key": key, "extension": extension, "tolerance": tolerance, "learned": learned,
+        "profile": profile, "x_max": upper,
+    }, timeout=timeout)
+    print("Live XY acceptance:", json.dumps(result, sort_keys=True), flush=True)
+    require(result.get("safe_to_rollback") is True and result.get("y_retained") is True,
+            "X acceptance cleanup or Y retention unconfirmed")
+    if result.get("reference_accepted") is False and result.get("homed_axes") == "y":
+        (STATE / "motion-pending").unlink()
+        raise TrialError("X comparison rejected the reference")
+    require(result.get("reference_accepted") is True and result.get("homed_axes") == "xy",
+            "X publication unconfirmed")
+    status = rpc(api, "objects/query", {"objects": {"toolhead": ["homed_axes", "position"]}})["status"]["toolhead"]
+    require(status["homed_axes"] == "xy" and status["position"][:2] == [result["accepted_x"], result["park_y"]],
+            "Final candidate XY readback differs from the accepted coordinates")
+    (STATE / "motion-pending").unlink()
+    return status["position"][:2]
+
+
 def development_session(api, pid, motion_deadline, *, acceptance_key=""):
     from observer import (BUDGET, CURRENT, SPEED, THRESHOLD, PAIR_BUDGET,
                           RELEASE_DISTANCE, RELEASE_SPEED, RELEASE_SETTLE)
@@ -1247,17 +1290,21 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
     reviewed_pair = None
     double_check = False
     while True:
-        print(f"Independent Y+ / Y- settings: {budget:g} mm, {SPEED:g} mm/s, {CURRENT:g} A, SGTHRS {THRESHOLD}")
-        print("1 Observe Y+  2 Set independent search ceiling  3 Release XY  4 Latest  5 Status  6 End session")
-        print("7 Observe Y-  8 Observe combined Y+ / release / Y- (requires independent Y- trigger)")
-        print("9 Configure adaptive Y  10 Observe adaptive Y")
-        print("11 Review latest pair for learning  12 Review and save learned span")
-        print("13 Select adaptive mode (current: " + ("Always double-check" if double_check else "Auto") + ")")
-        if acceptance_key:
-            print("14 Verify and publish Y for stationary inspection  15 Verify and traverse Y+")
-            print("16 Verify through normal G-code and park Y in the corridor")
-            print("17 Park verified Y, then observe X−  18 Verify Y and observe both X endpoints")
-            print("19 Commission or compare an X reference")
+        if LIVE_X_PROPOSAL is not None:
+            print("5 Status  6 End  9 Configure adaptive Y  13 Select adaptive mode")
+            print("20 Verify Y, park, then accept the approved X reference")
+        else:
+            print(f"Independent Y+ / Y- settings: {budget:g} mm, {SPEED:g} mm/s, {CURRENT:g} A, SGTHRS {THRESHOLD}")
+            print("1 Observe Y+  2 Set independent search ceiling  3 Release XY  4 Latest  5 Status  6 End session")
+            print("7 Observe Y-  8 Observe combined Y+ / release / Y- (requires independent Y- trigger)")
+            print("9 Configure adaptive Y  10 Observe adaptive Y")
+            print("11 Review latest pair for learning  12 Review and save learned span")
+            print("13 Select adaptive mode (current: " + ("Always double-check" if double_check else "Auto") + ")")
+            if acceptance_key:
+                print("14 Verify and publish Y for stationary inspection  15 Verify and traverse Y+")
+                print("16 Verify through normal G-code and park Y in the corridor")
+                print("17 Park verified Y, then observe X−  18 Verify Y and observe both X endpoints")
+                print("19 Commission or compare an X reference")
         try:
             choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
         except EOFError:
@@ -1265,6 +1312,9 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             return
         if choice == "6":
             return
+        if LIVE_X_PROPOSAL is not None and choice not in {"5", "9", "13", "20"}:
+            print("Select a menu number.")
+            continue
         if choice == "2":
             try:
                 requested = float(read_session_input(f"Search ceiling in mm (up to {BUDGET:g}): ",
@@ -1283,8 +1333,9 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
         if choice == "4":
             print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
             continue
-        if (choice not in {"1", "3", "5", "7", "8", "9", "10", "11", "12", "13"}
-                and (choice not in {"14", "15", "16", "17", "18", "19"} or not acceptance_key)):
+        if ((choice not in {"1", "3", "5", "7", "8", "9", "10", "11", "12", "13"}
+                and (choice not in {"14", "15", "16", "17", "18", "19", "20"} or not acceptance_key))
+                or (choice == "20" and LIVE_X_PROPOSAL is None)):
             print("Select a menu number.")
             continue
         check_session_candidate(api, pid)
@@ -1413,7 +1464,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             adaptive_policy = proposed
             print(f"Saved learned comparison span {proposed.learned:.6f} mm.", flush=True)
             learning_samples.clear()
-        elif choice in {"14", "15", "16", "17", "18", "19"}:
+        elif choice in {"14", "15", "16", "17", "18", "19", "20"}:
             if adaptive_policy is None or adaptive_policy.learned is None:
                 print("Configure adaptive Y with an approved saved reference first.")
                 continue
@@ -1421,9 +1472,9 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             speed = adaptive_profile["mechanical_profile"]["speed"]
             timeout = 5 + count * (40 + 2 * adaptive_policy.ceiling / speed)
             target = None
-            if choice in {"15", "16", "17", "18", "19"}:
+            if choice in {"15", "16", "17", "18", "19", "20"}:
                 from observer import ARTSY_Y_PARK, TRAVERSE_SPEED
-            if choice in {"16", "17", "18", "19"}:
+            if choice in {"16", "17", "18", "19", "20"}:
                 target = ARTSY_Y_PARK
                 timeout += 10 + adaptive_policy.span / min(TRAVERSE_SPEED, speed)
                 print(f"After verified Y, issue one normal G1 to Y={target:g} mm. X and Z stay fixed.")
@@ -1457,7 +1508,19 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
                     "Y acceptance exceeds remaining session time")
             position = live_y_acceptance(api, adaptive_profile, adaptive_policy,
                                          count, acceptance_key, timeout=timeout, target=target,
-                                         normal_gcode=choice in {"16", "17", "18", "19"})
+                                         normal_gcode=choice in {"16", "17", "18", "19", "20"})
+            if choice == "20":
+                print(f"Y is parked at {position:g}. X working maximum {LIVE_X_PROPOSAL['candidate_x_max']:g} mm, "
+                      f"witnessed span {LIVE_X_PROPOSAL['learned_span']:g} mm, "
+                      f"X seek ceiling {LIVE_X_PROPOSAL['search_ceiling']:g} mm.")
+                print("Confirm containment of both X seeks, both inward releases and clear Z. Keep hands clear.")
+                if read_session_input("1 Compare and accept X / anything else ends session: ",
+                                      api, pid, motion_deadline).strip() != "1":
+                    return
+                check_session_candidate(api, pid)
+                xpos, ypos = live_x_acceptance(api, acceptance_key, LIVE_X_PROPOSAL, deadline=motion_deadline)
+                print(f"Verified XY readback: X={xpos:.6f}, Y={ypos:.6f}, homed_axes=xy.", flush=True)
+                return
             if choice in {"17", "18", "19"}:
                 print(f"Verified Y parked at {position:.6f} mm. X and Z have stayed fixed.", flush=True)
                 settings = rpc(api, "objects/query", {"objects": {"configfile": ["settings"]}})
@@ -1578,6 +1641,17 @@ def switch(phase4a=False, development=False):
     require(not property_of(ORIGINAL, "DropInPaths"), "Original service drop-ins changed")
     print("Preflight: checking the staged Klipper revision, source and manifest.", flush=True)
     check_inputs()
+    candidate_config = NEW_CFG
+    if LIVE_X_PROPOSAL is not None:
+        require(development and phase4a and LIVE_Y_ACCEPTANCE, "X overlay requires an authorized development session")
+        upper = LIVE_X_PROPOSAL["candidate_x_max"]
+        require(type(upper) in (float, int) and math.isfinite(upper)
+                and LIVE_X_PROPOSAL["anchor"] == -34. and -34. < upper < 249.5,
+                "Invalid Artsy candidate X overlay")
+        candidate_config = STATE / "candidate-x.cfg"
+        with candidate_config.open("x") as overlay:
+            overlay.write(f"[include {NEW_CFG}]\n\n[stepper_x]\nposition_max: {upper:.12g}\n")
+        candidate_config.chmod(0o644)
     launcher = ["-I", "-B", str(phase4a_launcher())] if phase4a else []
     print("Reviewed staged manifest verified; checking original host status.", flush=True)
     original_pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
@@ -1609,15 +1683,17 @@ def switch(phase4a=False, development=False):
     acceptance_key = os.urandom(24).hex() if development and LIVE_Y_ACCEPTANCE else ""
     if acceptance_key:
         session_env.append(f"--setenv=KVH_ARTSY_ACCEPTANCE_KEY={acceptance_key}")
+    if LIVE_X_PROPOSAL is not None:
+        session_env.append("--setenv=KVH_ARTSY_X_ACCEPTANCE=1")
     command("/usr/bin/systemd-run", "--quiet", f"--unit={CANDIDATE}",
             "--property=Type=exec", "--property=Restart=no",
             f"--property=RuntimeMaxSec={candidate_runtime}", *session_env,
             "--property=TimeoutStopSec=8s", "--property=KillMode=control-group",
             "--property=UMask=0077", "--property=User=biqu",
             f"--property=WorkingDirectory={NEW_SRC}", f"--setenv=HOME={HOME}",
-            str(NEW_PY), *launcher, str(NEW_SRC / "klippy/klippy.py"), str(NEW_CFG),
+            str(NEW_PY), *launcher, str(NEW_SRC / "klippy/klippy.py"), str(candidate_config),
             "-I", str(candidate_pty), "-l", str(candidate_log(stamp)), "-a", str(candidate_socket))
-    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 40 if development else 24,
+    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, candidate_config, candidate_socket, 40 if development else 24,
                 log=candidate_log(stamp), began=began)
     if phase4a:
         compare(original, settled_snapshot(candidate_socket, True, fresh_observer=True),
@@ -1696,7 +1772,7 @@ def archive_prior_attempt():
     basic = {"worker.py", "report"}
     allowed = basic | {"result", "attempt", "baseline", "rollback-armed", "candidate-start",
                        "measurement-pass", "session-complete"}
-    observer_files = {"phase4a", "observer.py", "verified_homing.py", "legacy.patch", "development-session"}
+    observer_files = {"phase4a", "observer.py", "verified_homing.py", "legacy.patch", "development-session", "candidate-x.cfg"}
     require(basic <= files <= allowed | observer_files, "Prior trial has unexpected or missing evidence")
     result = (STATE / "result").read_text().strip() if "result" in files else None
     report = (STATE / "report").read_text().splitlines()

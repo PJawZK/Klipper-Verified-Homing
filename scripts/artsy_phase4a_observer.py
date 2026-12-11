@@ -26,6 +26,7 @@ ENDPOINT_NEGATIVE = "kvh/observe_artsy_y_negative"
 ENDPOINT_PAIR = "kvh/observe_artsy_y_pair"
 ENDPOINT_ADAPTIVE = "kvh/observe_artsy_y_adaptive"
 ENDPOINT_VERIFY_Y = "kvh/verify_artsy_y"
+ENDPOINT_X_ACCEPT = "kvh/accept_artsy_x"
 ENDPOINT_X_FIRST = "kvh/observe_artsy_x_first"
 ENDPOINT_ADAPTIVE_CONFIG = "kvh/artsy_adaptive_config"
 LIMIT_GUARD = 0.25
@@ -371,7 +372,9 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
         isolated = verification is not None and printer.lookup_object("toolhead").mcu.is_fileoutput()
         attended = (park is not None and capability is not None
                     and capability is getattr(printer, "_artsy_x_observation", None))
-        if not (isolated or attended) or (not isolated and (publish or first_direction is not None)):
+        live_acceptance = (verification is not None and park is not None and publish
+                           and getattr(printer, "_kvh_x_acceptance_active", False))
+        if not (isolated or attended or live_acceptance) or (not isolated and first_direction is not None):
             raise printer.command_error("Experimental X requires an admitted observation-only scope")
     elif axis != 1:
         raise printer.command_error("Unsupported observation axis")
@@ -786,7 +789,7 @@ def adaptive_profile(printer, policy, *, fixture=False, axis=1):
     }
 
 
-def install(printer, development=False, acceptance_key=""):
+def install(printer, development=False, acceptance_key="", x_acceptance=False):
     capability = printer._artsy_y_observation = object()
     printer._artsy_dev_session = development
     available = True
@@ -1020,6 +1023,43 @@ def install(printer, development=False, acceptance_key=""):
         logging.info("Artsy X endpoint observation: %s", json.dumps(report, sort_keys=True))
         web_request.send(report)
 
+    def accept_x(web_request):
+        from verified_homing import released_position
+
+        nonlocal x_park
+        if (x_park is None or printer.is_shutdown()
+                or not hmac.compare_digest(web_request.get_str("key"), acceptance_key)):
+            raise printer.command_error("X acceptance requires a verified Y corridor park")
+        toolhead = printer.lookup_object("toolhead")
+        status = toolhead.get_status(printer.get_reactor().monotonic())
+        if status["homed_axes"] != "y" or status["position"][1] != ARTSY_Y_PARK:
+            raise printer.command_error("X acceptance requires Y at the confirmed corridor park")
+        policy = adaptive_policy(printer, web_request.get_float("extension"),
+                                 web_request.get_float("tolerance"), web_request.get_float("learned"), axis=0)
+        profile = adaptive_profile(printer, policy, axis=0)
+        if profile != web_request.get_dict("profile") or policy.high != web_request.get_float("x_max"):
+            raise printer.command_error("Candidate X configuration differs from the approved proposal")
+        released_position(policy, policy.low, -1, 1, policy.learned, -RELEASE_DISTANCE,
+                          require_working_fit=True)
+        park = x_park
+        x_park = None
+        report = {"axis": "x", "park_y": ARTSY_Y_PARK}
+        printer._kvh_x_acceptance_active = True
+        try:
+            observe_pair(printer, None, report, policy.ceiling, policy.ceiling, adaptive=policy,
+                         verification=printer._artsy_y_verification, publish=True, axis=0, park=park)
+        except Exception as error:
+            report["error"] = str(error)
+        finally:
+            printer._kvh_x_acceptance_active = False
+        final = toolhead.get_status(printer.get_reactor().monotonic())
+        report["homed_axes"] = final["homed_axes"]
+        report["y_retained"] = ("y" in final["homed_axes"] and final["position"][1] == ARTSY_Y_PARK)
+        report["safe_to_rollback"] = bool(report.get("safe_to_rollback") and report["y_retained"])
+        if not report["safe_to_rollback"]:
+            printer.invoke_shutdown("Artsy X acceptance completion unconfirmed")
+        web_request.send(report)
+
     def release(web_request):
         nonlocal available, healthy
         if not available or not healthy:
@@ -1046,6 +1086,8 @@ def install(printer, development=False, acceptance_key=""):
             printer._artsy_x_observation = object()
             webhooks.register_endpoint(ENDPOINT_VERIFY_Y, accept_y)
             webhooks.register_endpoint(ENDPOINT_X_FIRST, first_x)
+            if x_acceptance:
+                webhooks.register_endpoint(ENDPOINT_X_ACCEPT, accept_x)
             printer.lookup_object("gcode").register_command("KVH_VERIFY_Y", normal_y)
 
 
@@ -1061,7 +1103,8 @@ def main():
             if self.get_start_args()["start_reason"] != "startup":
                 raise RuntimeError("The Artsy observer cannot restart")
             install(self, development=os.environ.get("KVH_ARTSY_SESSION") == "1",
-                    acceptance_key=os.environ.get("KVH_ARTSY_ACCEPTANCE_KEY", ""))
+                    acceptance_key=os.environ.get("KVH_ARTSY_ACCEPTANCE_KEY", ""),
+                    x_acceptance=os.environ.get("KVH_ARTSY_X_ACCEPTANCE") == "1")
 
     klippy.Printer = ObservationPrinter
     klippy.main()

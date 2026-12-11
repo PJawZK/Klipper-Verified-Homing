@@ -205,6 +205,6 @@ jobs:
         if: ${{ matrix.artsy_protocol }}
         run: |
           dictionary="$RUNNER_TEMP/kvh-mcu/klipper.dict"
-          for scenario in artsy-accept-auto artsy-accept-double artsy-reject-double artsy-accept-callback-failure artsy-accept-live-admission artsy-accept-live-traverse artsy-accept-command-xy artsy-accept-live-normal-command artsy-accept-live-first-x artsy-accept-live-first-x-miss artsy-accept-live-x-pair artsy-accept-live-x-pair-miss artsy-accept-live-x-pair-first-miss artsy-accept-live-x-pair-adaptive artsy-verify-xy-clear artsy-verify-xy-corridor artsy-verify-xy-short-span artsy-verify-xy-print-handoff; do
+          for scenario in artsy-accept-auto artsy-accept-double artsy-reject-double artsy-accept-callback-failure artsy-accept-live-admission artsy-accept-live-traverse artsy-accept-command-xy artsy-accept-live-normal-command artsy-accept-live-first-x artsy-accept-live-first-x-miss artsy-accept-live-x-pair artsy-accept-live-x-pair-miss artsy-accept-live-x-pair-first-miss artsy-accept-live-x-pair-adaptive artsy-verify-xy-clear artsy-verify-xy-corridor artsy-verify-xy-short-span artsy-verify-xy-print-handoff artsy-accept-live-xy; do
             timeout 45 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y "$scenario" --readiness
           done

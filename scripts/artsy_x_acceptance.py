@@ -45,6 +45,7 @@ def reference_proposal(samples, *, anchor, x_max, tolerance):
         raise VerificationError("Exactly two operator-confirmed X pairs are required")
     spans = []
     starts = []
+    ceilings = []
     settings = None
     previous_end = None
     previous_provenance = None
@@ -80,6 +81,7 @@ def reference_proposal(samples, *, anchor, x_max, tolerance):
                 or sample["trigger_to_trigger_xy"] != [span, 0.]
                 or release["commanded_xy"] != [5., 0.] or held["commanded_xy"] != [-5., 0.]):
             raise VerificationError("X span or release accounting is invalid")
+        ceilings.append(sample.get("budget", span))
         spans.append(span)
         starts.append(first["start"])
         previous_end = held["end"]
@@ -102,6 +104,7 @@ def reference_proposal(samples, *, anchor, x_max, tolerance):
     return {
         "anchor": anchor, "candidate_x_max": x_max, "comparison_tolerance": tolerance,
         "learned_span": learned, "operator_observed_spans": spans,
+        "search_ceiling": min(ceilings),
         "observed_motion": {
             "speed": settings[0], "sgthrs": settings[1], "homing_current": settings[2],
             "restored_current": settings[3], "release_speed": settings[4],

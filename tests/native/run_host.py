@@ -337,11 +337,11 @@ def main():
         if args.verify and args.verify[1] in {"artsy-verify-xy-clear", "artsy-verify-xy-corridor"}:
             config_text = config_text.replace("position_max: 249.5", "position_max: 243")
         config.write_text(config_text.replace("__FIXTURE_SD__", directory))
-        if args.verify and args.verify[1] == "artsy-verify-xy-print-handoff":
+        if args.verify and args.verify[1] in {"artsy-verify-xy-print-handoff", "artsy-accept-live-xy"}:
             sys.path.insert(1, str(Path(__file__).resolve().parents[2]))
             from scripts.artsy_x_acceptance import candidate_overlay
             overlay = root / "candidate-x.cfg"
-            overlay.write_text(candidate_overlay(config, 238.))
+            overlay.write_text(candidate_overlay(config, 237. if args.verify[1] == "artsy-accept-live-xy" else 238.))
             assert "position_max: 249.5" in config.read_text()
             config = overlay
         sys.argv = ["klippy.py", str(config),
