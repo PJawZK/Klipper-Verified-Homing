@@ -1,4 +1,5 @@
 """Hardware-free adaptive policy and supervisor regressions."""
+import json
 import sys
 import tempfile
 import unittest
@@ -67,7 +68,9 @@ class AdaptiveStoreTest(unittest.TestCase):
             p = trial.load_adaptive_policy(profile, path)
             self.assertIsNone(p.learned)
             p = p.learn(240, complete=True, cleanup_confirmed=True, inspected=True)
-            trial.save_adaptive_policy(profile, p, path)
+            trial.save_adaptive_policy(profile, p, path, samples=[239.9, 240.1])
+            self.assertEqual(json.loads(path.read_text())["operator_observed_spans"],
+                             [239.9, 240.1])
             self.assertEqual(trial.load_adaptive_policy(profile, path), p)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             relaxed = trial.load_adaptive_policy(dict(profile, tolerance=2), path)
@@ -99,6 +102,43 @@ class AdaptiveSupervisorTest(unittest.TestCase):
                       "safe_to_rollback": True, "reference_accepted": False, "y_untrusted": True,
                       "outcome": "pair_observed", "commanded_span": 240.,
                       "commanded_halt_span": 240., "limit_coincident": False}
+
+    def test_learning_requires_completed_inward_release_and_trust_remains_revoked(self):
+        result = dict(self.reply, validation="review", final_release={"commanded_xy": [0., 5.]})
+        self.assertEqual(trial.learning_sample(result, self.profile), 240.)
+        for override in [
+                {"final_release": None}, {"outcome": "no_trigger"}, {"limit_coincident": True},
+                {"safe_to_rollback": False}, {"reference_accepted": True}, {"y_untrusted": False},
+                {"profile": {}}, {"validation": "fault"}]:
+            with self.subTest(override=override), self.assertRaises(trial.TrialError):
+                trial.learning_sample(dict(result, **override), self.profile)
+
+    def test_learned_median_requires_repeatability_and_only_changes_comparison(self):
+        for samples in ([240.], [239., 241.], [240., float("nan")], [244., 244.]):
+            with self.subTest(samples=samples), self.assertRaises(trial.TrialError):
+                trial.propose_learned_policy(self.policy, samples)
+        learned = trial.propose_learned_policy(self.policy, [240.825, 240.8, 240.81])
+        self.assertEqual(learned.learned, 240.81)
+        self.assertEqual(learned.ceiling, self.policy.ceiling)
+        self.assertEqual(learned.assess(240.8, complete=True, cleanup_confirmed=True), "consistent")
+        self.assertEqual(learned.assess(242., complete=True, cleanup_confirmed=True), "review")
+
+    def test_menu_requires_two_fresh_pairs_and_separate_save_confirmation(self):
+        profile = dict(self.profile, mechanical_profile={"speed": 75})
+        first = dict(self.reply, profile=profile, validation="review", final_release={"ok": True})
+        second = dict(first, commanded_span=240.025)
+        choices = ["9", "5", "1", "10", "1", "11", "1", "11", "12",
+                   "10", "1", "11", "1", "12", "0", "12", "1", "6"]
+        with patch.object(trial, "read_session_input", side_effect=choices), \
+                patch.object(trial, "check_session_candidate"), patch.object(trial, "settled_snapshot"), \
+                patch.object(trial, "rpc", return_value=profile), \
+                patch.object(trial, "load_adaptive_policy", return_value=self.policy), \
+                patch.object(trial, "adaptive_observation", side_effect=[first, second]), \
+                patch.object(trial, "save_adaptive_policy") as save:
+            trial.development_session("candidate", 42, trial.time.monotonic() + 300)
+        save.assert_called_once()
+        self.assertAlmostEqual(save.call_args.args[1].learned, 240.0125)
+        self.assertEqual(save.call_args.kwargs["samples"], (240., 240.025))
 
     def test_limit_coincident_result_is_reported_but_not_eligible_to_learn(self):
         self.reply["limit_coincident"] = True

@@ -957,7 +957,7 @@ def load_adaptive_policy(profile, path):
                         policy.tolerance, record["learned"])
 
 
-def save_adaptive_policy(profile, policy, path):
+def save_adaptive_policy(profile, policy, path, *, samples=()):
     require(policy.learned is not None, "No approved learned span")
     path.parent.mkdir(mode=0o700, exist_ok=True)
     require_private_calibration_directory(path.parent)
@@ -966,7 +966,8 @@ def save_adaptive_policy(profile, policy, path):
     try:
         with os.fdopen(fd, "w") as stream:
             json.dump({"version": 2, "mechanical_profile": profile["mechanical_profile"],
-                       "range": [policy.low, policy.high], "learned": policy.learned}, stream,
+                       "range": [policy.low, policy.high], "learned": policy.learned,
+                       "operator_observed_spans": list(samples)}, stream,
                       allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())
@@ -1013,6 +1014,31 @@ def adaptive_observation(api, profile, policy, *, timeout=40):
     return result
 
 
+def learning_sample(result, profile):
+    require(result is not None
+            and result.get("kind") == "adaptive"
+            and result.get("profile") == profile
+            and result.get("outcome") == "pair_observed"
+            and result.get("validation") in {"consistent", "review", "calibration_required"}
+            and result.get("limit_coincident") is False
+            and result.get("safe_to_rollback") is True
+            and result.get("reference_accepted") is False
+            and result.get("y_untrusted") is True
+            and bool(result.get("final_release")),
+            "Learning requires a complete adaptive pair with confirmed release and cleanup")
+    return result["commanded_span"]
+
+
+def propose_learned_policy(policy, samples):
+    from statistics import median
+    require(len(samples) >= 2, "Review at least two observations from distinct safe starts")
+    require(all(math.isfinite(span) and 0 < span <= policy.ceiling for span in samples),
+            "Observation outside the active search envelope")
+    require(max(samples) - min(samples) <= policy.tolerance + 1.e-9,
+            "Observed spread exceeds the configured comparison tolerance")
+    return policy.learn(median(samples), complete=True, cleanup_confirmed=True, inspected=True)
+
+
 def read_session_input(prompt, api, pid, motion_deadline):
     print(prompt, end="", flush=True)
     while time.monotonic() < motion_deadline:
@@ -1041,11 +1067,14 @@ def development_session(api, pid, motion_deadline):
     negative_observed = False
     adaptive_profile = None
     adaptive_policy = None
+    learning_samples = []
+    reviewed_pair = None
     while True:
         print(f"Independent Y+ / Y- settings: {budget:g} mm, {SPEED:g} mm/s, {CURRENT:g} A, SGTHRS {THRESHOLD}")
         print("1 Observe Y+  2 Set independent search ceiling  3 Release XY  4 Latest  5 Status  6 End session")
         print("7 Observe Y-  8 Observe combined Y+ / release / Y- (requires independent Y- trigger)")
-        print("9 Configure adaptive Y  10 Observe adaptive Y (validation only)")
+        print("9 Configure adaptive Y  10 Observe adaptive Y")
+        print("11 Review latest pair for learning  12 Review and save learned span")
         try:
             choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
         except EOFError:
@@ -1071,7 +1100,7 @@ def development_session(api, pid, motion_deadline):
         if choice == "4":
             print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
             continue
-        if choice not in {"1", "3", "5", "7", "8", "9", "10"}:
+        if choice not in {"1", "3", "5", "7", "8", "9", "10", "11", "12"}:
             print("Select a menu number.")
             continue
         check_session_candidate(api, pid)
@@ -1119,6 +1148,8 @@ def development_session(api, pid, motion_deadline):
             adaptive_profile = rpc(api, ENDPOINT_ADAPTIVE_CONFIG,
                                    {"extension": extension, "tolerance": tolerance})
             latest = None
+            learning_samples.clear()
+            reviewed_pair = None
             try:
                 adaptive_policy = load_adaptive_policy(adaptive_profile, adaptive_store_path())
             except (TrialError, ValueError) as error:
@@ -1154,6 +1185,44 @@ def development_session(api, pid, motion_deadline):
             if latest["validation"] in {"fault", "suspect_trigger"}:
                 print("Untrusted observation: inspect before any further movement; ending session.")
                 return
+        elif choice == "11":
+            if adaptive_policy is None or latest is reviewed_pair:
+                print("Run a new adaptive pair before reviewing a learning sample.")
+                continue
+            try:
+                span = learning_sample(latest, adaptive_profile)
+            except TrialError as error:
+                print(error, flush=True)
+                continue
+            print(f"Observed commanded span: {span:.6f} mm.")
+            if read_session_input(
+                    "1 Confirm both contacts were seen and the safe start differs from prior samples "
+                    "/ anything else cancels: ", api, pid, motion_deadline).strip() != "1":
+                continue
+            learning_samples.append(span)
+            reviewed_pair = latest
+            print("Operator-confirmed learning samples:", learning_samples, flush=True)
+        elif choice == "12":
+            if adaptive_policy is None:
+                print("Configure adaptive Y with option 9 first.")
+                continue
+            try:
+                proposed = propose_learned_policy(adaptive_policy, learning_samples)
+            except (TrialError, ValueError) as error:
+                print(error, flush=True)
+                continue
+            print(f"Proposed reference {proposed.learned:.6f} mm from {len(learning_samples)} "
+                  f"samples ({min(learning_samples):.6f}–{max(learning_samples):.6f} mm). "
+                  f"Current learned reference: {adaptive_policy.learned}.")
+            if read_session_input("1 Save this comparison reference / anything else cancels: ",
+                                  api, pid, motion_deadline).strip() != "1":
+                continue
+            check_session_candidate(api, pid)
+            save_adaptive_policy(adaptive_profile, proposed, adaptive_store_path(),
+                                 samples=tuple(learning_samples))
+            adaptive_policy = proposed
+            print(f"Saved learned comparison span {proposed.learned:.6f} mm.", flush=True)
+            learning_samples.clear()
         elif choice == "8":
             if not negative_observed:
                 print("Combined observation is blocked until an independent Y- trigger is observed.")

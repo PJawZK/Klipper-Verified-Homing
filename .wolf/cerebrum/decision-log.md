@@ -16,3 +16,5 @@
 - Adaptive homing keeps parsed working travel, the authorized extension, and the learned trigger span separate. A learned span cannot expand travel. Artsy fixture ceilings remain separate from the generic calculation. A tolerance edit changes evaluation and preserves compatible measured reference data.
 
 - The adaptive menu uses the native configured span plus the owner's selected extension directly. Remove the provisional Artsy adaptive setting and leg caps. Preserve the opposite release debit, finite commanded trajectory, near-limit diagnosis and separate observation-only validation.
+
+- Learn a private adaptive Y comparison span only after at least two fresh operator-confirmed pairs from distinct safe starts, completed release and cleanup, and a sample spread within the configured tolerance. Save the median on separate confirmation. Keep search bounds and coordinate trust independent of the learned reference.

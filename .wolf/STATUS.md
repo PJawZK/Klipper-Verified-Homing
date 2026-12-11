@@ -1,10 +1,10 @@
 # STATUS — Klipper Verified Homing
 
-_Updated 2026-12-10_
+_Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Collect attended adaptive Y reports from distinct safe starts after review and CI. The validation menu is observation-only and leaves calibration and coordinates untouched pending evidence.
+- After review, use separately authorized attended adaptive Y observations to validate the final inward Y− release and record two or more witnessed pairs from distinct safe starts. The operator may save a repeatable comparison span. Y stays untrusted.
 
 ## Context
 
