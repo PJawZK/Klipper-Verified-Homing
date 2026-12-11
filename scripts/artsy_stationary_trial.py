@@ -1086,18 +1086,32 @@ def development_session(api, pid, motion_deadline):
         elif choice == "9":
             from observer import ADAPTIVE_EXTENSION_CAP, ENDPOINT_ADAPTIVE_CONFIG
             try:
-                extension = float(read_session_input("Authorized extension (mm, blank cancels): ",
-                                                     api, pid, motion_deadline))
-                tolerance = float(read_session_input("Span tolerance (mm): ", api, pid, motion_deadline))
-            except ValueError:
-                print("Adaptive setup cancelled.")
-                continue
+                raw = read_session_input(
+                    f"Extension added to active Y span (0–{ADAPTIVE_EXTENSION_CAP:g} mm, blank cancels): ",
+                    api, pid, motion_deadline).strip()
+                if not raw:
+                    continue
+                try:
+                    extension = float(raw)
+                except ValueError:
+                    extension = math.nan
+                if not math.isfinite(extension) or not 0 <= extension <= ADAPTIVE_EXTENSION_CAP:
+                    print(f"Enter a finite extension between 0 and {ADAPTIVE_EXTENSION_CAP:g} mm. "
+                          "The upper bound is for this Artsy fixture.")
+                    continue
+                raw = read_session_input("Span comparison tolerance in mm (blank cancels): ",
+                                         api, pid, motion_deadline).strip()
+                if not raw:
+                    continue
+                try:
+                    tolerance = float(raw)
+                except ValueError:
+                    tolerance = math.nan
+                if not math.isfinite(tolerance) or tolerance < 0:
+                    print("Enter a finite, nonnegative tolerance in mm. It does not set travel distance.")
+                    continue
             except EOFError:
                 return
-            if not (math.isfinite(extension) and math.isfinite(tolerance)
-                    and 0 <= extension <= ADAPTIVE_EXTENSION_CAP and tolerance >= 0):
-                print("Invalid adaptive settings.")
-                continue
             adaptive_profile = rpc(api, ENDPOINT_ADAPTIVE_CONFIG,
                                    {"extension": extension, "tolerance": tolerance})
             latest = None
