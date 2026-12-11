@@ -4,9 +4,11 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Review the opt-in live publication trial, then authorize an attended run and compare the reported held coordinate against Artsy’s physical reference. No subsequent move is admitted in this trial.
+- Run the separately authorized attended option 15 trial. Confirm a single verified Y+ traverse reaches the expected far-end area and stops with visible clearance, then verify automatic rollback.
 
 ## Context
+
+- Live Y publication succeeded at 2.675 mm with owner observation. The original startup check stopped at a traceback header. Automatic read-only follow-up confirmed original Klippy ready alone, Moonraker connected and both fences gone. The traceback body was unavailable.
 
 - The attended retry passed Always double-check with two 240.8000 mm commanded spans and Auto with two independent 240.8125 mm spans. Cleanup, inward releases and original-host rollback were confirmed. The dedicated G-code command remains file-output-only. The attended supervisor may opt into a separate one-shot publication endpoint.
 - Auto passed the attended check. The first double-check run completed, then the supervisor stopped before run two while the idle timer was still in Printing. Original Klippy and Moonraker recovered. The fix requires Ready or Idle before run two within the existing telemetry window.

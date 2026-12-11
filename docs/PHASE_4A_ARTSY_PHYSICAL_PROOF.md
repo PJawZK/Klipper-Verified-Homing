@@ -97,3 +97,12 @@ Review the pinned revision before opting into an attended development session wi
 The supervisor requires confirmed cleanup and reads back the candidate's published coordinate and homed axes. On success it displays the held Y coordinate for stationary comparison against the physical reference. The candidate still blocks ordinary G-code and direct motion, and the menu offers only session exit and rollback. Emergency stop remains available. A lost or contradictory motion receipt retains the existing rollback fence.
 
 The first live gate is observing both endpoints and the inward release, comparing the published position against Artsy's physical reference, and confirming rollback. With past spans near 240.8 mm and a 5 mm release, the expected held Y is around 2.7 mm in the configured Y+ frame. The actual result includes the captured signed stopping overrun. A follow-up physical move remains separately authorized. Native tests simulate live admission and the idle-state transition with file-output steps and fixture UART replies.
+
+
+### Attended verified Y traverse
+
+In the same opt-in session, option 15 previews and starts one complete verification and traverse sequence. Enter the clearance to leave before the configured Y+ limit. The target must be strictly inside the configured working range and ahead of the subsequently accepted position. The preview includes target, search ceiling and speed. A single explicit selection begins the complete sequence.
+
+The candidate verifies and publishes Y, waits for the idle timer to settle, and checks that the held counters still match the accepted release. Its one-use capability queues a native Y-only position move at up to 20 mm/s. X, Z and E stay fixed. This is a position move and has no StallGuard endpoint stop. Confirm the clearance, swept path and missed-trigger containment from beside the machine before starting. There is no second motion or retry. Control returns to the supervisor for final status readback and automatic rollback.
+
+A reported pass requires preserved motor enable and counter provenance, the expected signed commanded displacement, no orthogonal commanded motion, and the final Y status matching the target. An ambiguous move or status retains the motion fence. The owner checks that the toolhead reaches the expected far-end area, stops with visible clearance and has no unexpected motion. The counters and status describe commanded travel.

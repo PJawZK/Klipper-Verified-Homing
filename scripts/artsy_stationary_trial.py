@@ -47,7 +47,7 @@ BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 # Exact patched files from patches/artsy-phase4a-legacy.patch.
 PHASE4A_CORE = {
-    "klippy/toolhead.py": "7cc84a5ec5fc68449a208db3d890aad5aab8b99b045346b2628ab7ef652434dc",
+    "klippy/toolhead.py": "66d0035c132cd739cccbebec643040ca6a56a8e7078a0a6c37bed4b3f4c15d25",
     "klippy/extras/homing.py": "c8abad61c1bd0f8f1968108a94c9e189c1b9ddb4b21ef820ca814d339cb2526f",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
     "klippy/extras/tmc.py": "3de5c441884be07bd0bbdf4f381e310844aaf9768f76266426a57444ccf7481f",
@@ -1091,12 +1091,14 @@ def check_session_candidate(api, pid):
             "Development candidate is no longer ready")
 
 
-def live_y_acceptance(api, profile, policy, count, key, *, timeout):
+def live_y_acceptance(api, profile, policy, count, key, *, timeout, target=None):
     from observer import ENDPOINT_VERIFY_Y
-    result = protected_motion_rpc(api, ENDPOINT_VERIFY_Y, {
+    params = {
+        **({"target_y": target} if target is not None else {}),
         "profile": profile, "extension": policy.extension, "tolerance": policy.tolerance,
         "learned": policy.learned, "count": count, "key": key,
-    }, timeout=timeout)
+    }
+    result = protected_motion_rpc(api, ENDPOINT_VERIFY_Y, params, timeout=timeout)
     print("Live Y coordinate acceptance:", json.dumps(result, sort_keys=True), flush=True)
     require(result.get("safe_to_rollback") is True, "Y acceptance cleanup unconfirmed")
     runs = result.get("runs")
@@ -1116,10 +1118,16 @@ def live_y_acceptance(api, profile, policy, count, key, *, timeout):
     require(type(position) in (float, int) and policy.low <= position <= policy.high
             and position == runs[-1].get("accepted_y"), "Y acceptance position unconfirmed")
     status = rpc(api, "objects/query", {"objects": {"toolhead": ["homed_axes", "position"]}})["status"]["toolhead"]
-    require(status["homed_axes"] == "y" and math.isclose(status["position"][1], position, abs_tol=1.e-9),
+    final = position if target is None else target
+    if target is not None:
+        traverse = result.get("traverse")
+        require(isinstance(traverse, dict) and traverse.get("start_y") == position
+                and traverse.get("target_y") == target and position < target < policy.high,
+                "Y traverse completion unconfirmed")
+    require(status["homed_axes"] == "y" and math.isclose(status["position"][1], final, abs_tol=1.e-9),
             "Candidate status does not confirm the published Y position")
     (STATE / "motion-pending").unlink()
-    return position
+    return final
 
 
 def development_session(api, pid, motion_deadline, *, acceptance_key=""):
@@ -1143,7 +1151,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
         print("11 Review latest pair for learning  12 Review and save learned span")
         print("13 Select adaptive mode (current: " + ("Always double-check" if double_check else "Auto") + ")")
         if acceptance_key:
-            print("14 Verify and publish Y for stationary inspection")
+            print("14 Verify and publish Y for stationary inspection  15 Verify and traverse Y+")
         try:
             choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
         except EOFError:
@@ -1170,7 +1178,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
             continue
         if (choice not in {"1", "3", "5", "7", "8", "9", "10", "11", "12", "13"}
-                and (choice != "14" or not acceptance_key)):
+                and (choice not in {"14", "15"} or not acceptance_key)):
             print("Select a menu number.")
             continue
         check_session_candidate(api, pid)
@@ -1299,18 +1307,37 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             adaptive_policy = proposed
             print(f"Saved learned comparison span {proposed.learned:.6f} mm.", flush=True)
             learning_samples.clear()
-        elif choice == "14":
+        elif choice in {"14", "15"}:
             if adaptive_policy is None or adaptive_policy.learned is None:
                 print("Configure adaptive Y with an approved saved reference first.")
                 continue
             count = 2 if double_check else 1
             speed = adaptive_profile["mechanical_profile"]["speed"]
             timeout = 5 + count * (40 + 2 * adaptive_policy.ceiling / speed)
+            target = None
+            if choice == "15":
+                from observer import TRAVERSE_SPEED
+                raw = read_session_input("Clearance to leave before the configured Y+ limit (mm): ",
+                                         api, pid, motion_deadline).strip()
+                try:
+                    margin = float(raw)
+                except ValueError:
+                    print("Traverse cancelled. Enter a positive clearance in mm.")
+                    continue
+                target = adaptive_policy.high - margin
+                if not adaptive_policy.low < target < adaptive_policy.high:
+                    print("Traverse cancelled. The target must be strictly inside the Y range.")
+                    continue
+                traverse_speed = min(TRAVERSE_SPEED, speed)
+                timeout += 10 + adaptive_policy.span / traverse_speed
+                print(f"After acceptance, automatically traverse once at {traverse_speed:g} mm/s "
+                      f"to Y={target:g} mm ({margin:g} mm inside Y+). "
+                      "The exact starting coordinate and displacement depend on the verified result.")
             print(f"Y acceptance requests {count} bidirectional run(s), with a "
                   f"{adaptive_policy.ceiling:g} mm first-seek ceiling per run.")
             print("Confirm both intended contacts, fixed X/Z clearance, missed-trigger containment "
                   "and power-cutoff access. Keep clear throughout all seeks and releases.")
-            if read_session_input("1 Start Y acceptance / anything else cancels: ",
+            if read_session_input("1 Start displayed Y sequence / anything else cancels: ",
                                   api, pid, motion_deadline).strip() != "1":
                 continue
             check_session_candidate(api, pid)
@@ -1318,7 +1345,10 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             require(time.monotonic() + timeout < motion_deadline,
                     "Y acceptance exceeds remaining session time")
             position = live_y_acceptance(api, adaptive_profile, adaptive_policy,
-                                         count, acceptance_key, timeout=timeout)
+                                         count, acceptance_key, timeout=timeout, target=target)
+            if target is not None:
+                print(f"Completed traverse at reported Y={position:.6f} mm. Starting rollback.", flush=True)
+                return
             print(f"Published Y = {position:.6f} mm. Inspect position without touching the toolhead.",
                   flush=True)
             while read_session_input("6 End session and restore original Klipper: ",

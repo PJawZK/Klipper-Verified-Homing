@@ -24,3 +24,5 @@
 - Preserve the native configured positive Y endstop as the machine anchor. Compute the accepted held coordinate from the final run's signed trigger span and negative-trigger-to-release counter displacement. Keep the saved span as comparison evidence and retain the configured working range. Qualify publication in the isolated native fixture before enabling a live command.
 
 - Use an explicit per-session opt-in and one supervised menu selection for live Y publication. Read back the candidate's homed axes and held coordinate before clearing the motion receipt. Preserve the movement fence during stationary inspection and restore original Klipper on session exit.
+
+- Use one attended menu action to verify Y, publish the reference and execute a single supervised Y+ position traverse to an operator-selected inboard target. Keep the ordinary motion fence and end the session with automatic rollback after final coordinate readback.

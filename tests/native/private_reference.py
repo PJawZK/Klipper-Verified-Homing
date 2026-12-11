@@ -165,7 +165,8 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
         return
     if scenario in ("artsy-bidirectional-session", "artsy-adaptive-session",
                     "artsy-accept-auto", "artsy-accept-double", "artsy-reject-double",
-                    "artsy-accept-callback-failure", "artsy-accept-live-admission"):
+                    "artsy-accept-callback-failure", "artsy-accept-live-admission",
+                    "artsy-accept-live-traverse"):
         check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -576,11 +577,13 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             stack.enter_context(patch.object(toolhead, "finish_homing_reference", native_finish))
             stack.enter_context(patch.object(observer, "_is_live_host", return_value=False))
             printer._artsy_y_observation = None
-            toolhead.set_position(origin, homing_axes=(0,))
+            traverse = scenario == "artsy-accept-live-traverse"
+            if not traverse:
+                toolhead.set_position(origin, homing_axes=(0,))
             policy = observer.adaptive_policy(printer, 12.5, 1., learned=240.)
             commit_failure = scenario == "artsy-accept-callback-failure"
             double = scenario in ("artsy-accept-double", "artsy-reject-double", "artsy-accept-live-admission")
-            live = scenario == "artsy-accept-live-admission"
+            live = scenario in ("artsy-accept-live-admission", "artsy-accept-live-traverse")
             if live:
                 webhooks = printer.lookup_object("webhooks")
                 with patch.object(webhooks, "register_endpoint") as register:
@@ -597,11 +600,18 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 stack.enter_context(patch.object(toolhead, "begin_homing_reference", side_effect=live_begin))
                 request = Mock()
                 params = dict(key="wrong", profile=observer.adaptive_profile(printer, policy),
-                              extension=12.5, tolerance=1., learned=240., count=2)
+                              extension=12.5, tolerance=1., learned=240., count=2 if double else 1)
+                if traverse:
+                    params["target_y"] = 233.5
                 for accessor in ("get_str", "get_dict", "get_float", "get_int"):
-                    getattr(request, accessor).side_effect = params.__getitem__
+                    getattr(request, accessor).side_effect = params.get
+                request.get.side_effect = lambda name, default, **kwargs: params.get(name, default)
                 expect_error(printer, "unavailable", lambda: endpoint(request))
                 params["key"] = "reviewed-key"
+                if traverse:
+                    params["target_y"] = policy.high
+                    expect_error(printer, "inside the Y working range", lambda: endpoint(request))
+                    params["target_y"] = 233.5
                 # File output does not advance the real MCU idle timer.
                 idle = printer.lookup_object("idle_timeout")
                 stack.enter_context(patch.object(idle, "get_status",
@@ -656,10 +666,16 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 assert "x" in axes and "y" not in axes and not published
                 assert toolhead.get_position() == origin
             else:
-                assert "y" in axes and "x" in axes
+                assert axes == ("y" if traverse else "xy")
                 assert published == [3.5], published
                 position = toolhead.get_position()
-                assert position[1] == 3.5
+                assert position[1] == (233.5 if traverse else 3.5)
+                if traverse:
+                    report = request.send.call_args.args[0]["traverse"]
+                    assert report["commanded_xy"] == [0., 230.]
+                    assert report["speed"] == 20.
+                    expect_error(printer, "unavailable",
+                                 lambda: toolhead.move_verified_y(printer._artsy_y_verification, 234., 20.))
                 if live:
                     expect_error(printer, "blocks ordinary commands",
                                  lambda: gcode.run_script_from_command("G1 Y4.5 F600"))

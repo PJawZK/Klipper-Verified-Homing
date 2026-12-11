@@ -15,6 +15,7 @@ BUDGET = 119.25
 PAIR_BUDGET = 238.5
 RELEASE_DISTANCE = 5.
 RELEASE_SPEED = 20.
+TRAVERSE_SPEED = 20.
 RELEASE_SETTLE = 1.
 SPEED = 75.
 CURRENT = 0.7
@@ -512,6 +513,40 @@ def wait_between_live_runs(printer):
         reactor.pause(min(deadline, now + .25))
 
 
+def traverse_verified_y(printer, capability, policy, run, target):
+    from verified_homing import xy_displacement
+
+    wait_between_live_runs(printer)
+    toolhead, kin, _, _, _, motors, _ = observation_context(
+        printer, 1, policy.ceiling, paired=True, adaptive=policy,
+        fixture=printer.lookup_object("toolhead").mcu.is_fileoutput())
+    enables = printer.lookup_object("stepper_enable")
+    expected = run["legs"][-1]["counter_provenance_after"]
+
+    def capture():
+        toolhead.flush_step_generation()
+        if (printer.is_shutdown()
+                or not all(enables.lookup_enable(name).is_motor_enabled() for name in motors)
+                or {name: motor.get_counter_provenance() for name, motor in motors.items()} != expected):
+            raise printer.command_error("Verified Y traverse lost motor or counter continuity")
+        return {name: motor.get_mcu_position() for name, motor in motors.items()}
+
+    start = capture()
+    position = toolhead.get_position()
+    if start != run["final_release"]["end"] or position[1] != run["accepted_y"]:
+        raise printer.command_error("Verified Y traverse start differs from the accepted release")
+    speed = min(TRAVERSE_SPEED, kin.rails[1].get_homing_info().speed)
+    toolhead.move_verified_y(capability, target, speed)
+    end = capture()
+    distances = {name: motor.get_step_dist() for name, motor in motors.items()}
+    xy = xy_displacement(kin, distances, start, end)
+    if (xy[1] <= 0. or abs(xy[0]) > 1.e-9
+            or abs(xy[1] - (target - position[1])) > max(distances.values()) + 1.e-9):
+        raise printer.command_error("Verified Y traverse command counters differ from target")
+    return {"start_y": position[1], "target_y": target, "speed": speed,
+            "commanded_xy": xy, "start": start, "end": end}
+
+
 def install_fixture_y_verification(printer, policy, *, double_check=False):
     """Register a dedicated command only on the isolated acceptance fixture."""
     toolhead = printer.lookup_object("toolhead")
@@ -717,6 +752,9 @@ def install(printer, development=False, acceptance_key=""):
         count = web_request.get_int("count")
         if count not in (1, 2):
             raise printer.command_error("Invalid Y verification run count")
+        target = web_request.get("target_y", None, types=(int, float))
+        if target is not None and not policy.low < target < policy.high:
+            raise printer.command_error("Traverse target must be inside the Y working range")
         available = healthy = False
         reports = []
         response = {"runs": reports, "reference_accepted": False}
@@ -725,12 +763,19 @@ def install(printer, development=False, acceptance_key=""):
                                 reports, double_check=count == 2,
                                 between_runs=lambda: wait_between_live_runs(printer))
             response.update(reference_accepted=True, accepted_y=position)
+            if target is not None:
+                if target <= position:
+                    raise printer.command_error("Traverse target must be ahead of the accepted position")
+                response["traverse"] = traverse_verified_y(
+                    printer, printer._artsy_y_verification, policy, reports[-1], target)
         except Exception as error:
             response["error"] = str(error)
         response["safe_to_rollback"] = bool(reports and reports[-1].get("safe_to_rollback")
                                             and not printer.is_shutdown())
+        if target is not None and response["reference_accepted"] and "traverse" not in response:
+            response["safe_to_rollback"] = False
         if not response["safe_to_rollback"]:
-            printer.invoke_shutdown("Artsy Y acceptance cleanup unconfirmed")
+            printer.invoke_shutdown("Artsy Y acceptance or traverse completion unconfirmed")
         logging.info("Artsy Y acceptance: %s", json.dumps(response, sort_keys=True))
         web_request.send(response)
 
