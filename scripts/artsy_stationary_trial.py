@@ -1133,11 +1133,13 @@ def live_y_acceptance(api, profile, policy, count, key, *, timeout, target=None,
     return final
 
 
-def live_first_x(api, budget, key, *, timeout, opposite=None):
+def live_first_x(api, budget, key, *, timeout, opposite=None, extension=None):
     from observer import ENDPOINT_X_FIRST
     params = {"key": key, "budget": budget}
     if opposite is not None:
         params["opposite_budget"] = opposite
+    if extension is not None:
+        params["extension"] = extension
     result = protected_motion_rpc(api, ENDPOINT_X_FIRST, params, timeout=timeout)
     print("Physical X endpoint observation:", json.dumps(result, sort_keys=True), flush=True)
     require(result.get("axis") == "x" and result.get("direction") == -1
@@ -1152,7 +1154,9 @@ def live_first_x(api, budget, key, *, timeout, opposite=None):
                 "X endpoint observation stop or restoration unconfirmed")
     else:
         legs = result.get("legs", [])
-        require(result.get("opposite_ceiling") == opposite and 1 <= len(legs) <= 2
+        require(result.get("opposite_ceiling") == opposite
+                and (extension is None or result.get("search_extension") == extension)
+                and 1 <= len(legs) <= 2
                 and all(leg.get("leg_confirmed") is True for leg in legs)
                 and (len(legs) == 1 or 0 < legs[1]["budget"] <= opposite)
                 and outcome in {"pair_observed", "no_trigger", "suspect_trigger"}
@@ -1392,33 +1396,27 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
                 rail = settings["status"]["configfile"]["settings"]["stepper_x"]
                 x_span = rail["position_max"] - rail["position_min"]
                 x_speed = rail["homing_speed"]
-                raw = read_session_input(
-                    "Authorized X− travel ceiling in mm from this unchanged pose (blank ends session): ",
-                    api, pid, motion_deadline).strip()
+                paired_x = choice == "18"
+                prompt = (f"Total X search ceiling in mm (active span {x_span:g} plus any extension; "
+                          "blank ends session): " if paired_x else
+                          "Authorized X− travel ceiling from this pose (mm, blank ends session): ")
+                raw = read_session_input(prompt, api, pid, motion_deadline).strip()
                 if not raw:
                     return
                 try:
                     x_budget = float(raw)
                 except ValueError:
+                    x_budget = math.nan
+                valid_budget = (x_budget >= x_span if paired_x else 0. < x_budget <= x_span)
+                if not valid_budget or not math.isfinite(x_budget) or not math.isfinite(x_speed) or x_speed <= 0.:
                     print("Invalid X travel ceiling. Ending session.", flush=True)
                     return
-                if not 0. < x_budget <= x_span or not math.isfinite(x_speed) or x_speed <= 0.:
-                    print("Invalid X travel ceiling. Ending session.", flush=True)
-                    return
-                opposite = None
-                if choice == "18":
-                    raw = read_session_input(
-                        "Authorized X+ ceiling from the inward release (mm, blank ends session): ",
-                        api, pid, motion_deadline).strip()
-                    try:
-                        opposite = float(raw)
-                    except ValueError:
-                        return
-                    if not 0. < opposite <= x_span:
-                        print("Invalid X+ travel ceiling. Ending session.", flush=True)
-                        return
-                    print(f"X− ≤ {x_budget:g} mm, inward release {RELEASE_DISTANCE:g} mm, "
-                          f"X+ ≤ {opposite:g} mm and final inward release on a valid X+ stop. "
+                opposite = x_budget if paired_x else None
+                extension = x_budget - x_span if paired_x else None
+                if paired_x:
+                    print(f"X− ≤ {x_budget:g} mm ({x_span:g} mm span + {extension:g} mm extension). "
+                          f"After the {RELEASE_DISTANCE:g} mm inward release, X+ uses the same ceiling "
+                          "minus net inward displacement, rounded down to a motor step. "
                           f"Seek speed is {x_speed:g} mm/s.")
                 else:
                     print(f"One X− seek up to {x_budget:g} mm at {x_speed:g} mm/s.")
@@ -1433,7 +1431,8 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
                     timeout += 45 + opposite / x_speed
                 require(time.monotonic() + timeout < motion_deadline,
                         "X observation exceeds remaining session time")
-                result = live_first_x(api, x_budget, acceptance_key, timeout=timeout, opposite=opposite)
+                result = live_first_x(api, x_budget, acceptance_key, timeout=timeout,
+                                     opposite=opposite, extension=extension)
                 if result.get("limit_coincident") or result["outcome"] == "suspect_trigger":
                     print("X trigger was near the limit. Treat it as inconclusive.", flush=True)
                 elif opposite is not None and result["outcome"] == "pair_observed":

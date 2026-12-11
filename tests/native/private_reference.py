@@ -169,7 +169,7 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
                     "artsy-accept-live-traverse", "artsy-accept-command-xy",
                     "artsy-accept-live-normal-command", "artsy-accept-live-first-x",
                     "artsy-accept-live-first-x-miss", "artsy-accept-live-x-pair",
-                    "artsy-accept-live-x-pair-miss", "artsy-accept-live-x-pair-first-miss"):
+                    "artsy-accept-live-x-pair-miss", "artsy-accept-live-x-pair-first-miss", "artsy-accept-live-x-pair-adaptive"):
         check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -582,6 +582,7 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             stack.enter_context(patch.object(observer, "_is_live_host", return_value=False))
             printer._artsy_y_observation = None
             x_pair = scenario.startswith("artsy-accept-live-x-pair")
+            adaptive_x = scenario.endswith("-adaptive")
             first_x = x_pair or scenario.startswith("artsy-accept-live-first-x")
             normal_trial = scenario == "artsy-accept-live-normal-command" or first_x
             traverse = scenario == "artsy-accept-live-traverse" or normal_trial
@@ -605,6 +606,8 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                     x_params = {"key": "reviewed-key", "budget": 120.}
                     if x_pair:
                         x_params["opposite_budget"] = 270.
+                    if adaptive_x:
+                        x_params.update(budget=290., opposite_budget=290., extension=6.5)
                     x_request.get.side_effect = lambda name, default, **kwargs: x_params.get(name, default)
                     x_request.get_str.side_effect = x_params.__getitem__
                     x_request.get_float.side_effect = x_params.__getitem__
@@ -762,11 +765,14 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                     assert "release" not in result and len(result["legs"]) == 1
                 elif x_pair:
                     assert result["release"]["commanded_xy"] == [5., 0.]
-                    assert result["legs"][1]["budget"] <= 270.
+                    assert result["legs"][1]["budget"] <= (285. if adaptive_x else 270.)
+                    if adaptive_x:
+                        assert result["search_extension"] == 6.5
+                        assert result["legs"][0]["trigger_distance"] == 280.
                     if miss:
                         assert "final_release" not in result
                     else:
-                        assert result["trigger_to_trigger_xy"] == [265., 0.]
+                        assert result["trigger_to_trigger_xy"] == [280. if adaptive_x else 265., 0.]
                         assert result["final_release"]["commanded_xy"] == [-5., 0.]
                 else:
                     assert result["commanded_halt_xy"] == [-120. if miss else -110., 0.]

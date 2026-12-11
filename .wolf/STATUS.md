@@ -4,7 +4,7 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Run option 18 with separately justified X− and X+ ceilings. Witness both X contacts, inward releases and clean rollback after verified Y and the Y118.5 park.
+- Run option 18 with a physically contained X span plus extension. Confirm the adaptive X− seek from a clear right-side start and clean release, reverse stop and rollback.
 
 ## Context
 - The first live combined sequence logged 273.4125 mm commanded X span and clean rollback. The owner observed no physical issue. A subsequent menu editing report showed literal Backspace control bytes. Interactive worker submission now requests a dedicated PTY.

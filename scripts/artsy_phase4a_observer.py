@@ -906,7 +906,10 @@ def install(printer, development=False, acceptance_key=""):
         lo, hi = toolhead.get_kinematics().rails[0].get_range()
         budget = web_request.get_float("budget")
         opposite = web_request.get("opposite_budget", None, types=(int, float))
-        policy = AdaptiveSpan(lo, hi, 0., 0.)
+        extension = web_request.get("extension", None, types=(int, float))
+        policy = AdaptiveSpan(lo, hi, 0. if extension is None else extension, 0.)
+        if extension is not None and (budget != policy.ceiling or opposite != policy.ceiling):
+            raise printer.command_error("Adaptive X budgets differ from the active authorized span")
         observation_context(printer, -1, budget, adaptive=policy, axis=0)
         if opposite is not None:
             observation_context(printer, 1, opposite, adaptive=policy, axis=0)
@@ -921,7 +924,10 @@ def install(printer, development=False, acceptance_key=""):
             else:
                 # The X+ ceiling starts after release. Include that inward
                 # travel in the overall trigger-to-halt envelope.
-                pair_policy = AdaptiveSpan(lo, hi, RELEASE_DISTANCE, 0.)
+                pair_policy = (AdaptiveSpan(lo, hi, RELEASE_DISTANCE, 0.)
+                               if extension is None else policy)
+                if extension is not None:
+                    report["search_extension"] = extension
                 report["opposite_ceiling"] = opposite
                 observe_pair(printer, printer._artsy_x_observation, report, budget, opposite,
                              adaptive=pair_policy, axis=0, park=park)

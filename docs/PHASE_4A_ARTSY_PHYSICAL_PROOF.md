@@ -133,7 +133,7 @@ The simulated live admission cases cover a hit and a clean miss, Y preservation,
 
 ### Combined attended Y and X observation
 
-Option 18 uses the same verified Y and normal G-code park at Y118.5. Enter the X− ceiling for the actual starting pose and the X+ ceiling from the inward-release position. Confirm the whole displayed X sequence once. Both ceilings are constrained by the configured X span. The reverse ceiling can only decrease after checking inward displacement and rounding down to a motor step. Physical missed-trigger containment must cover both seeks and clearance must cover both releases.
+Option 18 uses the same verified Y and normal G-code park at Y118.5. Enter a total X ceiling equal to the active X span plus an explicitly authorized nonnegative extension. With a 283.5 mm span, entering 290 mm authorizes a 6.5 mm extension. X− runs from the current unhomed pose using the native virtual endstop. X+ uses the same ceiling less the net inward displacement and rounds down to a motor step. Confirm the whole displayed X sequence once. The finite envelope must be physically contained from the actual pose if an endpoint does not trigger. Option 17 retains its independent bounded X− observation.
 
 The candidate verifies continuity from the end of the Y park through X−, the 5 mm inward release, X+, and its final 5 mm inward release. A missed or near-limit first trigger suppresses all continuation. A missed or near-limit second trigger suppresses the final release. It reports the signed commanded X span and restores original Klipper. X is observation-only. Y remains fixed and trusted until rollback. Keep Y in the corridor if a fault stops the gantry in the restricted region.
 
