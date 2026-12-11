@@ -339,6 +339,22 @@ class StationaryTrialTest(unittest.TestCase):
                             for arg in self.submission))
         self.assertIn("--property=RuntimeMaxSec=110s", self.submission)
 
+    def test_interactive_supervisor_uses_pty_and_retains_rollback(self):
+        with (patch.object(trial, "STATE", trial.STATE / "interactive"),
+              patch.object(trial.os, "chown"), patch.object(Path, "chmod"),
+              patch.object(trial.pwd, "getpwnam") as account,
+              patch.object(trial.subprocess, "run") as invoke):
+            account.return_value.pw_gid = 1000
+            trial.start_supervisor(base64.b64encode(b"example").decode(), "test",
+                                   phase4a=True, development=True)
+        args = invoke.call_args.args[0]
+        self.assertIn("--pty", args)
+        self.assertNotIn("--pipe", args)
+        self.assertIn("--wait", args)
+        self.assertIn("--property=RuntimeMaxSec=20min", args)
+        self.assertTrue(any("ExecStopPost=" in arg and arg.endswith(" rollback-session")
+                            for arg in args))
+
     def prior_abort(self):
         for name, data in {
             "worker.py": "# old worker\n",

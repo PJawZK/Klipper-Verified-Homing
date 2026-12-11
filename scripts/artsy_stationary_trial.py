@@ -1682,8 +1682,9 @@ def start_supervisor(payload, attempt, phase4a=False, development=False):
     os.chown(log, 0, account.pw_gid)
     python = "/usr/bin/python3"
     if development:
+        # The worker needs its own cooked terminal for menu line editing.
         # PID 1 retains ExecStopPost even if the SSH client or worker exits.
-        subprocess.run(["/usr/bin/systemd-run", "--quiet", "--pipe", "--wait",
+        subprocess.run(["/usr/bin/systemd-run", "--quiet", "--pty", "--wait",
                         f"--unit={SUPERVISOR}", "--property=Type=exec",
                         "--property=RuntimeMaxSec=20min", "--property=TimeoutStopSec=120s",
                         "--property=KillMode=control-group",
