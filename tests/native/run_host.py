@@ -331,8 +331,10 @@ def main():
         commands.write_text("CHECK_NATIVE_HOST\n")
         (root / "print.gcode").write_text("G4 P0\n")
         config = root / "corexy.cfg"
-        config.write_text(Path(__file__).with_name("corexy.cfg").read_text()
-                          .replace("__FIXTURE_SD__", directory))
+        config_text = Path(__file__).with_name("corexy.cfg").read_text()
+        if args.verify and args.verify[1] == "artsy-accept-command-xy":
+            config_text += "\n[gcode_macro TEST_VERIFY_Y]\ngcode:\n    KVH_VERIFY_Y\n"
+        config.write_text(config_text.replace("__FIXTURE_SD__", directory))
         sys.argv = ["klippy.py", str(config),
                     "-i", str(commands), "-o", str(root / "mcu.bin"),
                     "-d", str(args.dictionary.resolve()), "-l", str(root / "host.log")]

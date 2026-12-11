@@ -166,7 +166,7 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
     if scenario in ("artsy-bidirectional-session", "artsy-adaptive-session",
                     "artsy-accept-auto", "artsy-accept-double", "artsy-reject-double",
                     "artsy-accept-callback-failure", "artsy-accept-live-admission",
-                    "artsy-accept-live-traverse"):
+                    "artsy-accept-live-traverse", "artsy-accept-command-xy"):
         check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -555,6 +555,7 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
         assert toolhead.get_position() == origin
         assert "y" not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
 
+    actual_mutex = gcode.get_mutex()
     with ExitStack() as stack:
         stack.enter_context(patch.object(observer, "_is_live_host", return_value=True))
         stack.enter_context(patch.object(toolhead, "begin_homing_reference", side_effect=begin))
@@ -578,11 +579,13 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             stack.enter_context(patch.object(observer, "_is_live_host", return_value=False))
             printer._artsy_y_observation = None
             traverse = scenario == "artsy-accept-live-traverse"
-            if not traverse:
+            xmode = scenario == "artsy-accept-command-xy"
+            if not (traverse or xmode):
                 toolhead.set_position(origin, homing_axes=(0,))
             policy = observer.adaptive_policy(printer, 12.5, 1., learned=240.)
             commit_failure = scenario == "artsy-accept-callback-failure"
-            double = scenario in ("artsy-accept-double", "artsy-reject-double", "artsy-accept-live-admission")
+            double = scenario in ("artsy-accept-double", "artsy-reject-double", "artsy-accept-live-admission",
+                                  "artsy-accept-command-xy")
             live = scenario in ("artsy-accept-live-admission", "artsy-accept-live-traverse")
             if live:
                 webhooks = printer.lookup_object("webhooks")
@@ -617,7 +620,14 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 stack.enter_context(patch.object(idle, "get_status",
                                                  side_effect=[{"state": "Printing"}, {"state": "Ready"}]))
             else:
-                observer.install_fixture_y_verification(printer, policy, double_check=double)
+                observer.install_fixture_y_verification(printer, policy, double_check=double,
+                                                        experimental_x=xmode)
+                if xmode:
+                    assert actual_mutex.test()
+                    stack.enter_context(patch.object(gcode, "is_fileinput", False))
+                    stack.enter_context(patch.object(gcode, "get_mutex", return_value=actual_mutex))
+                    expect_error(printer, "requires verified Y",
+                                 lambda: gcode.run_script_from_command("KVH_OBSERVE_X EXTENSION=10"))
             native_drip = toolhead.drip_move
             calls = []
             published = []
@@ -634,8 +644,13 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
 
             def check_private(*args):
                 now = printer.get_reactor().monotonic()
-                assert toolhead.get_position() == origin
-                assert "y" not in toolhead.get_status(now)["homed_axes"]
+                ref = toolhead._homing_reference
+                if xmode and ref.axis == 0:
+                    assert toolhead.get_position()[1] == 118.5
+                    assert toolhead.get_status(now)["homed_axes"] == "y"
+                else:
+                    assert toolhead.get_position() == origin
+                    assert "y" not in toolhead.get_status(now)["homed_axes"]
 
             def publication():
                 published.append(toolhead.get_position()[1])
@@ -656,7 +671,7 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                     expect_error(printer, "publication failure",
                                  lambda: gcode.run_script_from_command("KVH_VERIFY_Y"))
                 else:
-                    gcode.run_script_from_command("KVH_VERIFY_Y")
+                    gcode.run_script_from_command("TEST_VERIFY_Y" if xmode else "KVH_VERIFY_Y")
             assert len(calls) == (4 if double else 2)
             axes = toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
             if commit_failure:
@@ -666,7 +681,7 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 assert "x" in axes and "y" not in axes and not published
                 assert toolhead.get_position() == origin
             else:
-                assert axes == ("y" if traverse else "xy")
+                assert axes == ("y" if traverse or xmode else "xy")
                 assert published == [3.5], published
                 position = toolhead.get_position()
                 assert position[1] == (233.5 if traverse else 3.5)
@@ -685,6 +700,28 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                     gcode.run_script_from_command("G1 Y4.5 F600")
                     toolhead.wait_moves()
                     assert toolhead.get_position()[1] == 4.5
+            if xmode:
+                expect_error(printer, "inside the Y59", lambda: gcode.run_script_from_command(
+                    "KVH_OBSERVE_X EXTENSION=10"))
+                gcode.run_script_from_command("G1 Y118.5 F600")
+                toolhead.wait_moves()
+                parked = toolhead.get_position()
+                assert parked[1] == 118.5
+                x_seeks = []
+
+                def x_trigger(target, *args, **kwargs):
+                    assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "y"
+                    assert toolhead.get_position() == parked and target[1] == parked[1]
+                    target = list(target)
+                    target[0] += 15. if not x_seeks else -8.
+                    x_seeks.append(target[0])
+                    return native_drip(target, *args, **kwargs)
+
+                with patch.object(toolhead, "drip_move", side_effect=x_trigger):
+                    gcode.run_script_from_command("KVH_OBSERVE_X EXTENSION=10")
+                assert len(x_seeks) == 2 and x_seeks[0] < parked[0] < x_seeks[1]
+                assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "y"
+                assert toolhead.get_position() == parked
             if not printer.is_shutdown():
                 gcode.run_script_from_command("M112")
             if live:

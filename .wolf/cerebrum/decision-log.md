@@ -26,3 +26,5 @@
 - Use an explicit per-session opt-in and one supervised menu selection for live Y publication. Read back the candidate's homed axes and held coordinate before clearing the motion receipt. Preserve the movement fence during stationary inspection and restore original Klipper on session exit.
 
 - Use one attended menu action to verify Y, publish the reference and execute a single supervised Y+ position traverse to an operator-selected inboard target. Keep the ordinary motion fence and end the session with automatic rollback after final coordinate readback.
+
+- Rehearse normal G-code verified Y and ordinary motion, then reuse the pair observer for negative-first X in file output. Keep X observation-only and require verified Y inside Artsy's corridor. Scope TMC phase synchronization to the active checked reference when the verified command owns the G-code mutex.

@@ -28,6 +28,7 @@ ENDPOINT_ADAPTIVE = "kvh/observe_artsy_y_adaptive"
 ENDPOINT_VERIFY_Y = "kvh/verify_artsy_y"
 ENDPOINT_ADAPTIVE_CONFIG = "kvh/artsy_adaptive_config"
 LIMIT_GUARD = 0.25
+ARTSY_X_Y_CORRIDOR = (59., 176.)
 
 
 def prepare_current(driver, move, report):
@@ -108,7 +109,7 @@ def _is_live_host(toolhead):
     return not toolhead.mcu.is_fileoutput()
 
 
-def observation_context(printer, direction, budget, paired=False, *, adaptive=None, fixture=False):
+def observation_context(printer, direction, budget, paired=False, *, adaptive=None, fixture=False, axis=1):
     from extras.tmc2209 import TMC2209
     from mcu import MCU_endstop
 
@@ -124,23 +125,23 @@ def observation_context(printer, direction, budget, paired=False, *, adaptive=No
             or printer.get_state_message()[1] != "ready"
             or not 0 < toolhead.max_accel <= 50000):
         raise printer.command_error("Unexpected Artsy motion settings")
-    rail = kin.rails[1]
+    rail = kin.rails[axis]
     info = rail.get_homing_info()
     endstops = rail.get_endstops()
     lo, hi = rail.get_range()
     speed = info.speed if adaptive is not None else SPEED
-    if (not info.positive_dir or not math.isfinite(speed) or not 0 < speed <= SPEED
+    if (info.positive_dir != (axis == 1) or not math.isfinite(speed) or not 0 < speed <= SPEED
             or toolhead.max_velocity < speed or info.retract_dist != 0
-            or info.position_endstop != hi
+            or info.position_endstop != (hi if axis == 1 else lo)
             or (adaptive is None and (info.speed != SPEED or (lo, hi) != (0., 238.5)))
             or (adaptive is not None and (lo, hi) != (adaptive.low, adaptive.high))
             or len(endstops) != 1 or not isinstance(endstops[0][0], MCU_endstop)):
-        raise printer.command_error("Unexpected Artsy Y endstop settings")
+        raise printer.command_error("Unexpected Artsy axis endstop settings")
     endstop, name = endstops[0]
     motors = {s.get_name(): s for s in endstop.get_steppers()}
     if (set(motors) != MOTORS or endstop.get_mcu() is not toolhead.mcu
             or any(s.get_mcu() is not toolhead.mcu for s in motors.values())):
-        raise printer.command_error("Unexpected Artsy Y endstop participants")
+        raise printer.command_error("Unexpected Artsy axis endstop participants")
     ceiling = (adaptive.ceiling if adaptive is not None else
                PAIR_BUDGET if paired and direction < 0 else BUDGET)
     if not math.isfinite(budget) or not max(s.get_step_dist() for s in motors.values()) <= budget <= ceiling:
@@ -172,14 +173,17 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
 
     own_reference = ref is None
     direction = report.setdefault("direction", 1)
-    opposite_leg = not own_reference and direction < 0
+    axis = 0 if not own_reference and getattr(ref, "axis", 1) == 0 else 1
+    other = 1 - axis
+    opposite_leg = not own_reference and direction != (1 if axis == 1 else -1)
     report["safe_to_rollback"] = own_reference  # Admission below is read-only.
     report["leg_confirmed"] = False
     kwargs = {} if adaptive is None else {"adaptive": adaptive}
     toolhead, kin, rail, endstop, name, motors, drivers = observation_context(
         printer, direction, budget, paired=not own_reference,
         fixture=getattr(ref, "verification_pair", False)
-        and printer.lookup_object("toolhead").mcu.is_fileoutput(), **kwargs)
+        and printer.lookup_object("toolhead").mcu.is_fileoutput(), **kwargs,
+        **({"axis": axis} if axis == 0 else {}))
     speed = SPEED if adaptive is None else rail.get_homing_info().speed
     if adaptive is not None:
         report["speed"] = speed
@@ -231,7 +235,7 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
                 _assert_pair_start(printer, toolhead, ref, motors, expected_start, expected_provenance)
                 report["pair_start_verified"] = True
             target = toolhead.get_position(homing_ref=ref)
-            target[1] += direction * budget
+            target[axis] += direction * budget
             move.homing_move(target, speed, probe_pos=True,
                              check_triggered=getattr(ref, "verification_pair", False))
             native_completed = True
@@ -246,8 +250,8 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
         stopped = xy_displacement(kin, distances, start, halt)
         report["commanded_halt_xy"] = stopped
         quantization = max(distances.values())
-        signed_halt = direction * stopped[1]
-        if not (0 <= signed_halt <= budget + 1.e-9 and abs(stopped[0]) <= 1.e-9):
+        signed_halt = direction * stopped[axis]
+        if not (0 <= signed_halt <= budget + 1.e-9 and abs(stopped[other]) <= 1.e-9):
             raise printer.command_error("Observation halt counters outside the authorized travel")
         if name not in move.confirmed_triggers:
             if budget - signed_halt > quantization + 1.e-9:
@@ -256,14 +260,14 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
         else:
             trigger = {sp.stepper_name: sp.trig_pos for sp in move.stepper_positions}
             travel = xy_displacement(kin, distances, start, trigger)
-            if travel[1] == 0 and abs(travel[0]) <= 1.e-9:
+            if travel[axis] == 0 and abs(travel[other]) <= 1.e-9:
                 report["outcome"] = "premature_trigger"
-                raise printer.command_error("Trigger registered before commanded Y travel")
-            if not (0 < direction * travel[1] <= signed_halt and abs(travel[0]) <= 1.e-9):
+                raise printer.command_error("Trigger registered before commanded axis travel")
+            if not (0 < direction * travel[axis] <= signed_halt and abs(travel[other]) <= 1.e-9):
                 raise printer.command_error("Observation trigger counters outside the authorized travel")
             report["commanded_overrun_xy"] = xy_displacement(kin, distances, trigger, halt)
             if adaptive is not None:
-                trigger_distance = direction * travel[1]
+                trigger_distance = direction * travel[axis]
                 guard = max(LIMIT_GUARD, speed * speed / (2 * toolhead.max_accel) + quantization)
                 report.update(trigger_distance=trigger_distance,
                               trigger_margin=budget - trigger_distance,
@@ -290,8 +294,8 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
         report["current_after"] = {
             motor: [d.get_status()[key] for key in ("run_current", "hold_current")]
             for motor, d in drivers.items()}
-        y_untrusted = "y" not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
-        report["y_untrusted"] = y_untrusted
+        y_untrusted = "xy"[axis] not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
+        report["y_untrusted" if axis == 1 else "x_untrusted"] = y_untrusted
         report["leg_confirmed"] = (
             native_completed and not printer.is_shutdown() and y_untrusted
             and before == report["counter_provenance_after"]
@@ -322,9 +326,11 @@ def _release_pair(printer, ref, leg, motors, kin, distances):
             raise printer.command_error("Counter provenance changed during release")
         return {name: motor.get_mcu_position() for name, motor in motors.items()}
 
+    axis = 0 if getattr(ref, "axis", 1) == 0 else 1
+    other = 1 - axis
     direction = leg["direction"]
     tail = leg["commanded_overrun_xy"]
-    if abs(tail[0]) > 1.e-9 or not 0 <= direction * tail[1] < RELEASE_DISTANCE:
+    if abs(tail[other]) > 1.e-9 or not 0 <= direction * tail[axis] < RELEASE_DISTANCE:
         raise printer.command_error("Stop overrun exceeds the inward release allowance")
     start = sample()
     if start != leg["halt"]:
@@ -338,39 +344,47 @@ def _release_pair(printer, ref, leg, motors, kin, distances):
     end = sample()
     delta = xy_displacement(kin, distances, start, end)
     quantization = max(distances.values())
-    if (abs(delta[0]) > 1.e-9 or not 0 < -direction * delta[1] <= RELEASE_DISTANCE + 1.e-9
-            or RELEASE_DISTANCE + direction * delta[1] > quantization + 1.e-9
-            or direction * (tail[1] + delta[1]) >= 0):
+    if (abs(delta[other]) > 1.e-9 or not 0 < -direction * delta[axis] <= RELEASE_DISTANCE + 1.e-9
+            or RELEASE_DISTANCE + direction * delta[axis] > quantization + 1.e-9
+            or direction * (tail[axis] + delta[axis]) >= 0):
         raise printer.command_error("Commanded release outside the reviewed inward movement")
     return {"start": start, "end": end, "commanded_xy": delta,
             "speed": RELEASE_SPEED, "settle_seconds": RELEASE_SETTLE}
 
 
 def observe_pair(printer, capability, report, first_budget, second_budget, *, adaptive=None,
-                 verification=None, previous=None, publish=False):
+                 verification=None, previous=None, publish=False, axis=1):
     """Observe both endpoints, with optional isolated fixture verification."""
     from mcu import MCU_trsync
     from verified_homing import xy_displacement
 
+    if axis != 1 and (axis != 0 or verification is None or publish
+                      or not printer.lookup_object("toolhead").mcu.is_fileoutput()):
+        raise printer.command_error("Experimental X is isolated and observation-only")
+    direction = 1 if axis == 1 else -1
+    other = 1 - axis
     report["safe_to_rollback"] = True
     kwargs = {} if adaptive is None else {"adaptive": adaptive}
     fixture = verification is not None and printer.lookup_object("toolhead").mcu.is_fileoutput()
     toolhead, kin, rail, _, _, motors, _ = observation_context(
-        printer, 1, first_budget, paired=True, fixture=fixture, **kwargs)
-    observation_context(printer, -1, second_budget, paired=True, fixture=fixture, **kwargs)
+        printer, direction, first_budget, paired=True, fixture=fixture,
+        **kwargs, **({"axis": axis} if axis == 0 else {}))
+    observation_context(printer, -direction, second_budget, paired=True, fixture=fixture,
+                        **kwargs, **({"axis": axis} if axis == 0 else {}))
     distances = {name: motor.get_step_dist() for name, motor in motors.items()}
     lo, hi = rail.get_range()
     report.update(expected_span=hi - lo, legs=[], reference_accepted=False,
                   release_distance=RELEASE_DISTANCE, release_speed=RELEASE_SPEED)
-    origin = toolhead.get_position()[1]
+    origin = toolhead.get_position()[axis]
     report["safe_to_rollback"] = False
     admission = (dict(observation=capability, observation_direction=1, observation_pair=True)
                  if verification is None else dict(verification=verification))
-    ref = toolhead.begin_homing_reference(
-        1, (origin - RELEASE_DISTANCE - second_budget, origin + first_budget), **admission)
+    limits = sorted((origin + direction * first_budget,
+                     origin - direction * (RELEASE_DISTANCE + second_budget)))
+    ref = toolhead.begin_homing_reference(axis, tuple(limits), **admission)
     completed = False
     try:
-        first = {"direction": 1, "budget": first_budget, "uart": []}
+        first = {"direction": direction, "budget": first_budget, "uart": []}
         report["legs"].append(first)
         report["stage"] = "first"
         continuity = {} if previous is None else {
@@ -396,7 +410,7 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
         report["stage"] = "release"
         release = report["release"] = _release_pair(printer, ref, first, motors, kin, distances)
         if adaptive is not None:
-            inward = -(first["commanded_overrun_xy"][1] + release["commanded_xy"][1])
+            inward = -direction * (first["commanded_overrun_xy"][axis] + release["commanded_xy"][axis])
             # Round down to the coarsest motor step to avoid rounding beyond the hard envelope.
             step = max(distances.values())
             allowance = adaptive.opposite_budget(inward)
@@ -405,12 +419,13 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
             if second_budget < step:
                 raise printer.command_error("No usable opposite search allowance after release")
             report.update(second_budget=second_budget, inward_from_first_trigger=inward)
-        second = {"direction": -1, "budget": second_budget, "uart": []}
+        second = {"direction": -direction, "budget": second_budget, "uart": []}
         report["legs"].append(second)
         report["stage"] = "second"
         observe(printer, capability, second, second_budget, ref=ref,
                 expected_start=release["end"],
-                expected_provenance=first["counter_provenance_after"], **kwargs)
+                expected_provenance=first["counter_provenance_after"],
+                **kwargs)
         if (not second["leg_confirmed"] or not second.get("pair_start_verified")
                 or second["start"] != release["end"]
                 or second["counter_provenance_before"] != first["counter_provenance_after"]
@@ -420,11 +435,11 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
             halted = xy_displacement(kin, distances, first["trigger"], second["halt"])
             halt_segments = (first["commanded_overrun_xy"], release["commanded_xy"],
                              second["commanded_halt_xy"])
-            if (abs(halted[0]) > 1.e-9 or not 0 < -halted[1] <= adaptive.ceiling + 1.e-9
+            if (abs(halted[other]) > 1.e-9 or not 0 < -direction * halted[axis] <= adaptive.ceiling + 1.e-9
                     or any(abs(sum(segment[i] for segment in halt_segments) - halted[i]) > 1.e-8
                            for i in range(2))):
                 raise printer.command_error("Combined halt outside the verified adaptive envelope")
-            report["commanded_halt_span"] = -halted[1]
+            report["commanded_halt_span"] = -direction * halted[axis]
         if second["outcome"] == "no_trigger":
             report["outcome"] = "no_trigger"
             completed = True
@@ -434,12 +449,12 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
         span = xy_displacement(kin, distances, first["trigger"], second["trigger"])
         approach = xy_displacement(kin, distances, second["start"], second["trigger"])
         segments = (first["commanded_overrun_xy"], release["commanded_xy"], approach)
-        if (abs(span[0]) > 1.e-9 or span[1] >= 0
+        if (abs(span[other]) > 1.e-9 or direction * span[axis] >= 0
                 or any(abs(sum(segment[i] for segment in segments) - span[i]) > 1.e-8
                        for i in range(2))):
             raise printer.command_error("Combined commanded displacement is inconsistent")
-        report.update(trigger_to_trigger_xy=span, commanded_span=-span[1],
-                      span_error=-span[1] - report["expected_span"])
+        report.update(trigger_to_trigger_xy=span, commanded_span=-direction * span[axis],
+                      span_error=-direction * span[axis] - report["expected_span"])
         if adaptive is not None:
             report["limit_coincident"] = second.get("limit_coincident") is not False
         if not report.get("limit_coincident"):
@@ -447,7 +462,7 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
             report["final_release"] = _release_pair(printer, ref, second, motors, kin, distances)
         report.update(outcome="pair_observed", stage="complete")
         completed = True
-        if verification is not None:
+        if verification is not None and axis == 1:
             verdict = adaptive.assess(-span[1], complete=True, cleanup_confirmed=True,
                                       limit_coincident=report["limit_coincident"])
             if verdict != "consistent":
@@ -469,11 +484,11 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
     finally:
         if not report["reference_accepted"] and (verification is None or not ref.closing):
             toolhead.finish_homing_reference(ref)
-        report["y_untrusted"] = (
-            "y" not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"])
+        untrusted = "xy"[axis] not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
+        report["y_untrusted" if axis == 1 else "x_untrusted"] = untrusted
         report["safe_to_rollback"] = (
             completed and not printer.is_shutdown()
-            and report["y_untrusted"] != report["reference_accepted"])
+            and untrusted != report["reference_accepted"])
         if completed and not report["safe_to_rollback"] and sys.exc_info()[0] is None:
             raise printer.command_error("Combined reference closure unconfirmed")
 
@@ -547,26 +562,73 @@ def traverse_verified_y(printer, capability, policy, run, target):
             "commanded_xy": xy, "start": start, "end": end}
 
 
-def install_fixture_y_verification(printer, policy, *, double_check=False):
+def install_fixture_y_verification(printer, policy, *, double_check=False, experimental_x=False):
     """Register a dedicated command only on the isolated acceptance fixture."""
     toolhead = printer.lookup_object("toolhead")
     if (not toolhead.mcu.is_fileoutput() or printer.get_start_args().get("apiserver")
             or policy.learned is None):
         raise printer.command_error("Y acceptance requires isolated file output and a saved reference")
     capability = printer._artsy_y_verification = object()
-    consumed = False
+    verified_y = False
+
+    def check_idle(gcmd):
+        sd = printer.lookup_object("virtual_sdcard", None)
+        if (printer.is_shutdown() or printer._kvh_command_active
+                or (sd is not None and (sd.is_active() or sd.current_file is not None))):
+            raise gcmd.error("Verified homing requires an idle host")
+        toolhead.wait_moves()
 
     def verify(gcmd):
-        nonlocal consumed
-        if consumed or printer.is_shutdown():
-            raise gcmd.error("Y verification unavailable")
-        consumed = True
+        nonlocal verified_y
+        check_idle(gcmd)
+        verified_y = False
         profile = adaptive_profile(printer, policy, fixture=True)
-        position = verify_y(printer, policy, profile, capability, [],
-                            double_check=double_check, between_runs=lambda: None)
+        reports = []
+        printer._kvh_command_active = True
+        try:
+            position = verify_y(printer, policy, profile, capability, reports,
+                                double_check=double_check, between_runs=toolhead.wait_moves)
+        except Exception:
+            if reports and not reports[-1].get("safe_to_rollback"):
+                printer.invoke_shutdown("Verified Y cleanup unconfirmed")
+            raise
+        finally:
+            printer._kvh_command_active = False
+        verified_y = True
         gcmd.respond_info(f"Verified Y position {position:.6f}")
 
-    printer.lookup_object("gcode").register_command("KVH_VERIFY_Y", verify)
+    def observe_x(gcmd):
+        from verified_homing import AdaptiveSpan
+
+        check_idle(gcmd)
+        status = toolhead.get_status(printer.get_reactor().monotonic())
+        ymin, ymax = ARTSY_X_Y_CORRIDOR
+        if not verified_y or "y" not in status["homed_axes"] or not ymin < status["position"][1] < ymax:
+            raise gcmd.error("Artsy X requires verified Y inside the Y59–176 corridor")
+        lo, hi = toolhead.get_kinematics().rails[0].get_range()
+        x_policy = AdaptiveSpan(lo, hi, gcmd.get_float("EXTENSION", minval=0.), 0.)
+        report = {"axis": "x"}
+        printer._kvh_command_active = True
+        try:
+            observe_pair(printer, None, report, x_policy.ceiling, x_policy.ceiling,
+                         adaptive=x_policy, verification=capability, axis=0)
+            if (report["outcome"] != "pair_observed" or not report["safe_to_rollback"]
+                    or report["limit_coincident"]):
+                raise gcmd.error("Experimental X did not confirm both endpoints")
+        except Exception:
+            if not report.get("safe_to_rollback", True):
+                printer.invoke_shutdown("Experimental X cleanup unconfirmed")
+            raise
+        finally:
+            printer._kvh_command_active = False
+            logging.info("Experimental X observation: %s", json.dumps(report, sort_keys=True))
+        gcmd.respond_info(f"Observed X commanded span {report['commanded_span']:.6f}. X remains untrusted.")
+
+    printer._kvh_command_active = False
+    gcode = printer.lookup_object("gcode")
+    gcode.register_command("KVH_VERIFY_Y", verify)
+    if experimental_x:
+        gcode.register_command("KVH_OBSERVE_X", observe_x)
 
 
 def release_xy(printer):

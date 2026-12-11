@@ -47,10 +47,10 @@ BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 # Exact patched files from patches/artsy-phase4a-legacy.patch.
 PHASE4A_CORE = {
-    "klippy/toolhead.py": "66d0035c132cd739cccbebec643040ca6a56a8e7078a0a6c37bed4b3f4c15d25",
+    "klippy/toolhead.py": "66e283be03d2de5d7995ff21d186fe0ebb0c3127610bfc1078e36ce7aca62231",
     "klippy/extras/homing.py": "c8abad61c1bd0f8f1968108a94c9e189c1b9ddb4b21ef820ca814d339cb2526f",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
-    "klippy/extras/tmc.py": "3de5c441884be07bd0bbdf4f381e310844aaf9768f76266426a57444ccf7481f",
+    "klippy/extras/tmc.py": "a176a70a04858734bd2d573aa26d65a60104a5dd85ada9c7b438bd895236f90e",
     "klippy/extras/tmc_uart.py": "c7d10d1fae27712a66c96110fad9da200ada44db2b0590b9c26b2234964534f1",
 }
 # Populated by the independently reviewed owner launcher, never by stationary mode.

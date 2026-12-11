@@ -4,9 +4,11 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Run the separately authorized attended option 15 trial. Confirm a single verified Y+ traverse reaches the expected far-end area and stops with visible clearance, then verify automatic rollback.
+- Review the isolated normal-command Y-to-X rehearsal. Live normal-command admission and Artsy X missed-trigger containment are the remaining gates before a combined attended session.
 
 ## Context
+
+- Both automatic Y traverses accepted Y=2.675 mm, reached their commanded targets of 238.0 and 237.5 mm, and rolled back cleanly. The owner observed no apparent skipping. Exact physical clearance was unmeasured.
 
 - Live Y publication succeeded at 2.675 mm with owner observation. The original startup check stopped at a traceback header. Automatic read-only follow-up confirmed original Klippy ready alone, Moonraker connected and both fences gone. The traceback body was unavailable.
 
