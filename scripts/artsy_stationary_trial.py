@@ -417,10 +417,13 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
             issues.append(f"{name}: expected idle-high PRESSED, got {state} (low action: {action})")
     print("Controller button states:", json.dumps(result["buttons"], sort_keys=True), flush=True)
     print("Audited HBB idle is logical PRESSED. Keep the keys untouched.", flush=True)
-    if (known(field("print_stats", "state"), {"standby", "complete", "cancelled", "error"})
-            == "UNAVAILABLE" or known(field("idle_timeout", "state"), {"Ready", "Idle"})
-            == "UNAVAILABLE" or field("virtual_sdcard", "is_active") is not False):
-        issues.append("Printer idle state is not confirmed")
+    print_state = field("print_stats", "state")
+    idle_state = field("idle_timeout", "state")
+    sd_active = field("virtual_sdcard", "is_active")
+    if (known(print_state, {"standby", "complete", "cancelled", "error"}) == "UNAVAILABLE"
+            or known(idle_state, {"Ready", "Idle"}) == "UNAVAILABLE" or sd_active is not False):
+        issues.append(f"Printer idle state is not confirmed (print_stats={print_state!r}, "
+                      f"idle_timeout={idle_state!r}, virtual_sd_active={sd_active!r})")
     if candidate:
         if field("toolhead", "homed_axes") != "":
             issues.append("Candidate unhomed state is not confirmed")
@@ -1211,7 +1214,7 @@ def switch(phase4a=False, development=False):
             f"--property=WorkingDirectory={NEW_SRC}", f"--setenv=HOME={HOME}",
             str(NEW_PY), *launcher, str(NEW_SRC / "klippy/klippy.py"), str(NEW_CFG),
             "-I", str(candidate_pty), "-l", str(candidate_log(stamp)), "-a", str(candidate_socket))
-    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 24,
+    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 40 if development else 24,
                 log=candidate_log(stamp), began=began)
     if phase4a:
         compare(original, settled_snapshot(candidate_socket, True, fresh_observer=True),

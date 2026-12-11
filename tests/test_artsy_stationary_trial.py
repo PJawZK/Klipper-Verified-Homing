@@ -205,6 +205,9 @@ class StationaryTrialTest(unittest.TestCase):
               patch.object(trial, "rpc_once", side_effect=replies) as request):
             trial.switch(phase4a=True, development=True)
         self.assertEqual(self.events, [("stop", trial.ORIGINAL), ("launch", trial.CANDIDATE)])
+        candidate_readiness = next(call for call in self.ready.call_args_list
+                                   if call.args[0] == trial.CANDIDATE)
+        self.assertEqual(candidate_readiness.args[5], 40)
         trial.check_inputs.assert_called_once()
         saved = json.loads((trial.STATE / "baseline").read_text())
         self.assertEqual(saved["comms"]["mcu"]["bytes_invalid"], 25)
@@ -596,6 +599,16 @@ class StatusGatesTest(unittest.TestCase):
         report.assert_any_call("Stationary gate:",
                                "Effective HBB pins or callback templates differ from the audited profile",
                                flush=True)
+
+    def test_idle_rollback_failure_reports_which_fields_failed(self):
+        self.status["idle_timeout"]["state"] = "Printing"
+        with (patch.object(trial, "rpc", return_value={"status": self.status}),
+              patch("builtins.print") as report,
+              self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed")):
+            trial.snapshot(trial.ORIG_SOCK, fresh_rollback=True)
+        report.assert_any_call(
+            "Stationary gate:", "Printer idle state is not confirmed (print_stats='standby', "
+            "idle_timeout='Printing', virtual_sd_active=False)", flush=True)
 
     def test_primary_baseline_is_original_development_only(self):
         self.status["mcu"]["last_stats"]["bytes_invalid"] = 25
