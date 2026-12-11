@@ -7,6 +7,7 @@ _Updated 2026-12-11_
 - Review option 19 and commission the physical X comparison reference. Resolve the physical X anchor and working range before live XY publication. Establish the safe start class independently of unhomed counters.
 
 ## Context
+- Built and tested the offline X reference importer using the private witnessed Artsy report. It reproduced 273.425 mm and produces a candidate-only X limit overlay. Native print-handoff CI loads that overlay. A live candidate limit and a fresh comparison remain pending.
 - X commissioning logged two distinct witnessed samples, 273.4125 and 273.4375 mm, with clean rollback and no save action. The native XY-to-Z handoff passes with an isolated hypothetical reduced X rail. Live X acceptance remains blocked by the current X249.5 working limit.
 - The 273.4375 mm adaptive X run completed its motion. The interrupted rollback report confirmed original service running and candidate inactive. It stopped before readiness verification completed and contained no final result. The next launcher can archive that partial report after confirming original readiness and Moonraker live.
 - The first live combined sequence logged 273.4125 mm commanded X span and clean rollback. The owner observed no physical issue. A subsequent menu editing report showed literal Backspace control bytes. Interactive worker submission now requests a dedicated PTY.

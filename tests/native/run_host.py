@@ -336,9 +336,14 @@ def main():
             config_text += "\n[gcode_macro TEST_VERIFY_Y]\ngcode:\n    KVH_VERIFY_Y\n"
         if args.verify and args.verify[1] in {"artsy-verify-xy-clear", "artsy-verify-xy-corridor"}:
             config_text = config_text.replace("position_max: 249.5", "position_max: 243")
-        if args.verify and args.verify[1] == "artsy-verify-xy-print-handoff":
-            config_text = config_text.replace("position_max: 249.5", "position_max: 238")
         config.write_text(config_text.replace("__FIXTURE_SD__", directory))
+        if args.verify and args.verify[1] == "artsy-verify-xy-print-handoff":
+            sys.path.insert(1, str(Path(__file__).resolve().parents[2]))
+            from scripts.artsy_x_acceptance import candidate_overlay
+            overlay = root / "candidate-x.cfg"
+            overlay.write_text(candidate_overlay(config, 238.))
+            assert "position_max: 249.5" in config.read_text()
+            config = overlay
         sys.argv = ["klippy.py", str(config),
                     "-i", str(commands), "-o", str(root / "mcu.bin"),
                     "-d", str(args.dictionary.resolve()), "-l", str(root / "host.log")]
