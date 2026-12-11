@@ -4,7 +4,7 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Confirm the fitted nozzle and intended candidate nozzle setting before a separately authorized heated cube trial. The owner confirmed the usual bed wait stabilizes the nozzle and the existing purge and Z-tilt points are tuned.
+- Reconcile the owner-updated nozzle and Z settings with the candidate’s staged configuration before a separately authorized heated cube trial. The owner confirmed the usual bed wait stabilizes the nozzle and the existing purge and Z-tilt points are tuned.
 
 ## Context
 - The cold-start report recorded X273.625 mm against 273.425 mm (+0.200 mm) and Y240.8125 mm against 240.81875 mm (−0.00625 mm). Both passed the existing 1 mm tolerance. The references and tolerance are unchanged.
