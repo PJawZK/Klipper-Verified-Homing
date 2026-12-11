@@ -45,7 +45,116 @@ def check_native_kvh(printer, enabled):
         assert not status["axes"]
 
 
-def check_native_verified_command(printer):
+def check_native_calibration(printer, toolhead, gcode, extra):
+    from extras.verified_homing import load_config
+
+    configfile = printer.lookup_object("configfile")
+    now = printer.get_reactor().monotonic
+    native_drip = toolhead.drip_move
+    learn = "VERIFIED_HOMING_LEARN AXIS=Y CLEARANCE=1"
+    stage = "VERIFIED_HOMING_STAGE_REFERENCE AXIS=Y"
+    discard = "VERIFIED_HOMING_REJECT_REFERENCE AXIS=Y"
+    measured = 241.
+    suspect = False
+
+    def drip(target, *args, **kwargs):
+        ref = kwargs["homing_ref"]
+        assert ref.axis == 1
+        assert toolhead._homing_reference is ref
+        assert "y" not in toolhead.get_status(now())["homed_axes"]
+        if suspect:
+            return native_drip(target, *args, **kwargs)
+        point = toolhead.get_position(homing_ref=ref)
+        point[1] += -(measured - 5.) if ref.released else 90.
+        return native_drip(point, *args, **kwargs)
+
+    def state():
+        return extra.get_status(now())["axes"]["y"]
+
+    def save_and_reload():
+        with patch.object(gcode, "request_restart") as restart:
+            gcode.run_script_from_command("SAVE_CONFIG")
+        restart.assert_called_once_with("restart")
+        parsed = configfile.read_main_config()
+        cfg = parsed.getsection("verified_homing")
+        for name in ("VERIFIED_HOME", "VERIFIED_HOMING_STATUS", "VERIFIED_HOMING_LEARN",
+                     "VERIFIED_HOMING_STAGE_REFERENCE", "VERIFIED_HOMING_REJECT_REFERENCE"):
+            gcode.register_command(name, None)
+        printer.objects["verified_homing"] = load_config(cfg)
+        # Clear only the pending-status bookkeeping the real restart resets.
+        configfile.save_config_pending = False
+        configfile.status_save_pending = {}
+        return printer.lookup_object("verified_homing")
+
+    def untouched(reference):
+        assert state()["learned_reference_span"] == reference
+        assert state()["staged_reference"] is None
+        assert not configfile.get_status(now())["save_config_pending"]
+        assert "y" not in toolhead.get_status(now())["homed_axes"]
+
+    with patch.object(toolhead, "drip_move", side_effect=drip):
+        assert state()["learned_reference_span"] is None
+        expect_error(printer, "calibrated axis", lambda: gcode.run_script_from_command(
+            "VERIFIED_HOME AXES=Y CLEARANCE=1"))
+        suspect = True
+        expect_error(printer, "complete pair", lambda: gcode.run_script_from_command(learn))
+        untouched(None)
+        assert state()["calibration"]["state"] == "sample_failed"
+        assert not state()["calibration"]["spans"]
+        expect_error(printer, "without a verification failure", lambda: gcode.run_script_from_command(stage))
+        suspect = False
+        gcode.run_script_from_command(learn)
+        untouched(None)
+        expect_error(printer, "proposal", lambda: gcode.run_script_from_command(stage))
+        measured = 243.
+        gcode.run_script_from_command(learn)
+        assert state()["calibration"]["state"] == "review_failed"
+        gcode.run_script_from_command(discard)
+        assert state()["calibration"] is None
+        measured = 241.25
+        gcode.run_script_from_command(learn)
+        measured = 241.5
+        gcode.run_script_from_command(learn)
+        review = state()["calibration"]
+        assert review["spans"] == [241.25, 241.5]
+        assert [review[k] for k in ("minimum", "maximum", "mean", "median", "variation",
+                                    "proposed_reference")] == [241.25, 241.5, 241.375, 241.375, 0.25, 241.375]
+        untouched(None)
+        gcode.run_script_from_command(stage)
+        assert state()["staged_reference"] == 241.375
+        assert state()["learned_reference_span"] is None
+        assert toolhead.get_status(now())["homed_axes"] == "x"
+        extra = save_and_reload()
+        assert state()["learned_reference_span"] == 241.375
+        assert state()["saved_repeatability"]["spans"] == [241.25, 241.5]
+        assert state()["calibration_compatibility"]["state"] == "compatible"
+        assert state()["staged_reference"] is None
+        rail = toolhead.get_kinematics().rails[1]
+        with patch.object(rail, "get_range", return_value=(1., 238.5)):
+            flags = state()["calibration_compatibility"]
+            assert flags["working_range_changed"] and not flags["measurement_changed"]
+        with patch.object(toolhead, "max_accel", toolhead.max_accel + 1):
+            flags = state()["calibration_compatibility"]
+            assert flags["measurement_changed"] and not flags["working_range_changed"]
+        gcode.run_script_from_command("VERIFIED_HOME AXES=Y CLEARANCE=1")
+        assert "y" in toolhead.get_status(now())["homed_axes"]
+        assert not configfile.get_status(now())["save_config_pending"]
+        measured = 242.75
+        gcode.run_script_from_command(learn)
+        measured = 243.
+        gcode.run_script_from_command(learn)
+        untouched(241.375)
+        assert state()["calibration"]["proposed_reference"] == 242.875
+        gcode.run_script_from_command(stage)
+        assert state()["learned_reference_span"] == 241.375
+        assert state()["staged_reference"] == 242.875
+        extra = save_and_reload()
+        assert state()["learned_reference_span"] == 242.875
+        gcode.run_script_from_command("VERIFIED_HOME AXES=Y CLEARANCE=1")
+        assert "y" in toolhead.get_status(now())["homed_axes"]
+
+
+def check_native_verified_command(printer, calibration=False):
     # The fixture has received its only input. Avoid debug-file EOF while
     # native motor-enable and transport completions yield to the reactor.
     gcode_io = printer.lookup_object("gcode_io")
@@ -74,6 +183,13 @@ def check_native_verified_command(printer):
                 driver.mcu_tmc, "write_homing_register",
                 side_effect=lambda name, value, deadline, mask=0:
                 "readback_verified" if mask else "write_acknowledged"))
+        if calibration:
+            check_native_calibration(printer, toolhead, gcode, extra)
+            gcode.run_script_from_command("M112")
+            assert printer.is_shutdown()
+            logging.info("KVH_NATIVE_PASS")
+            printer.request_exit("exit")
+            return
         original_current = current()
         start = toolhead.get_position()
         expect_error(printer, "physical clearance",
@@ -160,7 +276,8 @@ def check_native_verified_command(printer):
         assert not configfile.get_status(now())["save_config_pending"]
         gcode.run_script_from_command("VERIFIED_HOMING_STAGE_REFERENCE AXIS=X")
         pending = configfile.get_status(now())["save_config_pending_items"]
-        assert pending["verified_homing"] == {"x_reference": "288.25"}
+        assert pending["verified_homing"]["x_reference"] == "288.25"
+        assert "x_calibration" in pending["verified_homing"]
         assert extra.get_status(now())["axes"]["x"]["learned_reference_span"] == 288.
         with patch.object(gcode, "request_restart") as restart:
             gcode.run_script_from_command("SAVE_CONFIG")
@@ -469,7 +586,7 @@ def main():
     parser.add_argument("--fail-restore", action="store_true")
     parser.add_argument("--verify", nargs=2, metavar=("AXIS", "SCENARIO"))
     parser.add_argument("--readiness", action="store_true")
-    parser.add_argument("--native-kvh", choices=("disabled", "preview", "motion", "motion-safe-z", "motion-override", "motion-reverse"))
+    parser.add_argument("--native-kvh", choices=("disabled", "preview", "motion", "motion-safe-z", "motion-override", "motion-reverse", "motion-calibration"))
     parser.add_argument("--artsy-start-macros", type=Path, help="trusted private Artsy macro export")
     args = parser.parse_args()
     native_motion = (args.native_kvh or "").startswith("motion")
@@ -502,7 +619,7 @@ def main():
             else:
                 def check(command):
                     if native_motion:
-                        return check_native_verified_command(printer)
+                        return check_native_verified_command(printer, args.native_kvh == "motion-calibration")
                     if args.native_kvh:
                         check_native_kvh(printer, args.native_kvh == "preview")
                     check_host(printer, args.bdsensor, args.expect_cleanup, args.fail_restore)
@@ -533,6 +650,8 @@ y_tolerance: 1
 gcode:
     VERIFIED_HOME AXES=YX CLEARANCE=1
 """
+            if args.native_kvh == "motion-calibration":
+                config_text = config_text.replace("y_reference: 241\n", "")
             if args.native_kvh == "motion-reverse":
                 config_text = config_text.replace("position_endstop: -34", "position_endstop: 249.5")
                 config_text = config_text.replace("position_endstop: 238.5", "position_endstop: 0")

@@ -386,11 +386,13 @@ def _release_pair(printer, ref, leg, motors, kin, distances):
 
 def observe_pair(printer, capability, report, first_budget, second_budget, *, adaptive=None,
                  verification=None, previous=None, publish=False, axis=1, park=None, first_direction=None,
-                 native=False, native_current=None):
+                 native=False, native_current=None, learning=False):
     """Observe both endpoints, with optional verified publication."""
     from mcu import MCU_trsync
     from verified_homing import released_position, xy_displacement
 
+    if learning and (not native or publish or verification is None):
+        raise printer.command_error("Calibration requires an admitted native observation")
     if axis == 0:
         isolated = verification is not None and printer.lookup_object("toolhead").mcu.is_fileoutput()
         attended = (park is not None and capability is not None
@@ -513,7 +515,7 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
             report["final_release"] = _release_pair(printer, ref, second, motors, kin, distances)
         report.update(outcome="pair_observed", stage="complete")
         completed = True
-        if verification is not None and (axis == 1 or publish or adaptive.learned is not None):
+        if verification is not None and not learning and (axis == 1 or publish or adaptive.learned is not None):
             measured = report["commanded_span"]
             verdict = adaptive.assess(measured, complete=True, cleanup_confirmed=True,
                                       limit_coincident=report["limit_coincident"])

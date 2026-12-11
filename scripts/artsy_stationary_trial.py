@@ -1036,13 +1036,16 @@ def learning_sample(result, profile):
 
 
 def propose_learned_policy(policy, samples):
-    from statistics import median
-    require(len(samples) >= 2, "Review at least two observations from distinct safe starts")
-    require(all(math.isfinite(span) and 0 < span <= policy.ceiling for span in samples),
-            "Observation outside the active search envelope")
-    require(max(samples) - min(samples) <= policy.tolerance + 1.e-9,
-            "Observed spread exceeds the configured comparison tolerance")
-    return policy.learn(median(samples), complete=True, cleanup_confirmed=True, inspected=True)
+    try:
+        from verified_homing import VerificationError
+    except ModuleNotFoundError as error:
+        if error.name != "verified_homing":
+            raise
+        from offline.verified_homing import VerificationError
+    try:
+        return policy.propose(samples)
+    except VerificationError as error:
+        raise TrialError(str(error)) from error
 
 
 def adaptive_checks(api, pid, profile, policy, count, timeout, deadline):

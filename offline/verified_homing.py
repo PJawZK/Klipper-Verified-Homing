@@ -246,6 +246,17 @@ class AdaptiveSpan:
         return AdaptiveSpan(self.low, self.high, self.extension,
                             self.tolerance, observed)
 
+    def propose(self, samples):
+        from statistics import median
+
+        if len(samples) < 2:
+            raise VerificationError("Review at least two observations")
+        if any(not isfinite(span) or not 0 < span <= self.ceiling for span in samples):
+            raise VerificationError("Observation outside the active search envelope")
+        if max(samples) - min(samples) > self.tolerance + 1.e-9:
+            raise VerificationError("Observed spread exceeds the configured comparison tolerance")
+        return self.learn(median(samples), complete=True, cleanup_confirmed=True, inspected=True)
+
 
 def released_position(policy, anchor, anchor_direction, final_direction, span, inward_delta,
                       *, require_working_fit=False):

@@ -1,6 +1,6 @@
 --- a/klippy/toolhead.py
 +++ b/klippy/toolhead.py
-@@ -521,8 +521,18 @@
+@@ -521,8 +521,22 @@
          if (self._homing_reference_rejected
                  and command in ("STATUS", "RESTART", "FIRMWARE_RESTART")):
              return
@@ -8,9 +8,13 @@
 +        if native_extra is not None and native_extra.motion_configured:
 +            if command == "VERIFIED_HOMING_STATUS":
 +                return
-+            if (command == "VERIFIED_HOME" and self._homing_reference is None
-+                    and self._homing_reference_rejected):
-+                return
++            if self._homing_reference is None and self._homing_reference_rejected:
++                if command in ("VERIFIED_HOME", "VERIFIED_HOMING_LEARN",
++                               "VERIFIED_HOMING_STAGE_REFERENCE",
++                               "VERIFIED_HOMING_REJECT_REFERENCE"):
++                    return
++                if command == "SAVE_CONFIG" and native_extra.admits_calibration_save():
++                    return
          self.check_homing_reference()
  
 +    def supports_native_verified_homing(self):
@@ -19,7 +23,7 @@
      def begin_homing_reference(self, axis, limits, *, observation=None,
                                 observation_direction=None, observation_pair=False,
                                 verification=None, verification_direction=None):
-@@ -552,6 +562,12 @@
+@@ -552,6 +566,12 @@
              and verification is getattr(self.printer, "_artsy_y_verification", None)
              and observation is None and not observation_pair
              and observation_direction is None)

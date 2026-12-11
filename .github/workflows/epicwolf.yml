@@ -218,6 +218,6 @@ jobs:
         if: ${{ matrix.artsy_protocol }}
         run: |
           git -C klipper-pin apply "$GITHUB_WORKSPACE/patches/native-verified-homing-legacy.patch"
-          for mode in motion motion-safe-z motion-override motion-reverse; do
+          for mode in motion motion-safe-z motion-override motion-reverse motion-calibration; do
             timeout 45 python -B tests/native/run_host.py klipper-pin "$RUNNER_TEMP/kvh-mcu/klipper.dict" --native-kvh "$mode"
           done

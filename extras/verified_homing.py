@@ -21,6 +21,10 @@ class VerifiedHoming:
         self.printer = config.get_printer()
         self.enabled = config.getboolean("enabled", False)
         self.calibration = {}
+        self.axis_options = {}
+        self.metadata = {}
+        self.learning = {}
+        self.staged = {}
         self._active = None
         self.last = None
         self.failed_axis = None
@@ -30,11 +34,25 @@ class VerifiedHoming:
         self.homing_current = config.getfloat("homing_current", None, above=0.)
         for axis in "xy":
             span = config.getfloat(axis + "_reference", None, above=0.)
+            extension = config.getfloat(axis + "_extension", 0., minval=0.)
+            tolerance = config.getfloat(axis + "_tolerance", None, above=0.)
+            metadata = config.get(axis + "_calibration", None)
+            if tolerance is None and span is not None:
+                raise config.error("A configured reference requires its comparison tolerance")
+            if tolerance is not None:
+                self.axis_options[axis] = (extension, tolerance)
             if span is not None:
-                self.calibration[axis] = (
-                    span, config.getfloat(axis + "_extension", 0., minval=0.),
-                    config.getfloat(axis + "_tolerance", above=0.))
-        self.motion_configured = self.enabled and bool(self.calibration)
+                self.calibration[axis] = (span, extension, tolerance)
+            if metadata is not None:
+                try:
+                    record = json.loads(metadata)
+                    if (record.get("version") == 1 and isinstance(record.get("measurement"), dict)
+                            and isinstance(record.get("working_range"), list)):
+                        self.metadata[axis] = record
+                except (ValueError, AttributeError):
+                    # An unsupported historical record is informational.
+                    pass
+        self.motion_configured = self.enabled and bool(self.axis_options)
         if self.enabled:
             gcode = self.printer.lookup_object("gcode")
             gcode.register_command("VERIFIED_HOMING_STATUS", self.cmd_VERIFIED_HOMING_STATUS,
@@ -42,6 +60,11 @@ class VerifiedHoming:
             if self.motion_configured:
                 gcode.register_command("VERIFIED_HOME", self.cmd_VERIFIED_HOME,
                                        desc="Verify selected CoreXY axes in explicit order")
+                gcode.register_command("VERIFIED_HOMING_LEARN", self.cmd_VERIFIED_HOMING_LEARN,
+                                       desc="Measure one bidirectional calibration sample")
+                gcode.register_command(
+                    "VERIFIED_HOMING_REJECT_REFERENCE", self.cmd_VERIFIED_HOMING_REJECT_REFERENCE,
+                    desc="Discard the current axis proposal and samples")
                 gcode.register_command(
                     "VERIFIED_HOMING_STAGE_REFERENCE", self.cmd_VERIFIED_HOMING_STAGE_REFERENCE,
                     desc="Stage a verified span for native SAVE_CONFIG")
@@ -52,32 +75,53 @@ class VerifiedHoming:
         return (self.motion_configured and self._active is not None
                 and self._active == (getcurrent(), capability, axis))
 
-    def cmd_VERIFIED_HOME(self, gcmd):
-        from greenlet import getcurrent
+    def _idle(self):
+        sd = self.printer.lookup_object("virtual_sdcard", None)
+        return (not self.printer.is_shutdown() and self._active is None
+                and (sd is None or (not sd.is_active() and sd.current_file is None)))
 
+    def admits_calibration_save(self):
+        return bool(self.staged) and self.failed_axis is None and self._idle()
+
+    def _motion_context(self, gcmd):
         printer = self.printer
         toolhead = printer.lookup_object("toolhead")
         gcode = printer.lookup_object("gcode")
-        axes = gcmd.get("AXES").lower()
-        sd = printer.lookup_object("virtual_sdcard", None)
         if (not getattr(toolhead, "supports_native_verified_homing", lambda: False)()
                 or getattr(printer, "_artsy_y_observation", None) is not None):
             raise gcmd.error("Normal-host private-reference support is unavailable")
-        if (printer.is_shutdown() or self._active is not None or not gcode.get_mutex().test()
-                or (sd is not None and (sd.is_active() or sd.current_file is not None))):
+        if not self._idle() or not gcode.get_mutex().test():
             raise gcmd.error("Verified homing requires exclusive G-code dispatch and idle virtual SD")
-        if (not axes or len(set(axes)) != len(axes)
-                or any(axis not in self.calibration for axis in axes)):
-            raise gcmd.error("AXES must list each calibrated axis once, in the intended order")
-        if self.failed_axis is not None and axes[0] != self.failed_axis:
-            raise gcmd.error("Retry the failed axis before verifying another axis")
         if gcmd.get_int("CLEARANCE", 0) != 1:
             raise gcmd.error("Establish physical clearance for every selected seek and release")
         kin = toolhead.get_kinematics()
         if kin.__class__.__module__ != "kinematics.corexy":
             raise gcmd.error("Verified homing supports CoreXY")
+        return kin
 
-        from kvh_pair_engine import RELEASE_DISTANCE, observation_context, observe_pair
+    def _check_policy(self, gcmd, axis, kin, policy):
+        from kvh_pair_engine import observation_context
+
+        rail = kin.rails[axis]
+        direction = 1 if rail.get_homing_info().positive_dir else -1
+        context = observation_context(self.printer, direction, policy.ceiling, paired=True,
+                                      adaptive=policy, axis=axis, native=True)
+        if self.homing_current is not None and any(
+                self.homing_current > driver.get_status()["run_current"]
+                for driver in context[-1].values()):
+            raise gcmd.error("Verified homing current exceeds an XY motor's runtime current")
+
+    def cmd_VERIFIED_HOME(self, gcmd):
+        printer = self.printer
+        kin = self._motion_context(gcmd)
+        axes = gcmd.get("AXES").lower()
+        if (not axes or len(set(axes)) != len(axes)
+                or any(axis not in self.calibration for axis in axes)):
+            raise gcmd.error("AXES must list each calibrated axis once, in the intended order")
+        if self.failed_axis is not None and axes[0] != self.failed_axis:
+            raise gcmd.error("Retry the failed axis before verifying another axis")
+
+        from kvh_pair_engine import RELEASE_DISTANCE
         from verified_homing import AdaptiveSpan, VerificationError, released_position
         # Reject unusable comparisons and unsupported native rails before any seek.
         plans = []
@@ -91,46 +135,15 @@ class VerifiedHoming:
                 direction = 1 if info.positive_dir else -1
                 released_position(policy, info.position_endstop, direction, -direction, span,
                                   direction * RELEASE_DISTANCE, require_working_fit=True)
-                context = observation_context(printer, direction, policy.ceiling, paired=True,
-                                              adaptive=policy, axis=index, native=True)
-                if self.homing_current is not None and any(
-                        self.homing_current > driver.get_status()["run_current"]
-                        for driver in context[-1].values()):
-                    raise gcmd.error("Verified homing current exceeds an XY motor's runtime current")
+                self._check_policy(gcmd, index, kin, policy)
                 plans.append((axis, index, policy))
         except (VerificationError, printer.command_error) as error:
             self.last = {"axis": axis, "result": "rejected", "reason": str(error)}
             raise gcmd.error(str(error))
 
         for axis, index, policy in plans:
-            capability = object()
-            self._active = (getcurrent(), capability, index)
-            printer._kvh_command_active = True
-            self.last = {"axis": axis, "result": "running"}
-            report = {}
-            self.save_eligible.discard(axis)
-            try:
-                observe_pair(printer, None, report, policy.ceiling, policy.ceiling,
-                             adaptive=policy, verification=capability, publish=True,
-                             axis=index, native=True, native_current=self.homing_current)
-                if not report.get("reference_accepted") or not report.get("safe_to_rollback"):
-                    raise gcmd.error("Verified reference was not accepted")
-            except Exception as error:
-                self.failed_axis = axis
-                self.last = {"axis": axis, "result": "failed", "reason": str(error),
-                             "commanded_span": report.get("commanded_span")}
-                if not report.get("safe_to_rollback"):
-                    printer.invoke_shutdown("Verified homing cleanup or position unconfirmed")
-                raise gcmd.error(str(error))
-            finally:
-                # A completed, well-accounted pair can provide a valid
-                # measurement even when its comparison rejects publication.
-                if (report.get("outcome") == "pair_observed" and report.get("safe_to_rollback")
-                        and report.get("limit_coincident") is False
-                        and "commanded_span" in report):
-                    self.latest_measured[axis] = report["commanded_span"]
-                printer._kvh_command_active = False
-                self._active = None
+            self._report_compatibility(gcmd, axis, self._compatibility(axis, kin.rails[index]))
+            report = self._run_pair(gcmd, axis, index, policy, learning=False)
             self.failed_axis = None
             self.save_eligible.add(axis)
             self.last = {"axis": axis, "result": "accepted",
@@ -141,18 +154,168 @@ class VerifiedHoming:
             self._report_travel(gcmd, axis, travel_comparison(
                 minimum, maximum, policy.learned, self.latest_measured.get(axis)))
 
+    def _run_pair(self, gcmd, axis, index, policy, *, learning):
+        from greenlet import getcurrent
+        from kvh_pair_engine import observe_pair
+
+        printer = self.printer
+        capability = object()
+        self._active = (getcurrent(), capability, index)
+        printer._kvh_command_active = True
+        self.last = {"axis": axis, "result": "learning" if learning else "running"}
+        report = {}
+        self.save_eligible.discard(axis)
+        try:
+            observe_pair(printer, None, report, policy.ceiling, policy.ceiling,
+                         adaptive=policy, verification=capability, publish=not learning,
+                         axis=index, native=True, native_current=self.homing_current,
+                         learning=learning)
+            if learning:
+                if not self._valid_pair(report) or report.get("reference_accepted"):
+                    raise gcmd.error("Learning requires a complete pair and confirmed release")
+            elif not report.get("reference_accepted") or not report.get("safe_to_rollback"):
+                raise gcmd.error("Verified reference was not accepted")
+        except Exception as error:
+            self.failed_axis = axis
+            self.last = {"axis": axis, "result": "failed", "reason": str(error),
+                         "commanded_span": report.get("commanded_span")}
+            if not report.get("safe_to_rollback"):
+                printer.invoke_shutdown("Verified homing cleanup or position unconfirmed")
+            raise gcmd.error(str(error))
+        finally:
+            if self._valid_pair(report):
+                self.latest_measured[axis] = report["commanded_span"]
+            printer._kvh_command_active = False
+            self._active = None
+        return report
+
+    @staticmethod
+    def _valid_pair(report):
+        return (report.get("outcome") == "pair_observed" and report.get("safe_to_rollback")
+                and report.get("limit_coincident") is False and bool(report.get("final_release"))
+                and "commanded_span" in report)
+
+    def _conditions(self, axis, rail):
+        from kvh_pair_engine import RELEASE_DISTANCE, RELEASE_SETTLE, RELEASE_SPEED
+
+        toolhead = self.printer.lookup_object("toolhead")
+        info = rail.get_homing_info()
+        motors = {}
+        for stepper in rail.get_endstops()[0][0].get_steppers():
+            name = stepper.get_name()
+            driver = self.printer.lookup_object("tmc2209 " + name)
+            status = driver.get_status()
+            motors[name] = {"step_distance": stepper.get_step_dist(),
+                            "direction": list(stepper.get_dir_inverted()),
+                            "sgthrs": driver.fields.get_field("sgthrs"),
+                            "run_current": (status["run_current"] if self.homing_current is None
+                                            else self.homing_current),
+                            "hold_current": status["hold_current"],
+                            "sense_resistor": driver.get_status.__self__.current_helper.sense_resistor}
+        return {"version": 1, "working_range": [*rail.get_range(), info.position_endstop],
+                "measurement": {"axis": axis, "endstop_pin": self.printer.lookup_object("configfile").get_status(
+                                    self.printer.get_reactor().monotonic())["settings"][
+                                        "stepper_" + axis]["endstop_pin"],
+                                "positive_dir": info.positive_dir, "speed": info.speed,
+                                "accel": toolhead.max_accel, "motors": motors,
+                                "release": [RELEASE_DISTANCE, RELEASE_SPEED, RELEASE_SETTLE]}}
+
+    def cmd_VERIFIED_HOMING_LEARN(self, gcmd):
+        from statistics import mean, median
+        from verified_homing import AdaptiveSpan, VerificationError
+
+        kin = self._motion_context(gcmd)
+        axis = gcmd.get("AXIS").lower()
+        if axis not in self.axis_options:
+            raise gcmd.error("AXIS must have a configured comparison tolerance")
+        if axis in self.staged:
+            raise gcmd.error("Save or reload the staged reference before learning again")
+        if self.failed_axis is not None and axis != self.failed_axis:
+            raise gcmd.error("Retry the failed axis before learning another axis")
+        index = "xy".index(axis)
+        rail = kin.rails[index]
+        policy = AdaptiveSpan(*rail.get_range(), *self.axis_options[axis])
+        self._check_policy(gcmd, index, kin, policy)
+        conditions = self._conditions(axis, rail)
+        previous = self.learning.get(axis)
+        if previous is not None and previous["conditions"] != conditions:
+            raise gcmd.error("Calibration conditions changed. Reject the samples before repeating")
+        spans = [] if previous is None else list(previous["spans"])
+        record = {"conditions": conditions, "spans": spans, "state": "measuring",
+                  "proposed_reference": None}
+        self.learning[axis] = record
+        try:
+            report = self._run_pair(gcmd, axis, index, policy, learning=True)
+        except self.printer.command_error as error:
+            record.update(state="sample_failed", reason=str(error))
+            raise
+        self.failed_axis = None
+        spans.append(report["commanded_span"])
+        record.update(minimum=min(spans), maximum=max(spans), mean=mean(spans),
+                      median=median(spans), variation=max(spans) - min(spans),
+                      state="collecting")
+        if len(spans) >= 2:
+            try:
+                proposed = policy.propose(spans)
+            except VerificationError as error:
+                record.update(state="review_failed", reason=str(error))
+            else:
+                record.update(state="proposed", proposed_reference=proposed.learned)
+        gcmd.respond_info(f"{axis.upper()} calibration: " + json.dumps(
+            {key: value for key, value in record.items() if key != "conditions"}, sort_keys=True))
+
+    def cmd_VERIFIED_HOMING_REJECT_REFERENCE(self, gcmd):
+        axis = gcmd.get("AXIS").lower()
+        if not self._idle() or axis not in self.learning or axis in self.staged:
+            raise gcmd.error("No idle and unstaged calibration samples to reject for this axis")
+        del self.learning[axis]
+        gcmd.respond_info(f"Discarded {axis.upper()} calibration samples")
+
     def cmd_VERIFIED_HOMING_STAGE_REFERENCE(self, gcmd):
         axis = gcmd.get("AXIS").lower()
-        sd = self.printer.lookup_object("virtual_sdcard", None)
-        if (self._active is not None or self.failed_axis is not None or self.printer.is_shutdown()
-                or (sd is not None and (sd.is_active() or sd.current_file is not None))):
+        if not self._idle() or self.failed_axis is not None:
             raise gcmd.error("Reference staging requires an idle host without a verification failure")
-        if axis not in self.save_eligible:
-            raise gcmd.error("Reference staging requires a successful verification of the selected axis")
-        span = self.latest_measured[axis]
-        self.printer.lookup_object("configfile").set(self.section, axis + "_reference", span)
+        toolhead = self.printer.lookup_object("toolhead")
+        kin = toolhead.get_kinematics()
+        if axis not in self.axis_options or kin.__class__.__module__ != "kinematics.corexy":
+            raise gcmd.error("Reference staging requires a configured CoreXY axis")
+        record = self.learning.get(axis)
+        rail = kin.rails["xy".index(axis)]
+        if record is not None:
+            if record["state"] != "proposed":
+                raise gcmd.error("Reference staging requires an accepted-repeatability proposal")
+            conditions = self._conditions(axis, rail)
+            if conditions != record["conditions"]:
+                raise gcmd.error("Calibration conditions changed before staging")
+            span = record["proposed_reference"]
+            conditions["repeatability"] = {
+                name: record[name] for name in
+                ("spans", "minimum", "maximum", "mean", "median", "variation")}
+            record["state"] = "staged"
+        elif axis in self.save_eligible:
+            span = self.latest_measured[axis]
+            conditions = self._conditions(axis, rail)
+        else:
+            raise gcmd.error("Reference staging requires a successful verification or calibration of the selected axis")
+        configfile = self.printer.lookup_object("configfile")
+        configfile.set(self.section, axis + "_reference", span)
+        configfile.set(self.section, axis + "_calibration", json.dumps(conditions, sort_keys=True))
+        self.staged[axis] = span
         gcmd.respond_info("Staged %s reference %.6f mm. Run SAVE_CONFIG to write and restart."
                           % (axis.upper(), span))
+
+    def _compatibility(self, axis, rail):
+        record = self.metadata.get(axis)
+        if record is None:
+            return {"state": "unknown"}
+        try:
+            current = self._conditions(axis, rail)
+        except (self.printer.command_error, LookupError, AttributeError, ImportError):
+            return {"state": "unavailable"}
+        measurement_changed = current["measurement"] != record["measurement"]
+        range_changed = current["working_range"] != record["working_range"]
+        return {"state": "changed" if measurement_changed or range_changed else "compatible",
+                "measurement_changed": measurement_changed, "working_range_changed": range_changed}
 
     @staticmethod
     def _report_travel(gcmd, axis, comparison):
@@ -194,8 +357,16 @@ class VerifiedHoming:
             supported = getattr(toolhead, "supports_native_verified_homing", lambda: False)()
             state = "verifying" if self._active is not None else "configured"
             status.update(state=state if supported else "motion_unavailable", last=self.last)
-            for axis, (span, extension, tolerance) in self.calibration.items():
-                axes[axis].update(reference=span, extension=extension, tolerance=tolerance)
+            for axis, (extension, tolerance) in self.axis_options.items():
+                record = self.learning.get(axis)
+                if record is not None:
+                    record = {**record, "spans": list(record["spans"])}
+                axes[axis].update(
+                    reference=self.calibration.get(axis, (None,))[0],
+                    extension=extension, tolerance=tolerance,
+                    calibration=record, staged_reference=self.staged.get(axis),
+                    saved_repeatability=self.metadata.get(axis, {}).get("repeatability"),
+                    calibration_compatibility=self._compatibility(axis, kin.rails["xy".index(axis)]))
         return status
 
     def cmd_VERIFIED_HOMING_STATUS(self, gcmd):
@@ -203,6 +374,14 @@ class VerifiedHoming:
         gcmd.respond_info(json.dumps(status, sort_keys=True))
         for axis, comparison in status["axes"].items():
             self._report_travel(gcmd, axis, comparison)
+            self._report_compatibility(gcmd, axis, comparison.get("calibration_compatibility", {}))
+
+    @staticmethod
+    def _report_compatibility(gcmd, axis, compatibility):
+        if compatibility.get("state") == "changed":
+            changes = [label for key, label in (("measurement_changed", "measurement settings"),
+                       ("working_range_changed", "configured working range")) if compatibility[key]]
+            gcmd.respond_info(f"{axis.upper()} calibration differs in " + " and ".join(changes))
 
 
 def load_config(config):

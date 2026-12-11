@@ -7,6 +7,7 @@ _Updated 2026-12-11_
 - Review the native VERIFIED_HOME command and prepare an owner-approved reversible normal-host Artsy cutover. Reconcile staged X237, 0.6 mm nozzle and corrected Z travel. Validate ordinary Moonraker and frontend access before motion. Keep heated start and cube printing separate.
 
 ## Context
+- Native learning now supports reference-free per-axis sampling, review, rejection and deliberate relearning. Explicit staging and native SAVE_CONFIG persist a reviewed median and separate measurement/working-range metadata.
 - The cold-start report recorded X273.625 mm against 273.425 mm (+0.200 mm) and Y240.8125 mm against 240.81875 mm (−0.00625 mm). Both passed the existing 1 mm tolerance. The references and tolerance are unchanged.
 - The standalone read-only extra registers native status and an opt-in G-code status command. Both public pins exercised disabled and enabled modes, ordinary G28 and probing in file output. Normal-host motion admission remains open.
 - Attended cold START_PRINT passed on 4f1f8c8. The saved default mesh loaded with XYZ unchanged at X91.240/Y118.500/Z0.280. The owner observed intended operation. Original Klipper recovered alone and Moonraker reconnected.
