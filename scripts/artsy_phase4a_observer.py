@@ -296,7 +296,7 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
     report["outcome"] = outcome
 
 
-def _release_pair(printer, ref, first, motors, kin, distances):
+def _release_pair(printer, ref, leg, motors, kin, distances):
     """Use one private reference and keep motor counters continuous."""
     from verified_homing import xy_displacement
 
@@ -309,18 +309,19 @@ def _release_pair(printer, ref, first, motors, kin, distances):
         if not all(enables.lookup_enable(name).is_motor_enabled() for name in motors):
             raise printer.command_error("XY enable state changed during combined observation")
         provenance = {name: motor.get_counter_provenance() for name, motor in motors.items()}
-        if provenance != first["counter_provenance_after"]:
+        if provenance != leg["counter_provenance_after"]:
             raise printer.command_error("Counter provenance changed during release")
         return {name: motor.get_mcu_position() for name, motor in motors.items()}
 
-    tail = first["commanded_overrun_xy"]
-    if abs(tail[0]) > 1.e-9 or not 0 <= tail[1] < RELEASE_DISTANCE:
-        raise printer.command_error("First stop overrun exceeds the inward release allowance")
+    direction = leg["direction"]
+    tail = leg["commanded_overrun_xy"]
+    if abs(tail[0]) > 1.e-9 or not 0 <= direction * tail[1] < RELEASE_DISTANCE:
+        raise printer.command_error("Stop overrun exceeds the inward release allowance")
     start = sample()
-    if start != first["halt"]:
+    if start != leg["halt"]:
         raise printer.command_error("Counter continuity lost before release")
     ref.observation_release_authorized = True
-    toolhead.release_homing_reference(ref, -RELEASE_DISTANCE, RELEASE_DISTANCE,
+    toolhead.release_homing_reference(ref, -direction * RELEASE_DISTANCE, RELEASE_DISTANCE,
                                       speed=RELEASE_SPEED)
     toolhead.wait_moves()
     toolhead.dwell(RELEASE_SETTLE)
@@ -328,9 +329,9 @@ def _release_pair(printer, ref, first, motors, kin, distances):
     end = sample()
     delta = xy_displacement(kin, distances, start, end)
     quantization = max(distances.values())
-    if (abs(delta[0]) > 1.e-9 or not 0 < -delta[1] <= RELEASE_DISTANCE + 1.e-9
-            or RELEASE_DISTANCE + delta[1] > quantization + 1.e-9
-            or first["commanded_overrun_xy"][1] + delta[1] >= 0):
+    if (abs(delta[0]) > 1.e-9 or not 0 < -direction * delta[1] <= RELEASE_DISTANCE + 1.e-9
+            or RELEASE_DISTANCE + direction * delta[1] > quantization + 1.e-9
+            or direction * (tail[1] + delta[1]) >= 0):
         raise printer.command_error("Commanded release outside the reviewed inward movement")
     return {"start": start, "end": end, "commanded_xy": delta,
             "speed": RELEASE_SPEED, "settle_seconds": RELEASE_SETTLE}
@@ -418,11 +419,14 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
                 or any(abs(sum(segment[i] for segment in segments) - span[i]) > 1.e-8
                        for i in range(2))):
             raise printer.command_error("Combined commanded displacement is inconsistent")
-        report.update(outcome="pair_observed", stage="complete",
-                      trigger_to_trigger_xy=span, commanded_span=-span[1],
+        report.update(trigger_to_trigger_xy=span, commanded_span=-span[1],
                       span_error=-span[1] - report["expected_span"])
         if adaptive is not None:
             report["limit_coincident"] = second.get("limit_coincident") is not False
+        if not report.get("limit_coincident"):
+            report["stage"] = "final_release"
+            report["final_release"] = _release_pair(printer, ref, second, motors, kin, distances)
+        report.update(outcome="pair_observed", stage="complete")
         # A completed observation is not acceptance, even if the span matches.
         completed = True
     finally:

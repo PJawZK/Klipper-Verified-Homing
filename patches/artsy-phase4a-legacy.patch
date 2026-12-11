@@ -87,7 +87,7 @@
 -        if ref is None or ref.in_move or ref.closing:
 +        if (ref is None or ref.in_move or ref.closing
 +                or (ref.observation_only and (not ref.observation_pair
-+                    or not ref.observation_release_authorized or ref.seek_count != 1))):
++                    or not ref.observation_release_authorized or ref.seek_count not in (1, 2)))):
              raise self.printer.command_error("Private homing reference is busy or unknown")
          if not ref.seek_direction or ref.released or distance * ref.seek_direction >= 0.:
              raise self.printer.command_error("Release must oppose the completed seek")

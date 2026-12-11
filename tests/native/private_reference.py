@@ -610,6 +610,8 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             assert report["calculated_opposite_allowance"] == 246.
             assert report["commanded_span"] == 247.
             assert report["commanded_halt_span"] <= policy.ceiling
+            assert report["final_release"]["start"] == report["legs"][1]["halt"]
+            assert report["final_release"]["commanded_xy"] == [0., 5.]
             suspect = make_observation(.05, 0.)
             assert suspect["outcome"] == "suspect_trigger" and len(suspect["legs"]) == 1
             near = suspect["legs"][0]
@@ -617,9 +619,11 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             assert near["limit_guard"] >= .25
             near_opposite = make_observation(10., .05)
             assert near_opposite["outcome"] == "pair_observed" and near_opposite["limit_coincident"]
+            assert "final_release" not in near_opposite
             missed = make_observation(10., 0., miss_second=True)
             assert missed["outcome"] == "no_trigger" and missed["stage"] == "second"
             assert missed["commanded_halt_span"] == policy.ceiling
+            assert "final_release" not in missed
             endstop, _ = toolhead.get_kinematics().rails[1].get_endstops()[0]
             home_wait = endstop.home_wait
 
@@ -661,6 +665,8 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
         assert first["commanded_halt_xy"] == [0., 119.25], first
         assert second["commanded_halt_xy"] == [0., -233.5], second
         assert pair["release"]["commanded_xy"] == [0., -5.]
+        assert pair["final_release"]["start"] == second["halt"]
+        assert pair["final_release"]["commanded_xy"] == [0., 5.]
         assert abs(pair["commanded_span"] - 238.5) < 1.e-9, pair
         assert abs(pair["span_error"]) < 1.e-9
         assert all(leg["current_before"] == leg["current_after"] for leg in pair["legs"])

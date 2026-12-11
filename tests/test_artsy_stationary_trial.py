@@ -602,13 +602,22 @@ class StatusGatesTest(unittest.TestCase):
 
     def test_idle_rollback_failure_reports_which_fields_failed(self):
         self.status["idle_timeout"]["state"] = "Printing"
+        self.status["print_stats"]["state"] = "printing"
         with (patch.object(trial, "rpc", return_value={"status": self.status}),
               patch("builtins.print") as report,
               self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed")):
             trial.snapshot(trial.ORIG_SOCK, fresh_rollback=True)
         report.assert_any_call(
-            "Stationary gate:", "Printer idle state is not confirmed (print_stats='standby', "
+            "Stationary gate:", "Printer idle state is not confirmed (print_stats='printing', "
             "idle_timeout='Printing', virtual_sd_active=False)", flush=True)
+
+    def test_fresh_rollback_waits_for_idle_timer_with_no_active_print(self):
+        boot = json.loads(json.dumps(self.status))
+        boot["idle_timeout"]["state"] = "Printing"
+        with (patch.object(trial, "rpc", side_effect=[{"status": boot}, {"status": self.status}]),
+              patch.object(trial.time, "sleep") as pause):
+            trial.settled_snapshot(trial.ORIG_SOCK, fresh_rollback=True)
+        pause.assert_called_once_with(0.5)
 
     def test_primary_baseline_is_original_development_only(self):
         self.status["mcu"]["last_stats"]["bytes_invalid"] = 25

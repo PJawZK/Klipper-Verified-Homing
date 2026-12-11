@@ -47,7 +47,7 @@ BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 # Exact patched files from patches/artsy-phase4a-legacy.patch.
 PHASE4A_CORE = {
-    "klippy/toolhead.py": "73ffeee4df025738124f1039e7e4b14ecbe60fc18d8af47a475346122df7a4fb",
+    "klippy/toolhead.py": "877230c6a4c5fce2c7bb74c062b3e526c5d219cf3a73faee8ee04aec0ac751e0",
     "klippy/extras/homing.py": "c8abad61c1bd0f8f1968108a94c9e189c1b9ddb4b21ef820ca814d339cb2526f",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
     "klippy/extras/tmc.py": "7e0b3a9dff6d395accf7ebb95f64cc2ab03e7240e2f35c247d2e8c1d87e1d419",
@@ -420,8 +420,11 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
     print_state = field("print_stats", "state")
     idle_state = field("idle_timeout", "state")
     sd_active = field("virtual_sdcard", "is_active")
-    if (known(print_state, {"standby", "complete", "cancelled", "error"}) == "UNAVAILABLE"
-            or known(idle_state, {"Ready", "Idle"}) == "UNAVAILABLE" or sd_active is not False):
+    idle_print_state = known(print_state, {"standby", "complete", "cancelled", "error"}) != "UNAVAILABLE"
+    rollback_idle_pending = (fresh_rollback and api == ORIG_SOCK and not candidate
+                             and idle_print_state and sd_active is False and idle_state == "Printing")
+    if (not idle_print_state or sd_active is not False
+            or (known(idle_state, {"Ready", "Idle"}) == "UNAVAILABLE" and not rollback_idle_pending)):
         issues.append(f"Printer idle state is not confirmed (print_stats={print_state!r}, "
                       f"idle_timeout={idle_state!r}, virtual_sd_active={sd_active!r})")
     if candidate:
@@ -465,6 +468,8 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
         raise TrialError("Stationary status checks failed")
     if hbb_pending:
         raise TelemetryPending("Fresh host HBB states still match the initialization default")
+    if rollback_idle_pending:
+        raise TelemetryPending("Fresh original: standby print state and inactive SD, waiting for idle_timeout")
     if pending:
         raise TelemetryPending("MCU statistics still pending: " + ", ".join(pending))
     return result
@@ -1130,7 +1135,7 @@ def development_session(api, pid, motion_deadline):
             print(f"Active span {adaptive_policy.span:g} mm + extension {adaptive_policy.extension:g} mm "
                   f"= {adaptive_policy.ceiling:g} mm maximum first seek.")
             print("The opposite allowance subtracts net inward displacement and rounds down to a motor step.")
-            print("Do not touch the toolhead during movement.")
+            print("A valid Y- trigger is followed by a 5 mm inward release. Do not touch the toolhead during movement.")
             if read_session_input("1 Execute adaptive observation / anything else cancels: ",
                                   api, pid, motion_deadline).strip() != "1":
                 continue
@@ -1157,7 +1162,7 @@ def development_session(api, pid, motion_deadline):
                   f"at {RELEASE_SPEED:g} mm/s; settle {RELEASE_SETTLE:g} s; then Y-.")
             print("Confirm intended contacts, clear initial pose and both swept paths at fixed X/Z.")
             print("The first trigger may be false. Confirm containment of missed triggers in BOTH legs.")
-            print("Do not touch or reposition the toolhead during the combined sequence.")
+            print("A confirmed Y- trigger is followed by a 5 mm inward release. Do not touch or reposition the toolhead during the combined sequence.")
             try:
                 second_budget = float(read_session_input(
                     f"Select opposite-leg ceiling in mm (up to {PAIR_BUDGET:g}; blank cancels): ",

@@ -8,6 +8,8 @@ _Updated 2026-12-10_
 
 ## Context
 
+- Five attended adaptive observations returned commanded spans of 240.8000–240.8250 mm. The owner observed normal operation. Primary, CB1, EBB36 and HBB sampled zero invalid bytes, and HBB's nine cumulative retransmitted bytes were unchanged in the sample window. The previous rollback report specifically showed print standby and inactive virtual SD with the original host idle timer still in Printing. The follow-up confirmed original Klippy ready alone.
+
 - At the owner's request, adaptive Y uses the active span and the entered extension directly, without preset extension, tolerance or leg-distance caps. Independent and original paired menu actions retain their prior fixture bounds. The adaptive endpoint guard and observation-only behavior remain.
 
 - The first attended adaptive run accepted a 5 mm extension and 1 mm tolerance and previewed 243.5 mm. The first seek triggered at 119.10 mm, 0.15 mm before its 119.25 mm fixture limit, and the 0.25 mm guard ended the observation without release or reversal. Cleanup was confirmed. Later read-only recovery confirmed original Klippy ready alone and Moonraker connected. No calibration was learned.
