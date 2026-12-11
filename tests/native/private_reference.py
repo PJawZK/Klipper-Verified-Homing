@@ -4,7 +4,7 @@ import logging
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(1, str(Path(__file__).resolve().parents[2]))
 from offline.verified_homing import Capture, Release, VerificationError, verify_axis
@@ -165,7 +165,7 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
         return
     if scenario in ("artsy-bidirectional-session", "artsy-adaptive-session",
                     "artsy-accept-auto", "artsy-accept-double", "artsy-reject-double",
-                    "artsy-accept-callback-failure"):
+                    "artsy-accept-callback-failure", "artsy-accept-live-admission"):
         check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -579,8 +579,35 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             toolhead.set_position(origin, homing_axes=(0,))
             policy = observer.adaptive_policy(printer, 12.5, 1., learned=240.)
             commit_failure = scenario == "artsy-accept-callback-failure"
-            double = scenario in ("artsy-accept-double", "artsy-reject-double")
-            observer.install_fixture_y_verification(printer, policy, double_check=double)
+            double = scenario in ("artsy-accept-double", "artsy-reject-double", "artsy-accept-live-admission")
+            live = scenario == "artsy-accept-live-admission"
+            if live:
+                webhooks = printer.lookup_object("webhooks")
+                with patch.object(webhooks, "register_endpoint") as register:
+                    observer.install(printer, development=True, acceptance_key="reviewed-key")
+                endpoints = {call.args[0]: call.args[1] for call in register.call_args_list}
+                endpoint = endpoints[observer.ENDPOINT_VERIFY_Y]
+                stack.enter_context(patch.object(observer, "_is_live_host", return_value=True))
+
+                def live_begin(*args, **kwargs):
+                    # Only admission sees a live MCU. Steps use native file output.
+                    with patch.object(toolhead.mcu, "is_fileoutput", return_value=False):
+                        return native_begin(*args, **kwargs)
+
+                stack.enter_context(patch.object(toolhead, "begin_homing_reference", side_effect=live_begin))
+                request = Mock()
+                params = dict(key="wrong", profile=observer.adaptive_profile(printer, policy),
+                              extension=12.5, tolerance=1., learned=240., count=2)
+                for accessor in ("get_str", "get_dict", "get_float", "get_int"):
+                    getattr(request, accessor).side_effect = params.__getitem__
+                expect_error(printer, "unavailable", lambda: endpoint(request))
+                params["key"] = "reviewed-key"
+                # File output does not advance the real MCU idle timer.
+                idle = printer.lookup_object("idle_timeout")
+                stack.enter_context(patch.object(idle, "get_status",
+                                                 side_effect=[{"state": "Printing"}, {"state": "Ready"}]))
+            else:
+                observer.install_fixture_y_verification(printer, policy, double_check=double)
             native_drip = toolhead.drip_move
             calls = []
             published = []
@@ -612,6 +639,9 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             with patch.object(toolhead, "drip_move", side_effect=trigger):
                 if scenario == "artsy-reject-double":
                     expect_error(printer, "does not match", lambda: gcode.run_script_from_command("KVH_VERIFY_Y"))
+                elif live:
+                    endpoint(request)
+                    assert request.send.call_args.args[0]["reference_accepted"]
                 elif commit_failure:
                     expect_error(printer, "publication failure",
                                  lambda: gcode.run_script_from_command("KVH_VERIFY_Y"))
@@ -630,11 +660,19 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 assert published == [3.5], published
                 position = toolhead.get_position()
                 assert position[1] == 3.5
-                gcode.run_script_from_command("G1 Y4.5 F600")
-                toolhead.wait_moves()
-                assert toolhead.get_position()[1] == 4.5
+                if live:
+                    expect_error(printer, "blocks ordinary commands",
+                                 lambda: gcode.run_script_from_command("G1 Y4.5 F600"))
+                    expect_error(printer, "unavailable", lambda: endpoint(request))
+                    expect_error(printer, "blocks motion", lambda: toolhead.move(position, 10.))
+                else:
+                    gcode.run_script_from_command("G1 Y4.5 F600")
+                    toolhead.wait_moves()
+                    assert toolhead.get_position()[1] == 4.5
             if not printer.is_shutdown():
                 gcode.run_script_from_command("M112")
+            if live:
+                del printer._artsy_y_observation
             finish(printer, gcode)
             return
         if scenario == "artsy-adaptive-session":

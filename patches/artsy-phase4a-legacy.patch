@@ -1,39 +1,41 @@
 --- a/klippy/toolhead.py
 +++ b/klippy/toolhead.py
-@@ -218,6 +218,10 @@
+@@ -218,6 +218,11 @@
          self.seek_direction = 0
          self.seek_count = 0
          self.released = False
++        self.verification_pair = False
 +        self.observation_only = False
 +        self.observation_direction = None
 +        self.observation_pair = False
 +        self.observation_release_authorized = False
- 
+
      def check_position(self, pos):
          axis = self.axis
-@@ -496,18 +500,38 @@
+@@ -496,18 +501,49 @@
          raise self.printer.command_error("Private homing reference blocks motion")
- 
+
      def check_homing_command(self, command):
 -        if command in ("M112", "STATUS", "M115") or self.printer.is_shutdown():
 +        if command in ("M112", "STATUS", "M115"):
-             return
++            return
 +        if getattr(self.printer, "_artsy_y_observation", None) is not None:
 +            raise self.printer.command_error("Artsy observation blocks ordinary commands")
 +        if self.printer.is_shutdown():
-+            return
+             return
          if (self._homing_reference_rejected
                  and command in ("STATUS", "RESTART", "FIRMWARE_RESTART")):
              return
          self.check_homing_reference()
- 
+
 -    def begin_homing_reference(self, axis, limits):
 -        self.check_homing_reference()
 -        # This experimental interface is restricted to MCU file output.
 -        if (not self.mcu.is_fileoutput() or self.printer.is_shutdown()
 -                or self.printer.get_start_args().get("apiserver")
 +    def begin_homing_reference(self, axis, limits, *, observation=None,
-+                               observation_direction=None, observation_pair=False):
++                               observation_direction=None, observation_pair=False,
++                               verification=None):
 +        live_observation = (
 +            observation is not None and axis == 1
 +            and not self.mcu.is_fileoutput()
@@ -46,20 +48,31 @@
 +                    or observation_direction not in (-1, 1)
 +                    or (observation_pair and observation_direction != 1)):
 +                raise self.printer.command_error("Unsupported Artsy observation mode")
-+        rearm_observation = (live_observation and self._homing_reference is None
-+                             and getattr(self.printer, "_artsy_dev_session", False))
-+        if not rearm_observation:
-+            self.check_homing_reference()
 +        isolated_fixture = (self.mcu.is_fileoutput()
 +                            and not self.printer.get_start_args().get("apiserver"))
-+        if (not (isolated_fixture or live_observation) or self.printer.is_shutdown()
++        live_verification = (not self.mcu.is_fileoutput()
++                             and getattr(self.printer, "_artsy_dev_session", False)
++                             and getattr(self.printer, "_artsy_y_observation", None) is not None)
++        verification_pair = (
++            verification is not None and axis == 1 and (isolated_fixture or live_verification)
++            and verification is getattr(self.printer, "_artsy_y_verification", None)
++            and observation is None and not observation_pair
++            and observation_direction is None)
++        if verification is not None and not verification_pair:
++            raise self.printer.command_error("Y verification requires the authorized candidate")
++        rearm_observation = (live_observation and self._homing_reference is None
++                             and getattr(self.printer, "_artsy_dev_session", False))
++        if not (rearm_observation or (verification_pair and self._homing_reference is None)):
++            self.check_homing_reference()
++        if (not (isolated_fixture or live_observation or verification_pair) or self.printer.is_shutdown()
                  or self.kin.__class__.__module__ != "kinematics.corexy"
                  or axis not in (0, 1)):
              raise self.printer.command_error("Unsupported private homing reference")
-@@ -519,6 +543,11 @@
+@@ -519,6 +555,12 @@
                  or not lo <= self.commanded_pos[axis] <= hi or not lo < hi):
              raise self.printer.command_error("Invalid private homing limits")
          ref = HomingReference(self, axis, (lo, hi))
++        ref.verification_pair = verification_pair
 +        ref.observation_only = live_observation
 +        if live_observation:
 +            ref.observation_direction = (1 if observation_direction is None
@@ -68,19 +81,26 @@
          self._homing_reference = ref
          try:
              self.wait_moves()
-@@ -533,7 +562,7 @@
+@@ -533,7 +575,8 @@
          if (ref is None or ref is not self._homing_reference
                  or ref.closing or ref.in_move):
              raise self.printer.command_error("Private homing reference is busy or unknown")
 -        if position is not None and ref.seek_count != 2:
-+        if position is not None and (ref.observation_only or ref.seek_count != 2):
++        if position is not None and (ref.observation_only or ref.seek_count != 2
++                                     or (ref.verification_pair and not ref.released)):
              raise self.printer.command_error("Private homing requires two completed seeks")
          ref.closing = True
          previous = ref.published
-@@ -568,9 +597,11 @@
+@@ -566,11 +609,17 @@
+             finally:
+                 self.printer.invoke_shutdown("Unable to close private homing reference")
              raise
++        if position is not None and ref.verification_pair:
++            # Keep ordinary movement fenced on the attended inspection host.
++            self._homing_reference_rejected = (
++                getattr(self.printer, "_artsy_y_observation", None) is not None)
          self._homing_reference = None
- 
+
 -    def release_homing_reference(self, ref, distance, budget):
 +    def release_homing_reference(self, ref, distance, budget, *, speed=None):
          self.check_homing_reference(ref)
@@ -91,7 +111,7 @@
              raise self.printer.command_error("Private homing reference is busy or unknown")
          if not ref.seek_direction or ref.released or distance * ref.seek_direction >= 0.:
              raise self.printer.command_error("Release must oppose the completed seek")
-@@ -578,8 +609,9 @@
+@@ -578,8 +627,9 @@
              raise self.printer.command_error("Release outside private homing budget")
          pos = self.get_position(homing_ref=ref)
          pos[ref.axis] += distance
@@ -99,7 +119,7 @@
 +        self.move(pos, ref.speed if speed is None else speed, homing_ref=ref)
          ref.released = True
 +        ref.observation_release_authorized = False
- 
+
      def get_homing_report_position(self, print_time):
          if (self._homing_reference is not None or self._homing_reference_rejected
 --- a/klippy/extras/homing.py
@@ -150,13 +170,14 @@
              template = self.release_template
 --- a/klippy/extras/tmc.py
 +++ b/klippy/extras/tmc.py
-@@ -387,7 +387,9 @@
+@@ -387,7 +387,10 @@
              cb = (lambda ev: self._do_enable(print_time))
          else:
              cb = (lambda ev: self._do_disable(print_time))
 -        self.printer.get_reactor().register_callback(cb)
 +        completion = self.printer.get_reactor().register_callback(cb)
-+        if getattr(self.printer, "_artsy_y_observation", None) is not None:
++        if (getattr(self.printer, "_artsy_y_observation", None) is not None
++                or getattr(self.printer, "_artsy_y_verification", None) is not None):
 +            self._artsy_enable_completion = completion
      def _handle_connect(self):
          # Check if using step on both edges optimization

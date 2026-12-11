@@ -172,6 +172,22 @@ class AdaptiveSupervisorTest(unittest.TestCase):
             self.assertEqual(trial.adaptive_checks("candidate", 42, self.profile, policy, 2, 40, deadline),
                              (None, "run-to-run mismatch"))
 
+    def test_live_acceptance_receipt_requires_published_status_readback(self):
+        accepted = {"reference_accepted": True, "safe_to_rollback": True,
+                    "y_untrusted": False, "accepted_y": 3.5}
+        result = dict(accepted, runs=[accepted])
+        status = {"status": {"toolhead": {"position": [0., 3.5, 0., 0.], "homed_axes": ""}}}
+        with patch.object(trial, "rpc_once", return_value=result), patch.object(trial, "rpc", return_value=status):
+            with self.assertRaisesRegex(trial.TrialError, "does not confirm"):
+                trial.live_y_acceptance("candidate", self.profile, self.policy, 1, "key", timeout=40)
+            receipt = trial.STATE / "motion-pending"
+            self.assertTrue(receipt.exists())
+            receipt.unlink()
+            status["status"]["toolhead"]["homed_axes"] = "y"
+            self.assertEqual(trial.live_y_acceptance("candidate", self.profile, self.policy, 1,
+                                                     "key", timeout=40), 3.5)
+            self.assertFalse(receipt.exists())
+
     def test_limit_coincident_result_is_reported_but_not_eligible_to_learn(self):
         self.reply["limit_coincident"] = True
         with patch.object(trial, "rpc_once", return_value=self.reply):

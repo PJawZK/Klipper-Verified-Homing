@@ -22,3 +22,5 @@
 - Auto uses two complete runs without a saved reference and one with a compatible reference. Always double-check uses two. Both runs must pass and agree within tolerance. An automatic repeat from the inward release does not provide a second distinct-start learning sample.
 
 - Preserve the native configured positive Y endstop as the machine anchor. Compute the accepted held coordinate from the final run's signed trigger span and negative-trigger-to-release counter displacement. Keep the saved span as comparison evidence and retain the configured working range. Qualify publication in the isolated native fixture before enabling a live command.
+
+- Use an explicit per-session opt-in and one supervised menu selection for live Y publication. Read back the candidate's homed axes and held coordinate before clearing the motion receipt. Preserve the movement fence during stationary inspection and restore original Klipper on session exit.

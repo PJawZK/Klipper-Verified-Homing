@@ -84,10 +84,16 @@ The next paired observer also commands a final 5 mm inward movement toward Y+ af
 
 ### Isolated Y coordinate acceptance
 
-The experimental `KVH_VERIFY_Y` command is registered only by the native fixture. The separate `artsy-y-acceptance-fixture.patch` applies after the existing Artsy legacy observation patch in CI. The acceptance capability requires MCU file output with no API server. The deployed observer supervisor and candidate patch do not expose this command.
+The experimental `KVH_VERIFY_Y` command is registered only by the native fixture. The native fixture exercises the same commit path with MCU file output and no API server. The live candidate has a separate supervisor-only endpoint described below.
 
 The positive contact retains the configured native Y+ endstop coordinate. Subtract the final run's commanded trigger-to-trigger span to locate the Y− trigger in that frame. Then add the signed counter displacement from the Y− trigger to the held position after the inward release, including the stopping overrun. The saved span only supplies the comparison tolerance check. No rail limits are redefined, and the final candidate coordinate must fit the configured working range.
 
 The fixture uses one complete run in Auto with a saved reference. Double-check holds Y untrusted between the two runs, checks counter provenance and continuity across the repeat, and commits only after both runs agree and the final release and cleanup succeed. A reference mismatch leaves Y untrusted. A publication callback failure clears Y trust and shuts down. Native tests exercise both successful modes, second-run rejection and publication failure. They generate ordinary G-code motion in file output after a successful commit. Endpoint timing and UART acknowledgements are fixture inputs.
 
-The next hardware gate requires review of a separately enabled live command and owner confirmation that the calculated released position matches Artsy's physical Y reference. The first subsequent physical move would require its own explicit selection and a clear travel envelope.
+### Attended Y publication and stationary inspection
+
+Review the pinned revision before opting into an attended development session with `KVH_ARTSY_ACCEPT_Y=1`. The usual observation session omits option 14. The opt-in starts the same fenced candidate and gives the supervisor a per-session admission key. Configure adaptive Y with the compatible saved reference and select option 14 explicitly. Auto performs one bidirectional run. Always double-check performs two runs and starts the second only after the native idle state settles. The approved search allowance remains the configured span plus the chosen extension.
+
+The supervisor requires confirmed cleanup and reads back the candidate's published coordinate and homed axes. On success it displays the held Y coordinate for stationary comparison against the physical reference. The candidate still blocks ordinary G-code and direct motion, and the menu offers only session exit and rollback. Emergency stop remains available. A lost or contradictory motion receipt retains the existing rollback fence.
+
+The first live gate is observing both endpoints and the inward release, comparing the published position against Artsy's physical reference, and confirming rollback. With past spans near 240.8 mm and a 5 mm release, the expected held Y is around 2.7 mm in the configured Y+ frame. The actual result includes the captured signed stopping overrun. A follow-up physical move remains separately authorized. Native tests simulate live admission and the idle-state transition with file-output steps and fixture UART replies.

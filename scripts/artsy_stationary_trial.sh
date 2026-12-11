@@ -83,15 +83,20 @@ case "$action" in
     if $phase4a; then
       mode=submit-phase4a
       if $development; then mode=submit-session; fi
-      python3 -I - "$worker" "$2" "$3" "$4" >"$work/worker.py" <<'PYTHON'
+      python3 -I - "$worker" "$2" "$3" "$4" "${KVH_ARTSY_ACCEPT_Y:-0}" >"$work/worker.py" <<'PYTHON'
 import base64
 from pathlib import Path
 import sys
-worker, *files = map(Path, sys.argv[1:])
+worker, *files = map(Path, sys.argv[1:-1])
+acceptance = sys.argv[-1]
+assert acceptance in {"0", "1"}
 payload = {name: base64.b64encode(path.read_bytes()).decode("ascii")
            for name, path in zip(("observer.py", "verified_homing.py", "legacy.patch"), files)}
 source = worker.read_text()
 assert source.count("PHASE4A_PAYLOAD = None") == 1
+if acceptance == "1":
+    assert source.count("LIVE_Y_ACCEPTANCE = False") == 1
+    source = source.replace("LIVE_Y_ACCEPTANCE = False", "LIVE_Y_ACCEPTANCE = True", 1)
 print(source.replace("PHASE4A_PAYLOAD = None", "PHASE4A_PAYLOAD = " + repr(payload), 1))
 PYTHON
       worker="$work/worker.py"

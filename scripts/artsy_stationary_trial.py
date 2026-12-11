@@ -47,14 +47,15 @@ BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 # Exact patched files from patches/artsy-phase4a-legacy.patch.
 PHASE4A_CORE = {
-    "klippy/toolhead.py": "877230c6a4c5fce2c7bb74c062b3e526c5d219cf3a73faee8ee04aec0ac751e0",
+    "klippy/toolhead.py": "7cc84a5ec5fc68449a208db3d890aad5aab8b99b045346b2628ab7ef652434dc",
     "klippy/extras/homing.py": "c8abad61c1bd0f8f1968108a94c9e189c1b9ddb4b21ef820ca814d339cb2526f",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
-    "klippy/extras/tmc.py": "7e0b3a9dff6d395accf7ebb95f64cc2ab03e7240e2f35c247d2e8c1d87e1d419",
+    "klippy/extras/tmc.py": "3de5c441884be07bd0bbdf4f381e310844aaf9768f76266426a57444ccf7481f",
     "klippy/extras/tmc_uart.py": "c7d10d1fae27712a66c96110fad9da200ada44db2b0590b9c26b2234964534f1",
 }
 # Populated by the independently reviewed owner launcher, never by stationary mode.
 PHASE4A_PAYLOAD = None
+LIVE_Y_ACCEPTANCE = False
 # Accepted Phase 3B.2 export manifest. Fingerprints only.
 INPUTS = {
     'addons/shaketune/__init__.py':
@@ -1090,7 +1091,38 @@ def check_session_candidate(api, pid):
             "Development candidate is no longer ready")
 
 
-def development_session(api, pid, motion_deadline):
+def live_y_acceptance(api, profile, policy, count, key, *, timeout):
+    from observer import ENDPOINT_VERIFY_Y
+    result = protected_motion_rpc(api, ENDPOINT_VERIFY_Y, {
+        "profile": profile, "extension": policy.extension, "tolerance": policy.tolerance,
+        "learned": policy.learned, "count": count, "key": key,
+    }, timeout=timeout)
+    print("Live Y coordinate acceptance:", json.dumps(result, sort_keys=True), flush=True)
+    require(result.get("safe_to_rollback") is True, "Y acceptance cleanup unconfirmed")
+    runs = result.get("runs")
+    require(isinstance(runs, list) and 0 < len(runs) <= count, "Y acceptance run results missing")
+    if result.get("reference_accepted") is not True:
+        require(result.get("reference_accepted") is False
+                and all(run.get("reference_accepted") is False for run in runs),
+                "Y acceptance failure outcome unconfirmed")
+        (STATE / "motion-pending").unlink()
+        raise TrialError("Y reference was rejected")
+    require(len(runs) == count and
+            all(run.get("reference_accepted") is (i == count - 1)
+                and run.get("y_untrusted") is (i != count - 1)
+                and run.get("safe_to_rollback") is True for i, run in enumerate(runs)),
+            "Y acceptance run results unconfirmed")
+    position = result.get("accepted_y")
+    require(type(position) in (float, int) and policy.low <= position <= policy.high
+            and position == runs[-1].get("accepted_y"), "Y acceptance position unconfirmed")
+    status = rpc(api, "objects/query", {"objects": {"toolhead": ["homed_axes", "position"]}})["status"]["toolhead"]
+    require(status["homed_axes"] == "y" and math.isclose(status["position"][1], position, abs_tol=1.e-9),
+            "Candidate status does not confirm the published Y position")
+    (STATE / "motion-pending").unlink()
+    return position
+
+
+def development_session(api, pid, motion_deadline, *, acceptance_key=""):
     from observer import (BUDGET, CURRENT, SPEED, THRESHOLD, PAIR_BUDGET,
                           RELEASE_DISTANCE, RELEASE_SPEED, RELEASE_SETTLE)
 
@@ -1110,6 +1142,8 @@ def development_session(api, pid, motion_deadline):
         print("9 Configure adaptive Y  10 Observe adaptive Y")
         print("11 Review latest pair for learning  12 Review and save learned span")
         print("13 Select adaptive mode (current: " + ("Always double-check" if double_check else "Auto") + ")")
+        if acceptance_key:
+            print("14 Verify and publish Y for stationary inspection")
         try:
             choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
         except EOFError:
@@ -1135,7 +1169,8 @@ def development_session(api, pid, motion_deadline):
         if choice == "4":
             print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
             continue
-        if choice not in {"1", "3", "5", "7", "8", "9", "10", "11", "12", "13"}:
+        if (choice not in {"1", "3", "5", "7", "8", "9", "10", "11", "12", "13"}
+                and (choice != "14" or not acceptance_key)):
             print("Select a menu number.")
             continue
         check_session_candidate(api, pid)
@@ -1264,6 +1299,32 @@ def development_session(api, pid, motion_deadline):
             adaptive_policy = proposed
             print(f"Saved learned comparison span {proposed.learned:.6f} mm.", flush=True)
             learning_samples.clear()
+        elif choice == "14":
+            if adaptive_policy is None or adaptive_policy.learned is None:
+                print("Configure adaptive Y with an approved saved reference first.")
+                continue
+            count = 2 if double_check else 1
+            speed = adaptive_profile["mechanical_profile"]["speed"]
+            timeout = 5 + count * (40 + 2 * adaptive_policy.ceiling / speed)
+            print(f"Y acceptance requests {count} bidirectional run(s), with a "
+                  f"{adaptive_policy.ceiling:g} mm first-seek ceiling per run.")
+            print("Confirm both intended contacts, fixed X/Z clearance, missed-trigger containment "
+                  "and power-cutoff access. Keep clear throughout all seeks and releases.")
+            if read_session_input("1 Start Y acceptance / anything else cancels: ",
+                                  api, pid, motion_deadline).strip() != "1":
+                continue
+            check_session_candidate(api, pid)
+            settled_snapshot(api, True, after_adaptive_run=True)
+            require(time.monotonic() + timeout < motion_deadline,
+                    "Y acceptance exceeds remaining session time")
+            position = live_y_acceptance(api, adaptive_profile, adaptive_policy,
+                                         count, acceptance_key, timeout=timeout)
+            print(f"Published Y = {position:.6f} mm. Inspect position without touching the toolhead.",
+                  flush=True)
+            while read_session_input("6 End session and restore original Klipper: ",
+                                     api, pid, motion_deadline).strip() != "6":
+                pass
+            return
         elif choice == "8":
             if not negative_observed:
                 print("Combined observation is blocked until an independent Y- trigger is observed.")
@@ -1341,6 +1402,9 @@ def switch(phase4a=False, development=False):
     began = time.monotonic()
     candidate_runtime = "21min" if development else "55s"
     session_env = ["--setenv=KVH_ARTSY_SESSION=1"] if development else []
+    acceptance_key = os.urandom(24).hex() if development and LIVE_Y_ACCEPTANCE else ""
+    if acceptance_key:
+        session_env.append(f"--setenv=KVH_ARTSY_ACCEPTANCE_KEY={acceptance_key}")
     command("/usr/bin/systemd-run", "--quiet", f"--unit={CANDIDATE}",
             "--property=Type=exec", "--property=Restart=no",
             f"--property=RuntimeMaxSec={candidate_runtime}", *session_env,
@@ -1357,7 +1421,10 @@ def switch(phase4a=False, development=False):
         require(klippy_processes() == {pid} and FENCE.exists() and stopped(ORIGINAL),
                 "Physical observation process isolation changed")
         if development:
-            development_session(candidate_socket, pid, motion_deadline)
+            if acceptance_key:
+                development_session(candidate_socket, pid, motion_deadline, acceptance_key=acceptance_key)
+            else:
+                development_session(candidate_socket, pid, motion_deadline)
             (STATE / "session-complete").touch()
         else:
             endpoint_observation(candidate_socket)

@@ -4,11 +4,11 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Review isolated Y coordinate acceptance. Separately authorize the live admission path and physical anchor check before testing coordinate publication on Artsy.
+- Review the opt-in live publication trial, then authorize an attended run and compare the reported held coordinate against Artsy’s physical reference. No subsequent move is admitted in this trial.
 
 ## Context
 
-- The attended retry passed Always double-check with two 240.8000 mm commanded spans and Auto with two independent 240.8125 mm spans. Cleanup, inward releases and original-host rollback were confirmed. The new acceptance command remains file-output-only.
+- The attended retry passed Always double-check with two 240.8000 mm commanded spans and Auto with two independent 240.8125 mm spans. Cleanup, inward releases and original-host rollback were confirmed. The dedicated G-code command remains file-output-only. The attended supervisor may opt into a separate one-shot publication endpoint.
 - Auto passed the attended check. The first double-check run completed, then the supervisor stopped before run two while the idle timer was still in Printing. Original Klippy and Moonraker recovered. The fix requires Ready or Idle before run two within the existing telemetry window.
 
 - The attended reference-learning session completed four adaptive pairs, including each final 5 mm inward release. Commanded spans were 240.8125–240.8250 mm. Two operator-confirmed samples produced a 240.818750 mm comparison reference. A fresh run was consistent and rollback confirmed original Klippy ready alone and Moonraker connected.

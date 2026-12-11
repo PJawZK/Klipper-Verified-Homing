@@ -1,5 +1,6 @@
 """Artsy directional observations, loaded only by the trial or development session."""
 
+import hmac
 import json
 import logging
 import math
@@ -23,6 +24,7 @@ ENDPOINT = "kvh/observe_artsy_y"
 ENDPOINT_NEGATIVE = "kvh/observe_artsy_y_negative"
 ENDPOINT_PAIR = "kvh/observe_artsy_y_pair"
 ENDPOINT_ADAPTIVE = "kvh/observe_artsy_y_adaptive"
+ENDPOINT_VERIFY_Y = "kvh/verify_artsy_y"
 ENDPOINT_ADAPTIVE_CONFIG = "kvh/artsy_adaptive_config"
 LIMIT_GUARD = 0.25
 
@@ -175,7 +177,8 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
     kwargs = {} if adaptive is None else {"adaptive": adaptive}
     toolhead, kin, rail, endstop, name, motors, drivers = observation_context(
         printer, direction, budget, paired=not own_reference,
-        fixture=getattr(ref, "verification_pair", False), **kwargs)
+        fixture=getattr(ref, "verification_pair", False)
+        and printer.lookup_object("toolhead").mcu.is_fileoutput(), **kwargs)
     speed = SPEED if adaptive is None else rail.get_homing_info().speed
     if adaptive is not None:
         report["speed"] = speed
@@ -350,9 +353,10 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
 
     report["safe_to_rollback"] = True
     kwargs = {} if adaptive is None else {"adaptive": adaptive}
+    fixture = verification is not None and printer.lookup_object("toolhead").mcu.is_fileoutput()
     toolhead, kin, rail, _, _, motors, _ = observation_context(
-        printer, 1, first_budget, paired=True, fixture=verification is not None, **kwargs)
-    observation_context(printer, -1, second_budget, paired=True, fixture=verification is not None, **kwargs)
+        printer, 1, first_budget, paired=True, fixture=fixture, **kwargs)
+    observation_context(printer, -1, second_budget, paired=True, fixture=fixture, **kwargs)
     distances = {name: motor.get_step_dist() for name, motor in motors.items()}
     lo, hi = rail.get_range()
     report.update(expected_span=hi - lo, legs=[], reference_accepted=False,
@@ -441,6 +445,7 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
             report["stage"] = "final_release"
             report["final_release"] = _release_pair(printer, ref, second, motors, kin, distances)
         report.update(outcome="pair_observed", stage="complete")
+        completed = True
         if verification is not None:
             verdict = adaptive.assess(-span[1], complete=True, cleanup_confirmed=True,
                                       limit_coincident=report["limit_coincident"])
@@ -456,9 +461,10 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
                 if abs(from_trigger[0]) > 1.e-9 or from_trigger[1] <= 0:
                     raise printer.command_error("Invalid final release accounting")
                 position = rail.get_homing_info().position_endstop + span[1] + from_trigger[1]
+                if not lo <= position <= hi:
+                    raise printer.command_error("Released position outside the configured Y range")
                 toolhead.finish_homing_reference(ref, position)
                 report.update(reference_accepted=True, accepted_y=position)
-        completed = True
     finally:
         if not report["reference_accepted"] and (verification is None or not ref.closing):
             toolhead.finish_homing_reference(ref)
@@ -467,8 +473,43 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
         report["safe_to_rollback"] = (
             completed and not printer.is_shutdown()
             and report["y_untrusted"] != report["reference_accepted"])
-        if completed and not report["safe_to_rollback"]:
+        if completed and not report["safe_to_rollback"] and sys.exc_info()[0] is None:
             raise printer.command_error("Combined reference closure unconfirmed")
+
+
+def verify_y(printer, policy, profile, capability, reports, *, double_check, between_runs):
+    previous = None
+    count = 2 if double_check else 1
+    for run in range(count):
+        if previous is not None:
+            between_runs()
+        report = {}
+        reports.append(report)
+        observe_pair(printer, None, report, profile["first_budget"], profile["opposite_cap"],
+                     adaptive=policy, verification=capability, previous=previous,
+                     publish=run == count - 1)
+        if report["outcome"] != "pair_observed" or not report["safe_to_rollback"]:
+            raise printer.command_error("Y verification did not complete")
+        previous = report
+    return report["accepted_y"]
+
+
+def wait_between_live_runs(printer):
+    reactor = printer.get_reactor()
+    deadline = reactor.monotonic() + 4.
+    while True:
+        now = reactor.monotonic()
+        sd = printer.lookup_object("virtual_sdcard")
+        stats = printer.lookup_object("print_stats").get_status(now)
+        if (printer.is_shutdown() or sd.is_active() or sd.current_file is not None
+                or stats["state"] not in {"standby", "complete", "cancelled", "error"}):
+            raise printer.command_error("Candidate is no longer idle between Y runs")
+        state = printer.lookup_object("idle_timeout").get_status(now)["state"]
+        if state in {"Ready", "Idle"}:
+            return
+        if state != "Printing" or now >= deadline:
+            raise printer.command_error("Klipper did not settle between Y runs")
+        reactor.pause(min(deadline, now + .25))
 
 
 def install_fixture_y_verification(printer, policy, *, double_check=False):
@@ -486,17 +527,9 @@ def install_fixture_y_verification(printer, policy, *, double_check=False):
             raise gcmd.error("Y verification unavailable")
         consumed = True
         profile = adaptive_profile(printer, policy, fixture=True)
-        previous = None
-        count = 2 if double_check else 1
-        for run in range(count):
-            report = {}
-            observe_pair(printer, None, report, profile["first_budget"], profile["opposite_cap"],
-                         adaptive=policy, verification=capability, previous=previous,
-                         publish=run == count - 1)
-            if report["outcome"] != "pair_observed" or not report["safe_to_rollback"]:
-                raise gcmd.error("Y verification did not complete")
-            previous = report
-        gcmd.respond_info(f"Verified Y position {report['accepted_y']:.6f}")
+        position = verify_y(printer, policy, profile, capability, [],
+                            double_check=double_check, between_runs=lambda: None)
+        gcmd.respond_info(f"Verified Y position {position:.6f}")
 
     printer.lookup_object("gcode").register_command("KVH_VERIFY_Y", verify)
 
@@ -575,7 +608,7 @@ def adaptive_profile(printer, policy, *, fixture=False):
     }
 
 
-def install(printer, development=False):
+def install(printer, development=False, acceptance_key=""):
     capability = printer._artsy_y_observation = object()
     printer._artsy_dev_session = development
     available = True
@@ -671,6 +704,36 @@ def install(printer, development=False):
             logging.info("Artsy adaptive observation: %s", json.dumps(report, sort_keys=True))
         web_request.send(report)
 
+    def accept_y(web_request):
+        nonlocal available, healthy
+        if (not available or printer.is_shutdown()
+                or not hmac.compare_digest(web_request.get_str("key"), acceptance_key)):
+            raise printer.command_error("Y coordinate acceptance unavailable")
+        policy = adaptive_policy(printer, web_request.get_float("extension"),
+                                 web_request.get_float("tolerance"), web_request.get_float("learned"))
+        profile = adaptive_profile(printer, policy)
+        if web_request.get_dict("profile") != profile:
+            raise printer.command_error("Active settings changed after owner preview")
+        count = web_request.get_int("count")
+        if count not in (1, 2):
+            raise printer.command_error("Invalid Y verification run count")
+        available = healthy = False
+        reports = []
+        response = {"runs": reports, "reference_accepted": False}
+        try:
+            position = verify_y(printer, policy, profile, printer._artsy_y_verification,
+                                reports, double_check=count == 2,
+                                between_runs=lambda: wait_between_live_runs(printer))
+            response.update(reference_accepted=True, accepted_y=position)
+        except Exception as error:
+            response["error"] = str(error)
+        response["safe_to_rollback"] = bool(reports and reports[-1].get("safe_to_rollback")
+                                            and not printer.is_shutdown())
+        if not response["safe_to_rollback"]:
+            printer.invoke_shutdown("Artsy Y acceptance cleanup unconfirmed")
+        logging.info("Artsy Y acceptance: %s", json.dumps(response, sort_keys=True))
+        web_request.send(response)
+
     def release(web_request):
         nonlocal available, healthy
         if not available or not healthy:
@@ -692,6 +755,9 @@ def install(printer, development=False):
         webhooks.register_endpoint(ENDPOINT_PAIR, request_pair)
         webhooks.register_endpoint(ENDPOINT_ADAPTIVE_CONFIG, adaptive_config)
         webhooks.register_endpoint(ENDPOINT_ADAPTIVE, adaptive_request)
+        if acceptance_key:
+            printer._artsy_y_verification = object()
+            webhooks.register_endpoint(ENDPOINT_VERIFY_Y, accept_y)
 
 
 def main():
@@ -705,7 +771,8 @@ def main():
             super().__init__(*args, **kwargs)
             if self.get_start_args()["start_reason"] != "startup":
                 raise RuntimeError("The Artsy observer cannot restart")
-            install(self, development=os.environ.get("KVH_ARTSY_SESSION") == "1")
+            install(self, development=os.environ.get("KVH_ARTSY_SESSION") == "1",
+                    acceptance_key=os.environ.get("KVH_ARTSY_ACCEPTANCE_KEY", ""))
 
     klippy.Printer = ObservationPrinter
     klippy.main()
