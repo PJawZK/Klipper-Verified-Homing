@@ -1547,6 +1547,7 @@ def switch(phase4a=False, development=False):
                 development_session(candidate_socket, pid, motion_deadline, acceptance_key=acceptance_key)
             else:
                 development_session(candidate_socket, pid, motion_deadline)
+            print("Motion session ended. Restoring original Klipper and collecting the report.", flush=True)
             (STATE / "session-complete").touch()
         else:
             endpoint_observation(candidate_socket)
@@ -1683,12 +1684,31 @@ def start_supervisor(payload, attempt, phase4a=False, development=False):
     if development:
         # The worker needs its own cooked terminal for menu line editing.
         # PID 1 retains ExecStopPost even if the SSH client or worker exits.
-        subprocess.run(["/usr/bin/systemd-run", "--quiet", "--pty", "--wait",
-                        f"--unit={SUPERVISOR}", "--property=Type=exec",
-                        "--property=RuntimeMaxSec=20min", "--property=TimeoutStopSec=120s",
-                        "--property=KillMode=control-group",
-                        f"--property=ExecStopPost={python} -I -B {worker} rollback-session",
-                        python, "-I", "-B", str(worker), "development-session"], check=True)
+        # Rollback owns its report file. It must not depend on the interactive relay.
+        stop_post = (f"/bin/sh -c 'exec {python} -I -B {worker} rollback-session "
+                     "</dev/null >/dev/null 2>&1'")
+        args = ["/usr/bin/systemd-run", "--quiet", "--pty", "--wait",
+                f"--unit={SUPERVISOR}", "--property=Type=exec",
+                "--property=RuntimeMaxSec=20min", "--property=TimeoutStopSec=120s",
+                "--property=KillMode=control-group", f"--property=ExecStopPost={stop_post}",
+                python, "-I", "-B", str(worker), "development-session"]
+        with subprocess.Popen(args) as relay:
+            while relay.poll() is None:
+                if (STATE / "result").is_file():
+                    # PID 1 already finished rollback and published its final outcome.
+                    try:
+                        relay.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        print("Rollback result recorded. Closing the terminal relay.", flush=True)
+                        relay.terminate()
+                        try:
+                            relay.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            relay.kill()
+                    break
+                time.sleep(0.25)
+            if relay.returncode and not (STATE / "result").is_file():
+                raise subprocess.CalledProcessError(relay.returncode, args)
         return
     command("/usr/bin/systemd-run", "--quiet", "--no-block", f"--unit={SUPERVISOR}",
             "--property=Type=exec", "--property=RuntimeMaxSec=110s",

@@ -343,16 +343,27 @@ class StationaryTrialTest(unittest.TestCase):
         with (patch.object(trial, "STATE", trial.STATE / "interactive"),
               patch.object(trial.os, "chown"), patch.object(Path, "chmod"),
               patch.object(trial.pwd, "getpwnam") as account,
-              patch.object(trial.subprocess, "run") as invoke):
+              patch.object(trial.subprocess, "Popen") as invoke):
             account.return_value.pw_gid = 1000
-            trial.start_supervisor(base64.b64encode(b"example").decode(), "test",
-                                   phase4a=True, development=True)
+            relay = invoke.return_value.__enter__.return_value
+            relay.poll.return_value = None
+            relay.returncode = 0
+
+            def finish_rollback(_delay):
+                relay.terminate.assert_not_called()
+                (trial.STATE / "result").write_text("session-complete\n")
+
+            relay.wait.side_effect = [trial.subprocess.TimeoutExpired("relay", 2), 0]
+            with patch.object(trial.time, "sleep", side_effect=finish_rollback):
+                trial.start_supervisor(base64.b64encode(b"example").decode(), "test",
+                                       phase4a=True, development=True)
+            relay.terminate.assert_called_once()
         args = invoke.call_args.args[0]
         self.assertIn("--pty", args)
         self.assertNotIn("--pipe", args)
         self.assertIn("--wait", args)
         self.assertIn("--property=RuntimeMaxSec=20min", args)
-        self.assertTrue(any("ExecStopPost=" in arg and arg.endswith(" rollback-session")
+        self.assertTrue(any("ExecStopPost=" in arg and "rollback-session </dev/null >/dev/null" in arg
                             for arg in args))
 
     def prior_abort(self):
