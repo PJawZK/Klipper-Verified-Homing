@@ -28,3 +28,5 @@
 - Use one attended menu action to verify Y, publish the reference and execute a single supervised Y+ position traverse to an operator-selected inboard target. Keep the ordinary motion fence and end the session with automatic rollback after final coordinate readback.
 
 - Rehearse normal G-code verified Y and ordinary motion, then reuse the pair observer for negative-first X in file output. Keep X observation-only and require verified Y inside Artsy's corridor. Scope TMC phase synchronization to the active checked reference when the verified command owns the G-code mutex.
+
+- Use the existing authenticated supervisor for the first live normal-command checkpoint. Dispatch verified Y and one ordinary G1 to the established Y118.5 park, with an exact one-use toolhead permit. End with rollback while live X containment awaits review.

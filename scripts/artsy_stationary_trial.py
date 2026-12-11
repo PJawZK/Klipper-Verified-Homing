@@ -47,7 +47,7 @@ BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 # Exact patched files from patches/artsy-phase4a-legacy.patch.
 PHASE4A_CORE = {
-    "klippy/toolhead.py": "66e283be03d2de5d7995ff21d186fe0ebb0c3127610bfc1078e36ce7aca62231",
+    "klippy/toolhead.py": "ac734ee9fe285db3acff13f9e82c0fb68c9e107219f3f52df4ea836e293fa9cc",
     "klippy/extras/homing.py": "c8abad61c1bd0f8f1968108a94c9e189c1b9ddb4b21ef820ca814d339cb2526f",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
     "klippy/extras/tmc.py": "a176a70a04858734bd2d573aa26d65a60104a5dd85ada9c7b438bd895236f90e",
@@ -1091,10 +1091,11 @@ def check_session_candidate(api, pid):
             "Development candidate is no longer ready")
 
 
-def live_y_acceptance(api, profile, policy, count, key, *, timeout, target=None):
+def live_y_acceptance(api, profile, policy, count, key, *, timeout, target=None, normal_gcode=False):
     from observer import ENDPOINT_VERIFY_Y
     params = {
         **({"target_y": target} if target is not None else {}),
+        **({"normal_gcode": True} if normal_gcode else {}),
         "profile": profile, "extension": policy.extension, "tolerance": policy.tolerance,
         "learned": policy.learned, "count": count, "key": key,
     }
@@ -1114,6 +1115,8 @@ def live_y_acceptance(api, profile, policy, count, key, *, timeout, target=None)
                 and run.get("y_untrusted") is (i != count - 1)
                 and run.get("safe_to_rollback") is True for i, run in enumerate(runs)),
             "Y acceptance run results unconfirmed")
+    if normal_gcode:
+        require(result.get("normal_gcode") is True, "Normal G-code execution unconfirmed")
     position = result.get("accepted_y")
     require(type(position) in (float, int) and policy.low <= position <= policy.high
             and position == runs[-1].get("accepted_y"), "Y acceptance position unconfirmed")
@@ -1152,6 +1155,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
         print("13 Select adaptive mode (current: " + ("Always double-check" if double_check else "Auto") + ")")
         if acceptance_key:
             print("14 Verify and publish Y for stationary inspection  15 Verify and traverse Y+")
+            print("16 Verify through normal G-code and park Y in the corridor")
         try:
             choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
         except EOFError:
@@ -1178,7 +1182,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
             continue
         if (choice not in {"1", "3", "5", "7", "8", "9", "10", "11", "12", "13"}
-                and (choice not in {"14", "15"} or not acceptance_key)):
+                and (choice not in {"14", "15", "16"} or not acceptance_key)):
             print("Select a menu number.")
             continue
         check_session_candidate(api, pid)
@@ -1307,7 +1311,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             adaptive_policy = proposed
             print(f"Saved learned comparison span {proposed.learned:.6f} mm.", flush=True)
             learning_samples.clear()
-        elif choice in {"14", "15"}:
+        elif choice in {"14", "15", "16"}:
             if adaptive_policy is None or adaptive_policy.learned is None:
                 print("Configure adaptive Y with an approved saved reference first.")
                 continue
@@ -1315,8 +1319,13 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             speed = adaptive_profile["mechanical_profile"]["speed"]
             timeout = 5 + count * (40 + 2 * adaptive_policy.ceiling / speed)
             target = None
-            if choice == "15":
-                from observer import TRAVERSE_SPEED
+            if choice in {"15", "16"}:
+                from observer import ARTSY_Y_PARK, TRAVERSE_SPEED
+            if choice == "16":
+                target = ARTSY_Y_PARK
+                timeout += 10 + adaptive_policy.span / min(TRAVERSE_SPEED, speed)
+                print(f"After verified Y, issue one normal G1 to Y={target:g} mm. X and Z stay fixed.")
+            elif choice == "15":
                 raw = read_session_input("Clearance to leave before the configured Y+ limit (mm): ",
                                          api, pid, motion_deadline).strip()
                 try:
@@ -1345,7 +1354,8 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
             require(time.monotonic() + timeout < motion_deadline,
                     "Y acceptance exceeds remaining session time")
             position = live_y_acceptance(api, adaptive_profile, adaptive_policy,
-                                         count, acceptance_key, timeout=timeout, target=target)
+                                         count, acceptance_key, timeout=timeout, target=target,
+                                         normal_gcode=choice == "16")
             if target is not None:
                 print(f"Completed traverse at reported Y={position:.6f} mm. Starting rollback.", flush=True)
                 return

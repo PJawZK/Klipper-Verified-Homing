@@ -4,7 +4,7 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Review the isolated normal-command Y-to-X rehearsal. Live normal-command admission and Artsy X missed-trigger containment are the remaining gates before a combined attended session.
+- Test opt-in option 16 on Artsy to confirm a normal verified Y G-code command and a single G1 park at Y118.5. Review the physical X starting pose and missed-trigger envelopes before enabling live X.
 
 ## Context
 

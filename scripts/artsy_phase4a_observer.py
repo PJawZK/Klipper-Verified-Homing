@@ -29,6 +29,7 @@ ENDPOINT_VERIFY_Y = "kvh/verify_artsy_y"
 ENDPOINT_ADAPTIVE_CONFIG = "kvh/artsy_adaptive_config"
 LIMIT_GUARD = 0.25
 ARTSY_X_Y_CORRIDOR = (59., 176.)
+ARTSY_Y_PARK = 118.5
 
 
 def prepare_current(driver, move, report):
@@ -528,7 +529,7 @@ def wait_between_live_runs(printer):
         reactor.pause(min(deadline, now + .25))
 
 
-def traverse_verified_y(printer, capability, policy, run, target):
+def traverse_verified_y(printer, capability, policy, run, target, *, via_gcode=False):
     from verified_homing import xy_displacement
 
     wait_between_live_runs(printer)
@@ -551,7 +552,7 @@ def traverse_verified_y(printer, capability, policy, run, target):
     if start != run["final_release"]["end"] or position[1] != run["accepted_y"]:
         raise printer.command_error("Verified Y traverse start differs from the accepted release")
     speed = min(TRAVERSE_SPEED, kin.rails[1].get_homing_info().speed)
-    toolhead.move_verified_y(capability, target, speed)
+    toolhead.move_verified_y(capability, target, speed, via_gcode=via_gcode)
     end = capture()
     distances = {name: motor.get_step_dist() for name, motor in motors.items()}
     xy = xy_displacement(kin, distances, start, end)
@@ -801,8 +802,26 @@ def install(printer, development=False, acceptance_key=""):
             logging.info("Artsy adaptive observation: %s", json.dumps(report, sort_keys=True))
         web_request.send(report)
 
+    # Only the authenticated supervisor endpoint can supply pending arguments.
+    pending_normal_y = None
+
+    def normal_y(gcmd):
+        nonlocal pending_normal_y
+        if pending_normal_y is None or not getattr(printer, "_kvh_trial_dispatch", False):
+            raise gcmd.error("Verified Y trial command unavailable")
+        policy, profile, count, reports, output = pending_normal_y
+        pending_normal_y = None
+        toolhead = printer.lookup_object("toolhead")
+        printer._kvh_command_active = True
+        try:
+            output["accepted_y"] = verify_y(
+                printer, policy, profile, printer._artsy_y_verification,
+                reports, double_check=count == 2, between_runs=toolhead.wait_moves)
+        finally:
+            printer._kvh_command_active = False
+
     def accept_y(web_request):
-        nonlocal available, healthy
+        nonlocal available, healthy, pending_normal_y
         if (not available or printer.is_shutdown()
                 or not hmac.compare_digest(web_request.get_str("key"), acceptance_key)):
             raise printer.command_error("Y coordinate acceptance unavailable")
@@ -815,21 +834,38 @@ def install(printer, development=False, acceptance_key=""):
         if count not in (1, 2):
             raise printer.command_error("Invalid Y verification run count")
         target = web_request.get("target_y", None, types=(int, float))
+        via_gcode = web_request.get("normal_gcode", False, types=(bool,))
+        if via_gcode and target != ARTSY_Y_PARK:
+            raise printer.command_error("Normal G-code trial requires the Artsy corridor park target")
         if target is not None and not policy.low < target < policy.high:
             raise printer.command_error("Traverse target must be inside the Y working range")
         available = healthy = False
         reports = []
         response = {"runs": reports, "reference_accepted": False}
         try:
-            position = verify_y(printer, policy, profile, printer._artsy_y_verification,
-                                reports, double_check=count == 2,
-                                between_runs=lambda: wait_between_live_runs(printer))
+            if via_gcode:
+                gcode = printer.lookup_object("gcode")
+                output = {}
+                with gcode.get_mutex():
+                    pending_normal_y = policy, profile, count, reports, output
+                    printer._kvh_trial_dispatch = True
+                    try:
+                        gcode.run_script_from_command("KVH_VERIFY_Y")
+                    finally:
+                        pending_normal_y = None
+                        printer._kvh_trial_dispatch = False
+                position = output["accepted_y"]
+                response["normal_gcode"] = True
+            else:
+                position = verify_y(printer, policy, profile, printer._artsy_y_verification,
+                                    reports, double_check=count == 2,
+                                    between_runs=lambda: wait_between_live_runs(printer))
             response.update(reference_accepted=True, accepted_y=position)
             if target is not None:
                 if target <= position:
                     raise printer.command_error("Traverse target must be ahead of the accepted position")
                 response["traverse"] = traverse_verified_y(
-                    printer, printer._artsy_y_verification, policy, reports[-1], target)
+                    printer, printer._artsy_y_verification, policy, reports[-1], target, via_gcode=via_gcode)
         except Exception as error:
             response["error"] = str(error)
         response["safe_to_rollback"] = bool(reports and reports[-1].get("safe_to_rollback")
@@ -865,6 +901,7 @@ def install(printer, development=False, acceptance_key=""):
         if acceptance_key:
             printer._artsy_y_verification = object()
             webhooks.register_endpoint(ENDPOINT_VERIFY_Y, accept_y)
+            printer.lookup_object("gcode").register_command("KVH_VERIFY_Y", normal_y)
 
 
 def main():

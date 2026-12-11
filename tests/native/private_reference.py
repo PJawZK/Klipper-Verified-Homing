@@ -166,7 +166,8 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
     if scenario in ("artsy-bidirectional-session", "artsy-adaptive-session",
                     "artsy-accept-auto", "artsy-accept-double", "artsy-reject-double",
                     "artsy-accept-callback-failure", "artsy-accept-live-admission",
-                    "artsy-accept-live-traverse", "artsy-accept-command-xy"):
+                    "artsy-accept-live-traverse", "artsy-accept-command-xy",
+                    "artsy-accept-live-normal-command"):
         check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -578,15 +579,17 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             stack.enter_context(patch.object(toolhead, "finish_homing_reference", native_finish))
             stack.enter_context(patch.object(observer, "_is_live_host", return_value=False))
             printer._artsy_y_observation = None
-            traverse = scenario == "artsy-accept-live-traverse"
+            normal_trial = scenario == "artsy-accept-live-normal-command"
+            traverse = scenario == "artsy-accept-live-traverse" or normal_trial
             xmode = scenario == "artsy-accept-command-xy"
             if not (traverse or xmode):
                 toolhead.set_position(origin, homing_axes=(0,))
             policy = observer.adaptive_policy(printer, 12.5, 1., learned=240.)
             commit_failure = scenario == "artsy-accept-callback-failure"
             double = scenario in ("artsy-accept-double", "artsy-reject-double", "artsy-accept-live-admission",
-                                  "artsy-accept-command-xy")
-            live = scenario in ("artsy-accept-live-admission", "artsy-accept-live-traverse")
+                                  "artsy-accept-command-xy", "artsy-accept-live-normal-command")
+            live = scenario in ("artsy-accept-live-admission", "artsy-accept-live-traverse",
+                                "artsy-accept-live-normal-command")
             if live:
                 webhooks = printer.lookup_object("webhooks")
                 with patch.object(webhooks, "register_endpoint") as register:
@@ -605,13 +608,20 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 params = dict(key="wrong", profile=observer.adaptive_profile(printer, policy),
                               extension=12.5, tolerance=1., learned=240., count=2 if double else 1)
                 if traverse:
-                    params["target_y"] = 233.5
+                    params["target_y"] = 118.5 if normal_trial else 233.5
+                if normal_trial:
+                    params["normal_gcode"] = True
                 for accessor in ("get_str", "get_dict", "get_float", "get_int"):
                     getattr(request, accessor).side_effect = params.get
                 request.get.side_effect = lambda name, default, **kwargs: params.get(name, default)
                 expect_error(printer, "unavailable", lambda: endpoint(request))
                 params["key"] = "reviewed-key"
-                if traverse:
+                if normal_trial:
+                    assert actual_mutex.test()
+                    stack.enter_context(patch.object(gcode, "is_fileinput", False))
+                    expect_error(printer, "blocks ordinary commands",
+                                 lambda: gcode.run_script_from_command("KVH_VERIFY_Y"))
+                if traverse and not normal_trial:
                     params["target_y"] = policy.high
                     expect_error(printer, "inside the Y working range", lambda: endpoint(request))
                     params["target_y"] = 233.5
@@ -684,10 +694,13 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 assert axes == ("y" if traverse or xmode else "xy")
                 assert published == [3.5], published
                 position = toolhead.get_position()
-                assert position[1] == (233.5 if traverse else 3.5)
+                expected_y = 118.5 if normal_trial else 233.5 if traverse else 3.5
+                assert position[1] == expected_y
                 if traverse:
                     report = request.send.call_args.args[0]["traverse"]
-                    assert report["commanded_xy"] == [0., 230.]
+                    assert report["commanded_xy"] == [0., expected_y - 3.5]
+                    if normal_trial:
+                        assert request.send.call_args.args[0]["normal_gcode"] is True
                     assert report["speed"] == 20.
                     expect_error(printer, "unavailable",
                                  lambda: toolhead.move_verified_y(printer._artsy_y_verification, 234., 20.))

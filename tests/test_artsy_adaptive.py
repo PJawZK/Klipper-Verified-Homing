@@ -207,6 +207,25 @@ class AdaptiveSupervisorTest(unittest.TestCase):
             self.assertEqual(motion.call_args.args[2]["target_y"], 233.5)
             self.assertFalse(receipt.exists())
 
+    def test_normal_trial_requires_attested_gcode_dispatch(self):
+        accepted = {"reference_accepted": True, "safe_to_rollback": True,
+                    "y_untrusted": False, "accepted_y": 3.5}
+        result = dict(accepted, runs=[accepted], traverse={"start_y": 3.5, "target_y": 118.5})
+        status = {"status": {"toolhead": {"position": [0., 118.5, 0., 0.], "homed_axes": "y"}}}
+        with patch.object(trial, "rpc_once", return_value=result) as motion, \
+                patch.object(trial, "rpc", return_value=status):
+            with self.assertRaisesRegex(trial.TrialError, "Normal G-code execution unconfirmed"):
+                trial.live_y_acceptance("candidate", self.profile, self.policy, 1, "key",
+                                        timeout=60, target=118.5, normal_gcode=True)
+            receipt = trial.STATE / "motion-pending"
+            self.assertTrue(receipt.exists())
+            receipt.unlink()
+            result["normal_gcode"] = True
+            self.assertEqual(trial.live_y_acceptance("candidate", self.profile, self.policy, 1, "key",
+                                                     timeout=60, target=118.5, normal_gcode=True), 118.5)
+            self.assertIs(motion.call_args.args[2]["normal_gcode"], True)
+            self.assertFalse(receipt.exists())
+
     def test_limit_coincident_result_is_reported_but_not_eligible_to_learn(self):
         self.reply["limit_coincident"] = True
         with patch.object(trial, "rpc_once", return_value=self.reply):
