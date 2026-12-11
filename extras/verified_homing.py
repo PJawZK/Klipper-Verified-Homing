@@ -4,6 +4,18 @@
 import json
 
 
+def travel_comparison(minimum, maximum, learned, measured):
+    span = maximum - minimum
+    result = {"minimum": minimum, "maximum": maximum, "working_span": span,
+              "learned_reference_span": learned, "latest_measured_span": measured}
+    for source, value in (("learned", learned), ("measured", measured)):
+        delta = None if value is None else value - span
+        result[source + "_minus_configured"] = delta
+        result[source + "_minus_configured_percent"] = (
+            None if delta is None or span <= 0. else delta / span * 100.)
+    return result
+
+
 class VerifiedHoming:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -12,6 +24,9 @@ class VerifiedHoming:
         self._active = None
         self.last = None
         self.failed_axis = None
+        self.latest_measured = {}
+        self.save_eligible = set()
+        self.section = config.get_name()
         self.homing_current = config.getfloat("homing_current", None, above=0.)
         for axis in "xy":
             span = config.getfloat(axis + "_reference", None, above=0.)
@@ -27,6 +42,9 @@ class VerifiedHoming:
             if self.motion_configured:
                 gcode.register_command("VERIFIED_HOME", self.cmd_VERIFIED_HOME,
                                        desc="Verify selected CoreXY axes in explicit order")
+                gcode.register_command(
+                    "VERIFIED_HOMING_STAGE_REFERENCE", self.cmd_VERIFIED_HOMING_STAGE_REFERENCE,
+                    desc="Stage a verified span for native SAVE_CONFIG")
 
     def admits_reference(self, capability, axis):
         from greenlet import getcurrent
@@ -90,6 +108,7 @@ class VerifiedHoming:
             printer._kvh_command_active = True
             self.last = {"axis": axis, "result": "running"}
             report = {}
+            self.save_eligible.discard(axis)
             try:
                 observe_pair(printer, None, report, policy.ceiling, policy.ceiling,
                              adaptive=policy, verification=capability, publish=True,
@@ -104,13 +123,51 @@ class VerifiedHoming:
                     printer.invoke_shutdown("Verified homing cleanup or position unconfirmed")
                 raise gcmd.error(str(error))
             finally:
+                # A completed, well-accounted pair can provide a valid
+                # measurement even when its comparison rejects publication.
+                if (report.get("outcome") == "pair_observed" and report.get("safe_to_rollback")
+                        and report.get("limit_coincident") is False
+                        and "commanded_span" in report):
+                    self.latest_measured[axis] = report["commanded_span"]
                 printer._kvh_command_active = False
                 self._active = None
             self.failed_axis = None
+            self.save_eligible.add(axis)
             self.last = {"axis": axis, "result": "accepted",
                          "commanded_span": report["commanded_span"],
                          "position": report["accepted_" + axis]}
             gcmd.respond_info("Verified %s at %.6f mm" % (axis.upper(), self.last["position"]))
+            minimum, maximum = kin.rails[index].get_range()
+            self._report_travel(gcmd, axis, travel_comparison(
+                minimum, maximum, policy.learned, self.latest_measured.get(axis)))
+
+    def cmd_VERIFIED_HOMING_STAGE_REFERENCE(self, gcmd):
+        axis = gcmd.get("AXIS").lower()
+        sd = self.printer.lookup_object("virtual_sdcard", None)
+        if (self._active is not None or self.failed_axis is not None or self.printer.is_shutdown()
+                or (sd is not None and (sd.is_active() or sd.current_file is not None))):
+            raise gcmd.error("Reference staging requires an idle host without a verification failure")
+        if axis not in self.save_eligible:
+            raise gcmd.error("Reference staging requires a successful verification of the selected axis")
+        span = self.latest_measured[axis]
+        self.printer.lookup_object("configfile").set(self.section, axis + "_reference", span)
+        gcmd.respond_info("Staged %s reference %.6f mm. Run SAVE_CONFIG to write and restart."
+                          % (axis.upper(), span))
+
+    @staticmethod
+    def _report_travel(gcmd, axis, comparison):
+        differences = []
+        for source in ("learned", "measured"):
+            delta = comparison[source + "_minus_configured"]
+            if delta:
+                percent = comparison[source + "_minus_configured_percent"]
+                change = f"{source} {delta:+.6g} mm"
+                if percent is not None:
+                    change += f" ({percent:+.4g}%)"
+                differences.append(change)
+        if differences:
+            gcmd.respond_info(f"{axis.upper()} travel vs configured "
+                              f"{comparison['working_span']:g} mm: " + ", ".join(differences))
 
     def get_status(self, eventtime):
         if not self.enabled:
@@ -126,9 +183,8 @@ class VerifiedHoming:
             minimum, maximum = rail.get_range()
             home = rail.get_homing_info()
             axes[axis] = {
-                "minimum": minimum,
-                "maximum": maximum,
-                "working_span": maximum - minimum,
+                **travel_comparison(minimum, maximum, self.calibration.get(axis, (None,))[0],
+                                    self.latest_measured.get(axis)),
                 "direction": "positive" if home.positive_dir else "negative",
                 "endstop": home.position_endstop,
                 "homing_speed": home.speed,
@@ -145,6 +201,8 @@ class VerifiedHoming:
     def cmd_VERIFIED_HOMING_STATUS(self, gcmd):
         status = self.get_status(self.printer.get_reactor().monotonic())
         gcmd.respond_info(json.dumps(status, sort_keys=True))
+        for axis, comparison in status["axes"].items():
+            self._report_travel(gcmd, axis, comparison)
 
 
 def load_config(config):

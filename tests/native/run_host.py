@@ -24,12 +24,17 @@ def check_native_kvh(printer, enabled):
     assert ("VERIFIED_HOMING_STATUS" in gcode.gcode_handlers) is enabled
     assert "VERIFIED_HOME" not in gcode.gcode_handlers
     if enabled:
-        assert status["axes"] == {
+        expected = {
             "x": {"minimum": -34., "maximum": 249.5, "working_span": 283.5,
                   "direction": "negative", "endstop": -34., "homing_speed": 75.},
             "y": {"minimum": 0., "maximum": 238.5, "working_span": 238.5,
                   "direction": "positive", "endstop": 238.5, "homing_speed": 75.},
         }
+        for axis, geometry in expected.items():
+            current = status["axes"][axis]
+            assert {key: current[key] for key in geometry} == geometry
+            assert current["learned_reference_span"] is None
+            assert current["latest_measured_span"] is None
         start = toolhead.get_position()
         output = []
         gcode.register_output_handler(output.append)
@@ -80,6 +85,8 @@ def check_native_verified_command(printer):
                          lambda: gcode.run_script_from_command("VERIFIED_HOME AXES=Y CLEARANCE=1"))
         assert toolhead.get_position() == start
         assert not extra.admits_reference(object(), 1)
+        expect_error(printer, "successful verification", lambda: gcode.run_script_from_command(
+            "VERIFIED_HOMING_STAGE_REFERENCE AXIS=X"))
         native_drip = toolhead.drip_move
         captured = []
         reject = False
@@ -99,7 +106,7 @@ def check_native_verified_command(printer):
             assert "xy"[axis] not in toolhead.get_status(now())["homed_axes"]
             direction = 1 if target[axis] > toolhead.get_position(homing_ref=ref)[axis] else -1
             span = extra.calibration["xy"[axis]][0]
-            distance = span - 5. - (4. if reject else 0.) if ref.released else 90.
+            distance = span - 5. + (-4. if reject else 0.25) if ref.released else 90.
             recorded = toolhead.get_position(homing_ref=ref)
             recorded[axis] += direction * distance
             captured.append(("xy"[axis], direction))
@@ -114,7 +121,17 @@ def check_native_verified_command(printer):
                 expected.extend([(axis, direction), (axis, -direction)])
             assert captured == expected
             assert toolhead.get_status(now())["homed_axes"] == "xy"
-            assert extra.get_status(now())["last"]["result"] == "accepted"
+            status = extra.get_status(now())
+            assert status["last"]["result"] == "accepted"
+            assert status["axes"]["x"]["latest_measured_span"] == 288.25
+            assert status["axes"]["x"]["learned_reference_span"] == 288.
+            assert status["axes"]["y"]["latest_measured_span"] == 241.25
+            assert status["axes"]["x"]["measured_minus_configured"] == 4.75
+            output = []
+            gcode.register_output_handler(output.append)
+            gcode.run_script_from_command("VERIFIED_HOMING_STATUS")
+            assert any("X travel vs configured 283.5 mm: learned +4.5 mm" in line for line in output)
+            assert any("measured +4.75 mm" in line for line in output)
             assert toolhead._homing_reference is None
             assert current() == original_current
             gcode.run_script_from_command("G1 X100 Y100 F600")
@@ -126,7 +143,10 @@ def check_native_verified_command(printer):
             expect_error(printer, "does not match", lambda: gcode.run_script_from_command(
                 "VERIFIED_HOME AXES=Y CLEARANCE=1"))
             assert toolhead.get_status(now())["homed_axes"] == "xz"
-            assert extra.get_status(now())["last"]["result"] == "failed"
+            status = extra.get_status(now())
+            assert status["last"]["result"] == "failed"
+            assert status["axes"]["x"]["latest_measured_span"] == 288.25
+            assert status["axes"]["y"]["latest_measured_span"] == 237.
             assert not printer.is_shutdown()
             expect_error(printer, "blocks motion", lambda: gcode.run_script_from_command("G1 Y100"))
             expect_error(printer, "Retry the failed axis", lambda: gcode.run_script_from_command(
@@ -136,6 +156,19 @@ def check_native_verified_command(printer):
             gcode.run_script_from_command("VERIFIED_HOME AXES=Y CLEARANCE=1")
             assert toolhead.get_status(now())["homed_axes"] == "xyz"
             gcode.run_script_from_command("G1 X100 Y100 F600")
+        configfile = printer.lookup_object("configfile")
+        assert not configfile.get_status(now())["save_config_pending"]
+        gcode.run_script_from_command("VERIFIED_HOMING_STAGE_REFERENCE AXIS=X")
+        pending = configfile.get_status(now())["save_config_pending_items"]
+        assert pending["verified_homing"] == {"x_reference": "288.25"}
+        assert extra.get_status(now())["axes"]["x"]["learned_reference_span"] == 288.
+        with patch.object(gcode, "request_restart") as restart:
+            gcode.run_script_from_command("SAVE_CONFIG")
+        restart.assert_called_once_with("restart")
+        parsed = configfile.read_main_config()
+        cfg = parsed.getsection("verified_homing")
+        assert cfg.getfloat("x_reference") == 288.25 and cfg.getfloat("y_reference") == 241.
+        assert parsed.getsection("stepper_x").getfloat("position_max") == 249.5
         gcode.run_script_from_command("M112")
         assert printer.is_shutdown()
         logging.info("KVH_NATIVE_PASS")
