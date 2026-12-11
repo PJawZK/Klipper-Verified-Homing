@@ -696,7 +696,11 @@ def install_fixture_y_verification(printer, policy, *, double_check=False, exper
             if toolhead.get_position()[1] != ARTSY_Y_PARK:
                 raise gcmd.error("Y corridor park could not be confirmed")
             run_x(-1)
-        gcmd.respond_info("Verified XY complete")
+        status = toolhead.get_status(printer.get_reactor().monotonic())
+        if not {"x", "y"} <= set(status["homed_axes"]):
+            raise gcmd.error("Verified XY did not retain both homed axes")
+        x, y = status["position"][:2]
+        gcmd.respond_info(f"Verified XY complete. X={x:.6f} Y={y:.6f}")
 
     printer._kvh_command_active = False
     gcode = printer.lookup_object("gcode")

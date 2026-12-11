@@ -170,7 +170,8 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
                     "artsy-accept-live-normal-command", "artsy-accept-live-first-x",
                     "artsy-accept-live-first-x-miss", "artsy-accept-live-x-pair",
                     "artsy-accept-live-x-pair-miss", "artsy-accept-live-x-pair-first-miss", "artsy-accept-live-x-pair-adaptive", "artsy-verify-xy-clear",
-                    "artsy-verify-xy-corridor", "artsy-verify-xy-short-span"):
+                    "artsy-verify-xy-corridor", "artsy-verify-xy-short-span",
+                    "artsy-verify-xy-print-handoff"):
         check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
@@ -585,7 +586,10 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
             printer._artsy_y_observation = None
             y_policy = observer.adaptive_policy(printer, 12.5, 1., learned=240.)
             short = scenario.endswith("short-span")
-            x_policy = observer.adaptive_policy(printer, 13., 1., learned=273.425 if short else 280., axis=0)
+            handoff = scenario.endswith("print-handoff")
+            x_policy = observer.adaptive_policy(
+                printer, 18. if handoff else 13., 1.,
+                learned=273.425 if short or handoff else 280., axis=0)
             observer.install_fixture_y_verification(printer, y_policy, x_policy=x_policy)
             corridor = scenario.endswith("corridor")
             native_drip = toolhead.drip_move
@@ -603,7 +607,10 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 if axis == 1 and corridor:
                     assert pos[0] > -14.
                 target = list(target)
-                target[axis] -= direction * (11. if axis == 1 and direction < 0 else 10.)
+                shortfall = 11. if axis == 1 and direction < 0 else 10.
+                if handoff and axis == 0 and direction > 0:
+                    shortfall = 16.575
+                target[axis] -= direction * shortfall
                 return native_drip(target, *args, **kwargs)
 
             with patch.object(toolhead, "drip_move", side_effect=trigger):
@@ -623,6 +630,18 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
                 gcode.run_script_from_command("G1 X100 Y100 F600")
                 toolhead.wait_moves()
                 assert toolhead.get_position()[:2] == [100., 100.]
+                if handoff:
+                    expect_error(printer, "Must home axis first",
+                                 lambda: gcode.run_script_from_command("G1 Z10 F240"))
+                    gcode.run_script_from_command("G28 Z")
+                    assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "xyz"
+                    gcode.run_script_from_command("G1 Z10 F240")
+                    output = []
+                    gcode.register_output_handler(output.append)
+                    gcode.run_script_from_command("PROBE")
+                    assert any("probe at" in line.lower() or "probe: at" in line.lower()
+                               for line in output), output
+                    assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "xyz"
             gcode.run_script_from_command("M112")
             finish(printer, gcode)
             return

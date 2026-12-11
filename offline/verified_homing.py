@@ -261,7 +261,9 @@ def released_position(policy, anchor, anchor_direction, final_direction, span, i
         contact = anchor - anchor_direction * conservative
         low, high = sorted((anchor, contact))
         if conservative <= 0. or not low <= policy.low < policy.high <= high:
-            raise VerificationError("Configured working range exceeds the verified contacts")
+            raise VerificationError(
+                f"Configured working range [{policy.low:g}, {policy.high:g}] exceeds the verified contacts "
+                f"[{low:g}, {high:g}] after comparison tolerance")
     terminal = anchor if final_direction == anchor_direction else anchor + final_direction * span
     position = terminal + inward_delta
     if not policy.low <= position <= policy.high:
