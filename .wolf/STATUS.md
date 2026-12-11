@@ -4,11 +4,11 @@ _Updated 2026-12-11_
 
 ## 🚀 Next quest
 
-- Review the attended native Z handoff in draft PR #15. Confirm the inboard sweep at the current Z, the 15 mm lift and probe clearance, and the native missed-trigger exposure before approving a live Z trial.
+- Review Artsy’s existing print-start sequence against the accepted XYZ handoff and candidate X237 working limit before a supervised print-start validation.
 
 ## Context
 - The owner witnessed successful option 20 XY motion on 7113f2b. The report logged commanded spans of Y241.000 and X273.4125 mm, accepted readback X234.425/Y118.5 with both axes homed, restored XY current, and clean original-host/Moonraker rollback.
-- The Z follow-up retains the XY fence and offers a separately selected inboard park and native BDsensor Z-only override. File-output success and failure exercise the handoff with Klipper's generic probe. Physical BDsensor behavior and print-start integration remain open.
+- The owner confirmed the full attended cycle on debe950, including the inward park, 15 mm lift and native BDsensor Z approach. The candidate read back X91.240/Y118.500/Z0.280 with xyz homed and unchanged XY counters during Z. Original Klipper recovered alone and Moonraker reconnected.
 - The first X237 candidate stopped during configuration loading. Exact archived-config parsing showed that the include wrapper lost the main-file autosave BDsensor Z offset. The corrected candidate changes X maximum after normal parsing and preserves calibration.
 - The owner confirmed Artsy X−34 and candidate-only X237. Option 20 loads the inactive overlay and witnessed proposal, requires a fresh X comparison and reads back both homed axes before rollback. The witnessed run ended at XY.
 - Built and tested the offline X reference importer using the private witnessed Artsy report. It reproduced 273.425 mm and produces a candidate-only X limit overlay. Native print-handoff CI loads that overlay. A live candidate limit and a fresh comparison remain pending.
