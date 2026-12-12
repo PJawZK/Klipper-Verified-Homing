@@ -1,7 +1,7 @@
 """Offline verified homing model. This module has no Klipper command entry point."""
 
 from dataclasses import dataclass
-from math import isfinite
+from math import isfinite, ulp
 
 
 class VerificationError(Exception):
@@ -194,7 +194,7 @@ class AdaptiveSpan:
         if not isfinite(self.ceiling) or self.tolerance < 0:
             raise VerificationError("Invalid search ceiling or tolerance")
         if self.learned is not None and (
-                not isfinite(self.learned) or not 0 < self.learned <= self.ceiling):
+                not isfinite(self.learned) or not 0 < self.learned <= self.ceiling + ulp(self.ceiling)):
             raise VerificationError("Learned span outside authorized envelope")
 
     @property
@@ -251,15 +251,27 @@ class AdaptiveSpan:
 
         if len(samples) < 2:
             raise VerificationError("Review at least two observations")
-        if any(not isfinite(span) or not 0 < span <= self.ceiling for span in samples):
+        if any(not isfinite(span) or not 0 < span <= self.ceiling + ulp(self.ceiling) for span in samples):
             raise VerificationError("Observation outside the active search envelope")
         if max(samples) - min(samples) > self.tolerance + 1.e-9:
             raise VerificationError("Observed spread exceeds the configured comparison tolerance")
         return self.learn(median(samples), complete=True, cleanup_confirmed=True, inspected=True)
 
 
+def _fits_travel(required, available, step):
+    # An owner-rounded endpoint may denote the same motor target. Reject
+    # ambiguous half steps and any extra commandable step. Never round a move.
+    noise = ulp(required) + ulp(available)
+    if required <= available + noise:
+        return True
+    if not step or required - available + noise >= step / 2:
+        return False
+    target = round(available / step) * step
+    return max(abs(required - target), abs(available - target)) + noise < step / 2
+
+
 def released_position(policy, anchor, anchor_direction, final_direction, span, inward_delta,
-                      *, require_working_fit=False):
+                      *, require_working_fit=False, step_distance=0.):
     """Locate a held coordinate in the native endstop frame."""
     if (anchor_direction not in (-1, 1) or final_direction not in (-1, 1)
             or not all(isfinite(v) for v in (anchor, span, inward_delta))
@@ -268,13 +280,15 @@ def released_position(policy, anchor, anchor_direction, final_direction, span, i
     if require_working_fit:
         if policy.learned is None:
             raise VerificationError("A learned span is required for working-range acceptance")
-        conservative = min(span, policy.learned) - policy.tolerance
-        contact = anchor - anchor_direction * conservative
-        low, high = sorted((anchor, contact))
-        if conservative <= 0. or not low <= policy.low < policy.high <= high:
-            raise VerificationError(
-                f"Configured working range [{policy.low:g}, {policy.high:g}] exceeds the verified contacts "
-                f"[{low:g}, {high:g}] after comparison tolerance")
+        if not isfinite(step_distance) or step_distance < 0:
+            raise VerificationError("Invalid motor step distance")
+        if anchor != (policy.high if anchor_direction > 0 else policy.low):
+            raise VerificationError("Configured anchor does not match the homing endpoint")
+        for source, available in (("learned", policy.learned), ("measured", span)):
+            if not _fits_travel(policy.span, available, step_distance):
+                raise VerificationError(
+                    f"Configured working range [{policy.low:g}, {policy.high:g}] exceeds the verified contacts "
+                    f"({source} span {available:g} mm)")
     terminal = anchor if final_direction == anchor_direction else anchor + final_direction * span
     position = terminal + inward_delta
     if not policy.low <= position <= policy.high:

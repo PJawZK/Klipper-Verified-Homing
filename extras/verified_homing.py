@@ -111,6 +111,8 @@ class VerifiedHoming:
                 for driver in context[-1].values()):
             raise gcmd.error("Verified homing current exceeds an XY motor's runtime current")
 
+        return min(motor.get_step_dist() for motor in context[-2].values())
+
     def cmd_VERIFIED_HOME(self, gcmd):
         printer = self.printer
         kin = self._motion_context(gcmd)
@@ -133,9 +135,10 @@ class VerifiedHoming:
                 span, extension, tolerance = self.calibration[axis]
                 policy = AdaptiveSpan(*rail.get_range(), extension, tolerance, span)
                 direction = 1 if info.positive_dir else -1
+                step = self._check_policy(gcmd, index, kin, policy)
                 released_position(policy, info.position_endstop, direction, -direction, span,
-                                  direction * RELEASE_DISTANCE, require_working_fit=True)
-                self._check_policy(gcmd, index, kin, policy)
+                                  direction * RELEASE_DISTANCE, require_working_fit=True,
+                                  step_distance=step)
                 plans.append((axis, index, policy))
         except (VerificationError, printer.command_error) as error:
             self.last = {"axis": axis, "result": "rejected", "reason": str(error)}

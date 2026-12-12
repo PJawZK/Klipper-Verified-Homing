@@ -533,7 +533,8 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
                 info = rail.get_homing_info()
                 position = released_position(
                     adaptive, info.position_endstop, 1 if info.positive_dir else -1,
-                    second["direction"], measured, from_trigger[axis], require_working_fit=native or axis == 0)
+                    second["direction"], measured, from_trigger[axis], require_working_fit=native or axis == 0,
+                    step_distance=min(distances.values()) if native else 0.)
                 toolhead.finish_homing_reference(ref, position)
                 report.update(reference_accepted=True, **{f"accepted_{'xy'[axis]}": position})
     finally:
