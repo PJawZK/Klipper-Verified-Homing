@@ -50,3 +50,15 @@
              self._artsy_enable_completion = completion
      def _handle_connect(self):
          # Check if using step on both edges optimization
+--- a/klippy/extras/tmc_uart.py
++++ b/klippy/extras/tmc_uart.py
+@@ -272,7 +272,8 @@
+     def _await_observer_homing_bus(self, deadline):
+-        if getattr(self.printer, "_artsy_y_observation", None) is None:
++        if (getattr(self.printer, "_artsy_y_observation", None) is None
++                and getattr(self.printer, "_kvh_command_active", False) is not True):
+             self._check_homing_bus()
+             return
+         reactor = self.printer.get_reactor()
+         while True:
+             if getattr(self.mcu_uart, "homing_unconfirmed", False):

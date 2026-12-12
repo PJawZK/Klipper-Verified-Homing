@@ -6,12 +6,14 @@ mode=${1:-install}
 worker_rev=${2:?Supply the reviewed installer commit}
 worker_hash=${3:?Supply the reviewed worker SHA256}
 target=${KVH_SSH_TARGET:?Set the Artsy SSH destination}
-[[ $mode =~ ^(install|rollback|collect)$ && $worker_rev =~ ^[0-9a-f]{40}$ &&
+[[ $mode =~ ^(install|update|rollback|collect|collect-update)$ && $worker_rev =~ ^[0-9a-f]{40}$ &&
    $worker_hash =~ ^[0-9a-f]{64}$ && $target =~ ^[[:alnum:]_][[:alnum:]_.@-]*$ ]]
 desktop=$(xdg-user-dir DESKTOP 2>/dev/null || true)
 desktop=${desktop:-"$HOME/Desktop"}
 test -d "$desktop"
 report="$desktop/Artsy-Native-Installation.txt"
+if [[ $mode == update || $mode == collect-update ]]; then report="$desktop/Artsy-Native-Update.txt"; fi
+if [[ $mode == collect-update ]]; then mode=collect; fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
@@ -33,14 +35,14 @@ else
     printf '%s  artsy_native_install.py\n' "$worker_hash" | sha256sum -c
     curl -fsSLo artsy_stationary_trial.py "$upstream/$worker_rev/scripts/artsy_stationary_trial.py"
     curl -fsSLo artsy-phase4a-legacy.patch "$reviewed/patches/artsy-phase4a-legacy.patch"
-    curl -fsSLo native-verified-homing-legacy.patch "$reviewed/patches/native-verified-homing-legacy.patch"
+    curl -fsSLo native-verified-homing-legacy.patch "$upstream/$worker_rev/patches/native-verified-homing-legacy.patch"
     curl -fsSLo extra.py "$reviewed/extras/verified_homing.py"
     curl -fsSLo kvh_pair_engine.py "$reviewed/scripts/artsy_phase4a_observer.py"
     curl -fsSLo verified_homing.py "$reviewed/offline/verified_homing.py"
     sha256sum -c <<'HASHES'
 261737b72acfe4398c82012e9501d77addb1ceb095ef7a7bac28fc0b812ec469  artsy_stationary_trial.py
 171fba6a0e8e36065ab19e46006545c25087246815a5227081c2d0cbe9205fea  artsy-phase4a-legacy.patch
-a70c05f7319fd3f3a61c564d07f6fe7d63960c059b59f0430ebc03854bf2339a  native-verified-homing-legacy.patch
+770602279bd30297fe0fac05bfa9d6905eacdcde9f9d5f00dfecbf69e676f364  native-verified-homing-legacy.patch
 148f637c429540ec762cd2a37a57cfe3020afc5d8ffc9a3b2f7b5656f4e0b5eb  extra.py
 9ccaa4f39cdc997fc00e11609a8d1f15fbaedb280b8c446fcf45663024ce5eb9  kvh_pair_engine.py
 daabee1d7ac0d91c9c79c2d7fcd744218cc091c87b9a400294364b13cfa6a5dd  verified_homing.py
@@ -88,10 +90,10 @@ for ((poll=0; poll<100; poll++)); do
         { printf '\nSystemd report for attempt %s\n' "$attempt"; cat result.txt; } >>"$report"
         cat result.txt
         printf '\nPrivate report: %s\n' "$report"
-        grep -Eq '^FINAL: (installed-stationary|rolled-back)$' result.txt
+        grep -Eq '^FINAL: (installed-stationary|updated-stationary|rolled-back)$' result.txt
         exit
     fi
     sleep 4
 done
-printf 'No final report was retrieved for attempt %s. Use collect to resume.\nPrivate report: %s\n' "$attempt" "$report" | tee -a "$report"
+printf 'No final report was retrieved for attempt %s. Use collect-update for updates or collect for installation to resume.\nPrivate report: %s\n' "$attempt" "$report" | tee -a "$report"
 exit 3

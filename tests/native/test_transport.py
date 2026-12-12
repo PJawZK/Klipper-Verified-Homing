@@ -9,6 +9,9 @@ sys.path.insert(0, sys.argv.pop(1) + "/klippy")
 import mcu
 import serialhdl
 from extras import tmc_uart
+NATIVE_UART = "--native-uart" in sys.argv
+if NATIVE_UART:
+    sys.argv.remove("--native-uart")
 
 
 class TransportTests(unittest.TestCase):
@@ -167,6 +170,58 @@ class HomingUARTTests(unittest.TestCase):
         self.driver.instance_id = self.driver.addr = 0
         self.driver.name_to_reg = {"IFCNT": 2, "GCONF": 0, "TPWMTHRS": 19}
         self.driver._homing_read = Mock()
+
+    @unittest.skipUnless(NATIVE_UART, "requires native patch")
+    def test_native_current_contention(self):
+        import runpy
+        from pathlib import Path
+        prepare = runpy.run_path(str(Path(__file__).resolve().parents[2]
+                                     / "scripts/artsy_phase4a_observer.py"))["prepare_current"]
+        uart = self.driver
+        uart.printer._kvh_command_active = True
+        reactor = uart.printer.get_reactor()
+        reactor.monotonic.side_effect = [10., 10.1, 10.11, 12., 12.01]
+        uart.mutex.test.side_effect = [False, True, False, True, False]
+        uart._homing_read.side_effect = [0, 254, 255, 255, 0]
+        uart.name_to_reg["IHOLD_IRUN"] = 16
+        fields = Mock(registers={"CHOPCONF": 0, "IHOLD_IRUN": 123},
+                      all_fields={"CHOPCONF": {"vsense": 1}})
+        fields.get_field.return_value = 0
+        fields.set_field.side_effect = [0, 42, 42]
+        uart.get_fields = lambda: fields
+        driver, move = Mock(mcu_tmc=uart), Mock()
+        helper = Mock()
+        driver.get_status.__self__ = Mock(current_helper=helper)
+        helper._calc_current.return_value = (0, 1, 2)
+        helper.get_current.return_value = (1, 2)
+        move.preparation_deadline.return_value = 11.
+        move.cleanup_deadline.return_value = 13.
+        report = []
+        prepare(driver, move, report)
+        move.add_cleanup.call_args.args[0]()
+        call = unittest.mock.call
+        self.assertEqual(uart.mcu_uart.reg_write.call_args_list,
+                         [call(0, 0, 16, 42, deadline=11.), call(0, 0, 16, 123, deadline=13.)])
+        self.assertEqual(fields.registers["IHOLD_IRUN"], 123)
+        self.assertEqual(reactor.pause.call_count, 2)
+        self.assertEqual([row[1] for row in report], ["prepare", "restore"])
+
+    @unittest.skipUnless(NATIVE_UART, "requires native patch")
+    def test_native_contention_timeout_and_quarantine(self):
+        uart = self.driver
+        uart.printer._kvh_command_active = True
+        uart.mutex.test.return_value = True
+        reactor = uart.printer.get_reactor()
+        reactor.monotonic.side_effect = [11.999, 12.]
+        with self.assertRaisesRegex(ValueError, "deadline expired"):
+            uart.write_homing_register("GCONF", 4, 12.)
+        reactor.pause.assert_called_once_with(12.)
+        uart.mcu_uart.homing_unconfirmed = True
+        with self.assertRaisesRegex(ValueError, "response unconfirmed"):
+            uart.write_homing_register("GCONF", 4, 13.)
+        uart.mutex.__enter__.assert_not_called()
+        uart.mcu_uart.reg_write.assert_not_called()
+
 
     def test_busy_uart_does_not_wait_or_send(self):
         self.driver.mutex.test.return_value = True

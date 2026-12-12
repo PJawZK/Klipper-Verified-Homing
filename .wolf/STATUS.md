@@ -1,12 +1,13 @@
 # STATUS — Klipper Verified Homing
 
-_Updated 2026-12-11_
+_Updated 2026-12-12_
 
 ## 🚀 Next quest
 
 - Review the native VERIFIED_HOME command and prepare an owner-approved reversible normal-host Artsy cutover. Reconcile staged X237, 0.6 mm nozzle and corrected Z travel. Validate ordinary Moonraker and frontend access before motion. Keep heated start and cube printing separate.
 
 ## Context
+- Owner confirmed persistent installed-stationary on 6347f548. First native Y learning failed before seek during UART current preparation and restoration. Earlier attended XY, XYZ and cold-start results remain valid for the trial host. No native learning pass yet.
 - Native learning now supports reference-free per-axis sampling, review, rejection and deliberate relearning. Explicit staging and native SAVE_CONFIG persist a reviewed median and separate measurement/working-range metadata.
 - The cold-start report recorded X273.625 mm against 273.425 mm (+0.200 mm) and Y240.8125 mm against 240.81875 mm (−0.00625 mm). Both passed the existing 1 mm tolerance. The references and tolerance are unchanged.
 - The standalone read-only extra registers native status and an opt-in G-code status command. Both public pins exercised disabled and enabled modes, ordinary G28 and probing in file output. Normal-host motion admission remains open.

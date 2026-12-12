@@ -530,8 +530,113 @@ def rollback(job, automatic=False):
     RECEIPT.unlink()
 
 
+UART = "klippy/extras/tmc_uart.py"
+OLD_NATIVE = "a70c05f7319fd3f3a61c564d07f6fe7d63960c059b59f0430ebc03854bf2339a"
+NEW_UART = "2d3e5ef2571c59a9b16a16f420c8e22cee0fe17a50075e2f3b26e34c785eb6f0"
+
+
+def check_installed(original):
+    source = checks.NEW_SRC
+    record = json.loads((original / "source-hashes.json").read_text())
+    require(record["states"][1] == checks.PHASE4A_CORE
+            and set(record["states"][2]) == set(checks.PHASE4A_CORE)
+            and set(record["modules"]) == set(MODULES.values()), "Unexpected staged manifest")
+    for path, expected in {**record["states"][2], **record["modules"]}.items():
+        require(expected and digest(source / path) == expected, f"Installed file differs: {path}")
+    for name in PATCHES:
+        require(digest(original / name) == record["patches"][name], "Rollback patch differs")
+    helper = source / "klippy/chelper/c_helper.so"
+    require(digest(helper) == record["helper"] and helper.stat().st_mtime_ns == record["helper_mtime"],
+            "Compiled helper differs")
+    return record
+
+
+def update_files(original):
+    return (checks.NEW_SRC / UART, original / PATCHES[1], original / "source-hashes.json")
+
+
+def prepare_update(job, original):
+    record = check_installed(original)
+    uart, patch, receipt = update_files(original)
+    replacement = job / patch.name
+    require(record["patches"][patch.name] == OLD_NATIVE
+            and record["states"][2][UART] == checks.PHASE4A_CORE[UART]
+            and replacement.read_bytes().startswith(patch.read_bytes()), "Unexpected UART baseline")
+    with tempfile.TemporaryDirectory() as directory:
+        scratch = Path(directory)
+        target = scratch / UART
+        target.parent.mkdir(parents=True)
+        shutil.copyfile(uart, target)
+        apply_patch(scratch, replacement, owner=False, paths=[UART])
+        require(digest(target) == NEW_UART, "Unexpected UART patch result")
+        atomic(job / "new-uart", target.read_bytes(), 0o600)
+        apply_patch(scratch, replacement, owner=False, reverse=True, paths=[UART])
+        require(digest(target) == checks.PHASE4A_CORE[UART], "UART reversal differs")
+    record["states"][2][UART] = NEW_UART
+    record["patches"][patch.name] = digest(replacement)
+    atomic(job / "new-receipt", json.dumps(record).encode(), 0o600)
+    for path in (uart, patch, receipt):
+        atomic(job / ("old-" + path.name), path.read_bytes(), 0o600)
+
+
+def stop_native(original):
+    checks.systemctl("stop", ORIGINAL, deadline=20)
+    require(checks.stopped(ORIGINAL) and not checks.klippy_processes(), "Native stop unconfirmed")
+    (original / "launch-ready").unlink(missing_ok=True)
+
+
+def replace_update(job, original, reverse=False):
+    for path, new in zip(update_files(original), ("new-uart", PATCHES[1], "new-receipt")):
+        old = job / ("old-" + path.name)
+        replacement = job / new
+        allowed = (digest(old), digest(replacement)) if reverse else (digest(old),)
+        require(digest(path) in allowed, f"Unexpected update state: {path.name}")
+        info = path.stat()
+        atomic(path, (old if reverse else replacement).read_bytes(), stat.S_IMODE(info.st_mode),
+               (info.st_uid, info.st_gid))
+    check_installed(original)
+
+
+def update_native(job, recover=False):
+    marker = job / "update-armed"
+    if recover and not marker.exists():
+        return
+    attempt = RECEIPT.read_text()
+    require(re.fullmatch(r"[a-f0-9]{32}", attempt), "Invalid installation receipt")
+    original = ROOT / attempt
+    require((original / "installed").is_file() and (original / "cutover-armed").is_file()
+            and DROP.read_bytes() == (original / "native-dropin.txt").read_bytes()
+            and SUPERVISOR_MASK.is_symlink() and os.readlink(SUPERVISOR_MASK) == "/dev/null",
+            "Native installation or supervisor fence differs")
+    gate = original / "launch-ready"
+    if recover:
+        require(marker.read_text() == attempt, "Installation changed during update")
+        if not checks.stopped(ORIGINAL) and (job / "starting").exists():
+            idle_state(development=True)
+    else:
+        require(gate.is_file(), "Missing launch gate")
+        pid = checks.ready(ORIGINAL, checks.NEW_SRC, checks.NEW_PY, CONFIG, SOCKET, 10)
+        before, settings, identity = idle_state(development=True)
+        verify_frontend(pid, settings)
+        prepare_update(job, original)
+        require(idle_state(development=True) == (before, settings, identity), "Native state changed")
+        atomic(marker, attempt.encode(), 0o600)
+    stop_native(original)
+    replace_update(job, original, reverse=recover)
+    atomic(job / "starting", b"yes", 0o600)
+    atomic(gate, b"ready\n", 0o600)
+    pid = start(checks.NEW_SRC, checks.NEW_PY)
+    config, settings, actual = idle_state(fresh=True, development=True)
+    if not recover:
+        require(config == before and actual == identity, "Native configuration or MCU identity changed")
+    verify_frontend(pid, settings)
+    check_installed(original)
+    print("PASS: prior native installation restored" if recover else
+          "PASS: native UART updated, rollback hashes verified, stationary and ready", flush=True)
+
+
 def submit(mode, attempt, payload):
-    require(mode in ("install", "rollback") and re.fullmatch(r"[a-f0-9]{32}", attempt),
+    require(mode in ("install", "rollback", "update") and re.fullmatch(r"[a-f0-9]{32}", attempt),
             "Invalid action or attempt")
     account = pwd.getpwnam("biqu")
     ROOT.mkdir(mode=0o750, exist_ok=True)
@@ -576,7 +681,7 @@ def main():
     require(os.geteuid() == 0, "Cutover worker requires the existing sudo authorization")
     phase, mode, path = sys.argv[1:]
     job = Path(path)
-    require(job.parent == ROOT and mode in ("install", "rollback")
+    require(job.parent == ROOT and mode in ("install", "rollback", "update")
             and phase in ("work", "finalize"), "Invalid cutover invocation")
     gid = pwd.getpwnam("biqu").pw_gid
     trial_lock = checks.STATE.with_name(f"{checks.STATE.name}.submit.lock")
@@ -593,7 +698,7 @@ def main():
         if phase == "work":
             try:
                 fcntl.flock(trial, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                install(job) if mode == "install" else rollback(job)
+                {"install": install, "rollback": rollback, "update": update_native}[mode](job)
             except Exception as error:
                 print("STOP:", checks.safe_error(error), flush=True)
                 if mode == "install" and RECEIPT.exists() and RECEIPT.read_text() == job.name:
@@ -611,7 +716,11 @@ def main():
                 if RECEIPT.exists() and RECEIPT.read_text() == job.name:
                     fcntl.flock(trial, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 rollback(job, automatic=True)
-            result = ("installed-stationary" if mode == "install" else "rolled-back") if success else "failed"
+            if mode == "update" and not success and (job / "update-armed").exists():
+                fcntl.flock(trial, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                update_native(job, recover=True)
+            result = {"install": "installed-stationary", "update": "updated-stationary",
+                      "rollback": "rolled-back"}[mode] if success else "failed"
         except Exception as error:
             print("ROLLBACK UNCONFIRMED:", checks.safe_error(error), flush=True)
             result = "rollback-unconfirmed"
