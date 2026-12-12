@@ -1,5 +1,7 @@
 # Native Verified Homing development
 
+[Persistent Artsy acceptance](ARTSY_NATIVE_ACCEPTANCE.md) covers native calibration through owner-accepted printing. Installation instructions below are historical for this host. Keep the existing installation.
+
 The normal Klipper host is the production development path. Artsy's witnessed adaptive XY, native BDsensor Z and cold START_PRINT milestones stand. The attended supervisor remains a pinned diagnostic and regression fixture. Heating, extrusion, virtual SD jobs and frontend interaction belong to the normal installed stack.
 
 ## Explicit command
