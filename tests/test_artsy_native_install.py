@@ -146,6 +146,7 @@ class NativeRollbackTest(unittest.TestCase):
               patch.object(installer, "idle_state", side_effect=[
                   (running, settings, "MCUs"), (running, settings, "MCUs"),
                   (expected, effective, "MCUs"), (expected, effective, "MCUs")]),
+              patch.object(installer, "unload_supervisor"),
               patch.object(installer, "stage", return_value=source),
               patch.object(installer, "compare_live_config"),
               patch.object(installer, "parsed_config", side_effect=[running, expected]),
@@ -187,6 +188,15 @@ class NativeRollbackTest(unittest.TestCase):
 
 
 class StageRollbackTest(unittest.TestCase):
+    def test_retained_failed_supervisor_unloads_before_masking(self):
+        with (patch.object(installer.checks, "stopped", return_value=True),
+              patch.object(installer.checks, "property_of",
+                           side_effect=["0", "failed", "loaded", "not-found"]),
+              patch.object(installer.checks, "systemctl") as ctl,
+              patch.object(installer.time, "sleep")):
+            installer.unload_supervisor()
+        ctl.assert_called_once_with("reset-failed", installer.checks.SUPERVISOR)
+
     def test_experimental_supervisor_cannot_submit_or_read_staged_files(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

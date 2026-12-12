@@ -362,6 +362,24 @@ def start(src, python):
     return checks.ready(ORIGINAL, src, python, CONFIG, SOCKET, 45, log=LOG, since=since)
 
 
+def unload_supervisor():
+    # A retained transient unit has higher systemd lookup priority than /etc.
+    # Clear only stopped failure state and leave all prior reports in place.
+    require(checks.stopped(checks.SUPERVISOR)
+            and checks.property_of(checks.SUPERVISOR, "ControlPID") == "0",
+            "Experimental supervisor still has work")
+    if checks.property_of(checks.SUPERVISOR, "ActiveState") == "failed":
+        try:
+            checks.systemctl("reset-failed", checks.SUPERVISOR)
+        except checks.TrialError:
+            if checks.property_of(checks.SUPERVISOR, "LoadState") != "not-found":
+                raise
+    end = time.monotonic() + 5
+    while checks.property_of(checks.SUPERVISOR, "LoadState") != "not-found":
+        require(time.monotonic() < end, "Stopped experimental supervisor could not unload")
+        time.sleep(0.25)
+
+
 def install(job):
     require(not RECEIPT.exists(), "A native cutover already has a rollback receipt")
     pid = baseline()
@@ -377,6 +395,7 @@ def install(job):
         [stat.S_IMODE(mode.st_mode), mode.st_uid, mode.st_gid]))
     (job / "original-unit.txt").write_text(checks.systemctl("cat", ORIGINAL))
     require(not os.path.lexists(SUPERVISOR_MASK), "Experimental supervisor unit path already exists")
+    unload_supervisor()
     atomic(RECEIPT, job.name.encode(), 0o600)
     SUPERVISOR_MASK.symlink_to("/dev/null")
     checks.systemctl("daemon-reload")
