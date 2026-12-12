@@ -420,7 +420,7 @@ class TelemetryPending(TrialError):
     pass
 
 
-def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False, after_adaptive_run=False):
+def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False, after_adaptive_run=False, expected_currents=None):
     keys = {name: ["mcu_version", "mcu_build_versions", "mcu_constants", "last_stats"]
             for name in MCUS}
     keys.update({name: ["run_current", "hold_current"] for name in DRIVERS})
@@ -428,7 +428,7 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
     keys.update({name: ["state"] for name in BUTTONS})
     keys.update({"print_stats": ["state"], "idle_timeout": ["state"],
                  "virtual_sdcard": ["is_active"], "toolhead": ["homed_axes"]})
-    keys["configfile"] = ["config", "settings"] if candidate else ["config"]
+    keys["configfile"] = ["config", "settings"] if candidate or expected_currents else ["config"]
     status = rpc(api, "objects/query", {"objects": keys})["status"]
     issues, pending = [], []
     result = {"identity": {}, "comms": {}, "current": {}, "buttons": {}}
@@ -449,7 +449,7 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
     result["buttons"] = {name: known(field(name, "state"), {"PRESSED", "RELEASED"})
                          for name in BUTTONS}
     new_host = ((fresh_rollback and api == ORIG_SOCK and not candidate)
-                or (fresh_observer and api != ORIG_SOCK and candidate))
+                or (fresh_observer and candidate))
     hbb_pending = new_host and set(result["buttons"].values()) == {"RELEASED"}
     for name, action in zip(BUTTONS, BUTTON_ACTIONS):
         state = result["buttons"][name]
@@ -496,12 +496,14 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
         if values["bytes_invalid"] and not historical:
             issues.append(f"{name}: invalid communication bytes = {values['bytes_invalid']}")
         result["comms"][name] = values
+    expected = (expected_currents(field("configfile", "settings")) if expected_currents
+                else {name: (BASE_CURRENT, BASE_CURRENT) for name in DRIVERS})
     for name in DRIVERS:
         values = [field(name, "run_current"), field(name, "hold_current")]
         result["current"][name] = values
-        if not all(type(value) in (int, float) and math.isclose(value, BASE_CURRENT, rel_tol=0,
-                                                               abs_tol=0.001) for value in values):
-            issues.append(f"{name}: runtime current is outside the reviewed baseline or unavailable")
+        if not all(type(value) in (int, float) and math.isclose(value, target, rel_tol=0, abs_tol=0.001)
+                   for value, target in zip(values, expected[name])):
+            issues.append(f"{name}: runtime current is outside the expected baseline or unavailable")
     if issues:
         for issue in issues:
             print("Stationary gate:", issue, flush=True)
@@ -519,18 +521,20 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
     return result
 
 
-def settled_snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False, after_adaptive_run=False):
+def settled_snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False, after_adaptive_run=False, expected_currents=None):
     # Klippy may report ready before the first periodic MCU stats callback.
     # Retry absent stats or a socket timeout; a reported unsafe status stops immediately.
     deadline = time.monotonic() + 4
+    current_check = {"expected_currents": expected_currents} if expected_currents else {}
     while True:
         try:
             if after_adaptive_run:
-                return snapshot(api, candidate, historical_ebb, after_adaptive_run=True)
+                return snapshot(api, candidate, historical_ebb, after_adaptive_run=True, **current_check)
             if fresh_rollback or fresh_observer or historical_primary:
                 return snapshot(api, candidate, historical_ebb, fresh_rollback=fresh_rollback,
-                                fresh_observer=fresh_observer, historical_primary=historical_primary)
-            return snapshot(api, candidate, historical_ebb)
+                                fresh_observer=fresh_observer, historical_primary=historical_primary,
+                                **current_check)
+            return snapshot(api, candidate, historical_ebb, **current_check)
         except (TelemetryPending, RPCPending) as error:
             if time.monotonic() >= deadline:
                 raise

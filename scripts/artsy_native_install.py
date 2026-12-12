@@ -215,10 +215,42 @@ def compare_live_config(on_disk, running):
     require(on_disk == running, "Active include graph/config differs from running Klipper")
 
 
-def idle_state(*, fresh=False, development=False):
+def native_current_targets(settings, development):
+    source, python = ((checks.NEW_SRC, checks.NEW_PY) if development
+                      else (checks.ORIG_SRC, checks.ORIG_PY))
+    params = {name: {key: settings[name][key] for key in
+                     ("run_current", "hold_current", "sense_resistor")}
+              for name in checks.DRIVERS}
+    code = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from extras.tmc2130 import TMCCurrentHelper
+result = {}
+for name, values in json.loads(sys.argv[2]).items():
+    helper = TMCCurrentHelper.__new__(TMCCurrentHelper)
+    helper.sense_resistor = values["sense_resistor"]
+    vsense, run, hold = helper._calc_current(values["run_current"], values["hold_current"])
+    result[name] = [helper._calc_current_from_bits(bits, vsense) for bits in (run, hold)]
+print(json.dumps(result))
+"""
+    proc = as_owner(python, "-I", "-B", "-c", code, source / "klippy", json.dumps(params),
+                    deadline=5, capture_output=True, operation="calculate expected native XY currents")
+    return json.loads(proc.stdout)
+
+
+def idle_state(*, fresh=False, development=False, native_source=False):
+    cached = {}
+
+    def current_targets(settings):
+        key = json.dumps({name: settings[name] for name in checks.DRIVERS}, sort_keys=True)
+        if key not in cached:
+            cached[key] = native_current_targets(settings, development or native_source)
+        return cached[key]
+
     telemetry = checks.settled_snapshot(
         SOCKET, candidate=development, historical_ebb=not fresh, historical_primary=not fresh,
-        fresh_rollback=fresh and not development, fresh_observer=fresh and development)
+        fresh_rollback=fresh and not development, fresh_observer=fresh and development,
+        expected_currents=current_targets)
     status = native_status({"configfile": ["config", "settings"], "virtual_sdcard": ["file_path"]})
     config = status["configfile"]["config"]
     settings = status["configfile"]["settings"]
@@ -468,7 +500,7 @@ def install(job):
     replace_config(candidate)
     atomic(gate, b"ready\n", 0o600)
     checks.systemctl("daemon-reload")
-    pid = start(source, checks.NEW_PY)
+    pid = start(source, checks.NEW_PY, native_update=True)
     effective, observed, actual_identity = idle_state(fresh=True, development=True)
     require(effective == expected_config, "Effective native config differs from offline parsing")
     require(identity == actual_identity, "MCU identity differs from original")
@@ -479,7 +511,8 @@ def install(job):
     require(observed["virtual_sdcard"]["path"] == settings["virtual_sdcard"]["path"],
             "Virtual SD setting changed")
     since = verify_frontend(pid, observed, restart=True)
-    pid = checks.ready(ORIGINAL, source, checks.NEW_PY, CONFIG, SOCKET, 45, log=LOG, since=since)
+    pid = checks.ready(ORIGINAL, source, checks.NEW_PY, CONFIG, SOCKET, 45, log=LOG, since=since,
+                       native_update=True)
     effective, observed, actual_identity = idle_state(fresh=True, development=True)
     require(effective == expected_config and actual_identity == identity,
             "Config or MCU identity changed across the normal API restart")
@@ -505,7 +538,7 @@ def rollback(job, automatic=False):
         return
     if (original / "cutover-armed").exists():
         if not automatic and not checks.stopped(ORIGINAL):
-            idle_state()
+            idle_state(native_source=True)
         if os.path.lexists(DROP):
             require(DROP.is_file() and not DROP.is_symlink()
                     and DROP.read_bytes() == (original / "native-dropin.txt").read_bytes(),
@@ -523,9 +556,11 @@ def rollback(job, automatic=False):
         (original / "launch-ready").unlink(missing_ok=True)
         DROP.unlink(missing_ok=True)
         checks.systemctl("daemon-reload")
-        pid = start(checks.ORIG_SRC, checks.ORIG_PY)
-        checks.check_moonraker(pid, 25)
         require(CONFIG.read_bytes() == previous, "Restored config integrity differs")
+        print("PASS: original service definition and configuration restored", flush=True)
+        pid = start(checks.ORIG_SRC, checks.ORIG_PY)
+        print("PASS: original Klipper process ready", flush=True)
+        checks.check_moonraker(pid, 25)
         (original / "cutover-armed").unlink()
         print("PASS: original unit/config restored and Moonraker reconnected", flush=True)
     else:
@@ -631,7 +666,7 @@ def update_native(job, recover=False):
     if recover:
         require(marker.read_text() == attempt, "Installation changed during update")
         if not checks.stopped(ORIGINAL) and (job / "starting").exists():
-            idle_state(development=True)
+            idle_state(fresh=True, development=True)
     else:
         require(gate.is_file(), "Missing launch gate")
         pid = checks.ready(ORIGINAL, checks.NEW_SRC, checks.NEW_PY, CONFIG, SOCKET, 10)
@@ -643,12 +678,16 @@ def update_native(job, recover=False):
         atomic(marker, attempt.encode(), 0o600)
     stop_native(original)
     replace_update(job, original, reverse=recover)
+    if recover:
+        print("PASS: prior source, reverse patches and receipt restored and verified", flush=True)
     atomic(job / "starting", b"yes", 0o600)
     atomic(gate, b"ready\n", 0o600)
     pid = start(checks.NEW_SRC, checks.NEW_PY, native_update=True)
     config, settings, actual = idle_state(fresh=True, development=True)
     if not recover:
         require(config == before and actual == identity, "Native configuration or MCU identity changed")
+    if recover:
+        print("PASS: restored native service is stationary and ready", flush=True)
     observed = verify_frontend(pid, settings, updating=True)
     if not recover:
         require(observed == saved and digest(CONFIG) == config_hash, "Saved calibration or config changed")

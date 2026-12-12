@@ -16,6 +16,19 @@ PIN = Path(sys.argv.pop(1)).resolve()
 
 
 class UpdateTest(unittest.TestCase):
+    def test_expected_current_uses_pinned_klipper_quantization(self):
+        settings = {name: dict(run_current=run, hold_current=hold, sense_resistor=.11)
+                    for name, run, hold in zip(worker.checks.DRIVERS, (1.3, .7), (2., .4))}
+        with (patch.object(worker.checks, "NEW_SRC", PIN),
+              patch.object(worker.checks, "NEW_PY", Path(sys.executable)),
+              patch.object(worker, "as_owner", worker.action)):
+            targets = worker.native_current_targets(settings, True)
+        x, y = (targets[name] for name in worker.checks.DRIVERS)
+        self.assertAlmostEqual(x[0], 1.3054279037290106)
+        self.assertEqual(x[0], x[1])
+        self.assertAlmostEqual(y[0], .7037072293539198)
+        self.assertLess(y[1], y[0])
+
     def test_interruption_update_and_full_reversal(self):
         with tempfile.TemporaryDirectory() as directory:
             source, original, job = [Path(directory, name) for name in ("source", "original", "job")]

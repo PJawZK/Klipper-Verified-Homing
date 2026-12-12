@@ -642,6 +642,38 @@ class StatusGatesTest(unittest.TestCase):
             trial.settled_snapshot(trial.NEW_SOCK, True, fresh_observer=True)
         pause.assert_not_called()
 
+    def test_native_current_checks_run_and_hold_against_parsed_targets(self):
+        expected = dict(zip(trial.DRIVERS, ((1.2, .8), (1.1, .7))))
+        for name, (run, hold) in expected.items():
+            self.status[name].update(run_current=run, hold_current=hold)
+        with (patch.object(trial, "rpc", return_value={"status": self.status}),
+              patch("builtins.print")):
+            trial.snapshot(trial.ORIG_SOCK, True, expected_currents=lambda settings: expected)
+            self.status[trial.DRIVERS[0]]["hold_current"] = 1.2
+            with self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed"):
+                trial.snapshot(trial.ORIG_SOCK, True, expected_currents=lambda settings: expected)
+
+    def test_fresh_native_waits_for_all_released_only_within_startup_window(self):
+        boot = json.loads(json.dumps(self.status))
+        for button in trial.BUTTONS:
+            boot[button]["state"] = "RELEASED"
+        with (patch.object(trial, "rpc", side_effect=[{"status": boot}, {"status": self.status}]),
+              patch.object(trial.time, "sleep") as pause, patch("builtins.print")):
+            result = trial.settled_snapshot(trial.ORIG_SOCK, True, fresh_observer=True)
+        pause.assert_called_once_with(0.5)
+        self.assertEqual(set(result["buttons"].values()), {"PRESSED"})
+        with (patch.object(trial, "rpc", return_value={"status": boot}),
+              patch.object(trial.time, "monotonic", side_effect=[0, 4]),
+              self.assertRaisesRegex(trial.TelemetryPending, "initialization default")):
+            trial.settled_snapshot(trial.ORIG_SOCK, True, fresh_observer=True)
+        for change in ({"gcode_button key4": {"state": "PRESSED"}},
+                       {"heater_bed": {"target": 40}}):
+            with (patch.object(trial, "rpc", return_value={"status": {**boot, **change}}),
+                  patch.object(trial.time, "sleep") as pause,
+                  self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed")):
+                trial.settled_snapshot(trial.ORIG_SOCK, True, fresh_observer=True)
+            pause.assert_not_called()
+
     def test_rollback_hbb_wait_does_not_ignore_mixed_keys_or_other_fault(self):
         boot = json.loads(json.dumps(self.status))
         for button in trial.BUTTONS:
