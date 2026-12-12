@@ -916,6 +916,32 @@ class StartupLogGateTest(unittest.TestCase):
         self.configured = "\n".join(f"Configured MCU '{name}' (500 moves)"
                                     for name in ("mcu", "CB1", "EBB36", "HBB"))
 
+    def test_native_update_only_recognizes_bounded_pre_ready_button_errors(self):
+        trace = "\n".join(trial._HBB_STARTUP) + "\n"
+        prefix = self.configured + "\n"
+        observed = prefix + trace * 7
+        self.assertIsNotNone(trial.startup_progress(observed)[2])
+        self.assertEqual(trial.startup_progress(observed, native_update=True)[1:], (True, None))
+        for bad in (trace + prefix, observed + trace, observed + "Transition to shutdown state: MCU",
+                    prefix + trace.replace("button_callback", "other_callback"),
+                    prefix + trace.replace("Printer is not ready", "Printer is shutdown"),
+                    prefix + trace.replace("gcode.CommandError:", "ValueError:"),
+                    prefix + trace.split("Printer is")[0], observed + "Traceback (most recent call last):"):
+            with self.subTest(log=bad[-100:]):
+                self.assertIsNotNone(trial.startup_progress(bad, native_update=True)[2])
+
+    def test_native_update_button_exception_still_requires_live_ready(self):
+        log = self.configured + "\n" + "\n".join(trial._HBB_STARTUP)
+        info = dict(self.info, config_file=str(trial.ORIG_CFG))
+        with (patch.object(trial, "read_startup_tail", return_value=log),
+              patch.object(trial, "property_of", return_value="25"),
+              patch.object(trial, "klippy_processes", return_value={25}),
+              patch.object(trial, "rpc", side_effect=[dict(info, state="shutdown"), info])):
+            args = (trial.ORIGINAL, trial.NEW_SRC, trial.NEW_PY, trial.ORIG_CFG, trial.ORIG_SOCK, 3)
+            with self.assertRaisesRegex(trial.TrialError, "state=shutdown"):
+                trial.ready(*args, log=Path("attempt.log"), native_update=True)
+            self.assertEqual(trial.ready(*args, log=Path("attempt.log"), native_update=True), 25)
+
     def test_defers_socket_until_all_mcus_configured_and_retries_with_context(self):
         with (patch.object(trial, "read_startup_tail", side_effect=[
                     "Start printer at now\n===== Config file =====\n=======================\n",

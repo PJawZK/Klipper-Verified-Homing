@@ -382,10 +382,11 @@ def verify_frontend(pid, settings, *, restart=False):
         return since
 
 
-def start(src, python):
+def start(src, python, *, native_update=False):
     since = time.time()
     checks.systemctl("start", ORIGINAL, deadline=20)
-    return checks.ready(ORIGINAL, src, python, CONFIG, SOCKET, 45, log=LOG, since=since)
+    return checks.ready(ORIGINAL, src, python, CONFIG, SOCKET, 45, log=LOG, since=since,
+                        native_update=native_update)
 
 
 def unload_supervisor():
@@ -625,7 +626,7 @@ def update_native(job, recover=False):
     replace_update(job, original, reverse=recover)
     atomic(job / "starting", b"yes", 0o600)
     atomic(gate, b"ready\n", 0o600)
-    pid = start(checks.NEW_SRC, checks.NEW_PY)
+    pid = start(checks.NEW_SRC, checks.NEW_PY, native_update=True)
     config, settings, actual = idle_state(fresh=True, development=True)
     if not recover:
         require(config == before and actual == identity, "Native configuration or MCU identity changed")

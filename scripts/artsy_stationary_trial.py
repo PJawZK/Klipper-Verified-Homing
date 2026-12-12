@@ -263,7 +263,25 @@ with open(sys.argv[1], "rb") as stream:
         return ""
 
 
-def startup_progress(text, since=None):
+# Pinned legacy stack. Match only a complete pre-ready button rejection.
+# Do not alter live callbacks (including M112) or general trial admission.
+_HBB_STARTUP = f"""Script running error
+Traceback (most recent call last):
+  File "{NEW_SRC}/klippy/extras/gcode_button.py", line 46, in button_callback
+    self.gcode.run_script(template.render())
+  File "{NEW_SRC}/klippy/gcode.py", line 232, in run_script
+    self._process_commands(script.split('\\n'), need_ack=False)
+  File "{NEW_SRC}/klippy/gcode.py", line 214, in _process_commands
+    handler(gcmd)
+  File "{NEW_SRC}/klippy/gcode.py", line 288, in cmd_default
+    raise gcmd.error(self.printer.get_state_message()[0])
+gcode.CommandError:
+Printer is not ready
+The klippy host software is attempting to connect.  Please
+retry in a few moments.""".splitlines()
+
+
+def startup_progress(text, since=None, *, native_update=False):
     if since is not None:
         starts = list(re.finditer(r"^Start printer at .* \((\d+\.\d+) [\d.]+\)$", text, re.M))
         if not starts or float(starts[-1][1]) < since - 0.1:
@@ -272,7 +290,10 @@ def startup_progress(text, since=None):
     loaded, configured = set(), set()
     milestone = "waiting for Klippy log"
     in_config = False
-    for line in text.splitlines():
+    required = {"mcu", "CB1", "EBB36", "HBB"}
+    lines = text.splitlines()
+    callbacks = 0
+    for index, line in enumerate(lines):
         if line.startswith("===== Config file ====="):
             milestone = "reading configuration"
             in_config = True
@@ -280,6 +301,12 @@ def startup_progress(text, since=None):
             in_config = False
             milestone = "configuration dumped; loading modules"
         elif not in_config:
+            if (native_update and required <= configured and callbacks < len(BUTTONS)
+                    and index and line == _HBB_STARTUP[1]
+                    and [part.rstrip() for part in lines[index - 1:index - 1 + len(_HBB_STARTUP)]]
+                    == _HBB_STARTUP):
+                callbacks += 1
+                continue
             if line.startswith(("Config error", "Protocol error", "MCU error during connect",
                                 "Unhandled exception during", "Transition to shutdown state:",
                                 "Traceback (most recent call last):")):
@@ -292,11 +319,13 @@ def startup_progress(text, since=None):
             if match:
                 (loaded if match[1] == "Loaded" else configured).add(match[2])
                 milestone = f"MCUs identified={len(loaded)}/4 configured={len(configured)}/4"
-    required = {"mcu", "CB1", "EBB36", "HBB"}
+    if callbacks:
+        print(f"Native update: {callbacks} pre-ready HBB callback rejections; checking API", flush=True)
     return milestone, required <= configured, None
 
 
-def ready(unit, src, python, config, api, seconds, *, log=None, since=None, began=None):
+def ready(unit, src, python, config, api, seconds, *, log=None, since=None, began=None,
+          native_update=False):
     began = time.monotonic() if began is None else began
     end = began + seconds
     last = "no process reported"
@@ -305,7 +334,7 @@ def ready(unit, src, python, config, api, seconds, *, log=None, since=None, bega
         pid = int(property_of(unit, "MainPID"))
         state = property_of(unit, "ActiveState") if not pid else "running"
         if log is not None:
-            current, poll_api, error = startup_progress(read_startup_tail(log), since)
+            current, poll_api, error = startup_progress(read_startup_tail(log), since, native_update=native_update)
             elapsed = time.monotonic() - began
             if current != milestone:
                 print(f"{unit}: startup_elapsed={elapsed:.2f}s {current}", flush=True)

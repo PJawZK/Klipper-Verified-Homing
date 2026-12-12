@@ -4,9 +4,10 @@ _Updated 2026-12-12_
 
 ## 🚀 Next quest
 
-- Review the native VERIFIED_HOME command and prepare an owner-approved reversible normal-host Artsy cutover. Reconcile staged X237, 0.6 mm nozzle and corrected Z travel. Validate ordinary Moonraker and frontend access before motion. Keep heated start and cube printing separate.
+- Review the corrected stationary updater result before native Y learning. Keep Y and X acceptance, SAVE_CONFIG, XYZ, cold START_PRINT and print evaluation separate. Transparent G28 and restricted-Y recovery remain pending.
 
 ## Context
+- UART update 9e9633f rolled back to the prior native installation. Moonraker confirmed Ready before rollback. Seven pre-ready button callbacks triggered the log gate. Updated parser replay passed off-device.
 - Owner confirmed persistent installed-stationary on 6347f548. First native Y learning failed before seek during UART current preparation and restoration. Earlier attended XY, XYZ and cold-start results remain valid for the trial host. No native learning pass yet.
 - Native learning now supports reference-free per-axis sampling, review, rejection and deliberate relearning. Explicit staging and native SAVE_CONFIG persist a reviewed median and separate measurement/working-range metadata.
 - The cold-start report recorded X273.625 mm against 273.425 mm (+0.200 mm) and Y240.8125 mm against 240.81875 mm (−0.00625 mm). Both passed the existing 1 mm tolerance. The references and tolerance are unchanged.
