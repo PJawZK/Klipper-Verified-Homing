@@ -58,6 +58,23 @@ class NativeConfigTest(unittest.TestCase):
             installer.compare_live_config(disk, running)
 
 
+    def test_only_template_matched_shaketune_macros_are_reconciled(self):
+        with TemporaryDirectory() as directory:
+            template = Path(directory) / "dummy_macros.cfg"
+            template.write_text("[gcode_macro EXAMPLE]\ndescription: dummy\ngcode:\n  _EXAMPLE\n")
+            name = "gcode_macro example"
+            running = {"shaketune": {}, name: {"description": "UI description", "gcode": "\n_EXAMPLE"}}
+            macros = installer.shaketune_runtime_macros(running, template)
+            self.assertEqual(installer.with_runtime_macros({"shaketune": {}}, macros), running)
+            with self.assertRaisesRegex(installer.checks.TrialError, "collides"):
+                installer.with_runtime_macros(running, macros)
+            running[name]["gcode"] = "G28"
+            with self.assertRaisesRegex(installer.checks.TrialError, "Unexpected Shake&Tune"):
+                installer.shaketune_runtime_macros(running, template)
+            running["shaketune"]["show_macros_in_webui"] = "false"
+            self.assertEqual(installer.shaketune_runtime_macros(running, template), {})
+
+
 class NativeRollbackTest(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
@@ -149,6 +166,7 @@ class NativeRollbackTest(unittest.TestCase):
               patch.object(installer, "unload_supervisor"),
               patch.object(installer, "stage", return_value=source),
               patch.object(installer, "compare_live_config"),
+              patch.object(installer, "shaketune_runtime_macros", return_value={}),
               patch.object(installer, "parsed_config", side_effect=[running, expected]),
               patch.object(installer.checks, "systemctl", side_effect=ctl),
               patch.object(installer.checks, "property_of", return_value="masked"),

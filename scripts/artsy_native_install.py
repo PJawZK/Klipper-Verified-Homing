@@ -177,6 +177,32 @@ print(json.dumps(reader.get_status(0)["config"]))
     return json.loads(proc.stdout)
 
 
+def shaketune_runtime_macros(running, template):
+    options = running.get("shaketune", {})
+    if options.get("show_macros_in_webui", "true").lower() in {"false", "no", "off", "0"}:
+        return {}
+    # stage() verifies the Shake&Tune link and this template's manifest hash.
+    parser = RawConfigParser()
+    parser.read_string(template.read_text())
+    macros = {}
+    for section in parser.sections():
+        name = section.lower()
+        macro = running.get(name, {})
+        require(name.startswith("gcode_macro ") and set(macro) == {"gcode", "description"}
+                and macro["gcode"] == parser.get(section, "gcode"),
+                f"Unexpected Shake&Tune runtime macro [{name}]")
+        # Shake&Tune replaces the template description at load time. Preserve
+        # the running description as part of the post-cutover equality check.
+        macros[name] = macro
+    require(bool(macros), "Shake&Tune runtime macro template is empty")
+    return macros
+
+
+def with_runtime_macros(config, macros):
+    require(not config.keys() & macros.keys(), "Shake&Tune runtime macro collides with disk config")
+    return {**config, **macros}
+
+
 def compare_live_config(on_disk, running):
     # Allow only the owner-confirmed edits being reconciled at this cutover.
     for section, key, allowed in (("stepper_x", "position_max", {249.5, 237.}),
@@ -403,8 +429,10 @@ def install(job):
             "Experimental supervisor mask not confirmed")
     require(baseline() == pid, "Original or experimental service changed before staging")
     source = stage(job)
-    compare_live_config(parsed_config(source, original), running)
-    expected_config = parsed_config(source, candidate, proposed=True)
+    macros = shaketune_runtime_macros(
+        running, source / "klippy/extras/shaketune/dummy_macros.cfg")
+    compare_live_config(with_runtime_macros(parsed_config(source, original), macros), running)
+    expected_config = with_runtime_macros(parsed_config(source, candidate, proposed=True), macros)
     require(expected_config["verified_homing"] == OPTIONS
             and float(expected_config["stepper_x"]["position_max"]) == 237.,
             "Native include graph overrides intended candidate settings")
