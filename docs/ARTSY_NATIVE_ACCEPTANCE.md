@@ -23,3 +23,16 @@ Read-only review of the failed reliability update confirmed 6d49eb1 restored, wi
 - The native startup traceback exception applies to installation and update launches and the installation API restart. It matches only the audited legacy pre-ready button stack after four configured MCUs. Other errors and live API shutdown remain fatal.
 - Installation checks the parsed candidate configuration and MCU identity. Update checks the unchanged effective config, main config hash, saved references, repeatability and limits. Startup macro review and the HBB profile check remain.
 - Update rollback reports receipt-backed file restoration, stationary Klippy readiness and Moonraker acceptance separately. Original installation rollback also distinguishes service/config restoration, Klippy readiness and Moonraker reconnection.
+
+## Physical XY after the stationary reliability update
+
+On 2026-12-12, stationary update attempt 71f8e0d2baddf8ff37bb033acb425c15 passed at 575f17b6a0e2773e59606a66f7a8607a4926d2ba.
+
+| Axis | Start | Accepted | Reference | Commanded span | Deviation | Published position | Follow-up |
+|---|---|---|---:|---:|---:|---:|---|
+| Y | 17:29:34 | 17:29:45 | 240.8125 mm | 241.4125 mm | +0.600 mm | 2.0875 mm | G1 Y118 F6000 passed |
+| X | 17:30:01 | 17:30:11 | 273.425 mm | 273.825 mm | +0.400 mm | 234.825 mm | G1 X118 F6000 passed |
+
+Both passed the existing ±1 mm comparison. The deviations were more positive than on earlier runs. Their cause is unknown. The saved references were retained. Both XY drivers reported 1.31 A run and hold before and after the sequence, with no reported shutdown, UART error or restoration discrepancy. At 17:30:35 both saved references, repeatability records and expanded limits were present. Both measurement compatibility flags were false, both working-range change flags were true and the latest X verification was accepted.
+
+Physical full-span configuration and live failure diagnostics remain untested. The intermittent MCU scheduling issue remains open. Do not reproduce it deliberately or tune scheduling from the GC hypothesis alone.
