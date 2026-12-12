@@ -206,6 +206,7 @@ def check_native_verified_command(printer, calibration=False):
         native_drip = toolhead.drip_move
         captured = []
         reject = False
+        offset = .25
 
         def drip(target, *args, **kwargs):
             from greenlet import greenlet
@@ -222,7 +223,7 @@ def check_native_verified_command(printer, calibration=False):
             assert "xy"[axis] not in toolhead.get_status(now())["homed_axes"]
             direction = 1 if target[axis] > toolhead.get_position(homing_ref=ref)[axis] else -1
             span = extra.calibration["xy"[axis]][0]
-            distance = span - 5. + (-4. if reject else 0.25) if ref.released else 90.
+            distance = span - 5. + (-4. if reject else offset) if ref.released else 90.
             recorded = toolhead.get_position(homing_ref=ref)
             recorded[axis] += direction * distance
             captured.append(("xy"[axis], direction))
@@ -269,6 +270,21 @@ def check_native_verified_command(printer, calibration=False):
                 "VERIFIED_HOME AXES=X CLEARANCE=1"))
             assert current() == original_current
             reject = False
+            # A fresh comparison can pass while the measured contacts no
+            # longer support the configured rail. Exercise both anchor signs.
+            with patch.dict(extra.calibration, y=(238.5, 5., 1.)):
+                offset = -.25
+                expect_error(printer, "measured span", lambda: gcode.run_script_from_command(
+                    "VERIFIED_HOME AXES=Y CLEARANCE=1"))
+                assert toolhead.get_status(now())["homed_axes"] == "xz"
+                assert extra.last["phase"] == "publication"
+                assert current() == original_current
+                expect_error(printer, "blocks motion", lambda: gcode.run_script_from_command("G1 Y100"))
+                offset = 0.
+                gcode.run_script_from_command("VERIFIED_HOME AXES=Y CLEARANCE=1")
+                assert toolhead.get_status(now())["homed_axes"] == "xyz"
+                assert extra.last["commanded_span"] == 238.5
+            offset = .25
             gcode.run_script_from_command("VERIFIED_HOME AXES=Y CLEARANCE=1")
             assert toolhead.get_status(now())["homed_axes"] == "xyz"
             gcode.run_script_from_command("G1 X100 Y100 F600")

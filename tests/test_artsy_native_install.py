@@ -101,6 +101,32 @@ class NativeRollbackTest(unittest.TestCase):
         ctx.start()
         self.addCleanup(ctx.stop)
 
+    def test_update_compares_saved_references_without_replacing_config(self):
+        (self.job / "installed").touch()
+        original = self.config.read_bytes()
+        state = ({"verified_homing": {"x_reference": "273.425"}}, {}, {"mcu": "same"})
+        saved = {"x": 273.425, "y": 240.8125}
+        for after in (saved, dict(saved, y=None)):
+            job = self.job.parent / ("b" * 32 if after == saved else "c" * 32)
+            job.mkdir()
+            with (patch.object(installer.checks, "ready", return_value=15),
+                  patch.object(installer, "idle_state", return_value=state),
+                  patch.object(installer, "verify_frontend", side_effect=[saved, after]) as frontend,
+                  patch.object(installer, "prepare_update"), patch.object(installer, "stop_native"),
+                  patch.object(installer, "replace_update"), patch.object(installer, "check_installed"),
+                  patch.object(installer, "start", return_value=16),
+                  patch.object(installer, "replace_config") as replace_config):
+                if after == saved:
+                    installer.update_native(job)
+                else:
+                    with self.assertRaisesRegex(installer.checks.TrialError, "Saved calibration"):
+                        installer.update_native(job)
+                self.assertEqual(frontend.call_count, 2)
+                self.assertTrue(all(call.kwargs["updating"] for call in frontend.call_args_list))
+                replace_config.assert_not_called()
+                self.assertEqual(self.config.read_bytes(), original)
+                self.assertEqual(self.receipt.read_text(), self.job.name)
+
     def test_failed_install_restores_live_file_only_after_candidate_stops(self):
         changes = []
 

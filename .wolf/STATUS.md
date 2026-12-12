@@ -4,11 +4,13 @@ _Updated 2026-12-12_
 
 ## 🚀 Next quest
 
-Investigate the later reported MCU timing shutdown and finish range and failure handling before automatic motion. Unhomed virtual SD and restricted recovery remain open.
+Review the owner-operated stationary reliability update. Investigate host scheduling before autonomous motion. Unhomed virtual SD and restricted recovery remain open.
 
 ## Context
+- The second X seek missed its step deadline. The MCU shutdown preceded cleanup errors. GC duration is unknown. See docs/ARTSY_TIMING.md. Range and failure changes are tested off-device only.
 - Persistent UART update passed. Both saved references, XY publication, BDsensor Z, cold START_PRINT and the already-homed cube passed on the normal host. Owner accepted motion qualitatively. See docs/ARTSY_NATIVE_ACCEPTANCE.md for measurements and later expanded limits.
 - Native learning now supports reference-free per-axis sampling, review, rejection and deliberate relearning. Explicit staging and native SAVE_CONFIG persist a reviewed median and separate measurement/working-range metadata.
+### Earlier development and trial history
 - The cold-start report recorded X273.625 mm against 273.425 mm (+0.200 mm) and Y240.8125 mm against 240.81875 mm (−0.00625 mm). Both passed the existing 1 mm tolerance. The references and tolerance are unchanged.
 - The standalone read-only extra registers native status and an opt-in G-code status command. Both public pins exercised disabled and enabled modes, ordinary G28 and probing in file output. Normal-host motion admission remains open.
 - Attended cold START_PRINT passed on 4f1f8c8. The saved default mesh loaded with XYZ unchanged at X91.240/Y118.500/Z0.280. The owner observed intended operation. Original Klipper recovered alone and Moonraker reconnected.

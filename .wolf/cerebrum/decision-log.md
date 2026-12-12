@@ -43,3 +43,4 @@
 
 - Develop Verified Homing for the normal Klipper host and existing Moonraker socket. Preserve the supervisor as a pinned diagnostic fixture and leave printing and heating to native Klipper.
 - 2026-12-12: Reuse the reviewed Phase 3B.2 tree for native cutover. Fence the experimental supervisor until hash-checked rollback and keep the live config path for Moonraker and SAVE_CONFIG.
+- 2026-12-12: Keep comparison tolerance separate from owner working limits and search extension. Require learned and fresh span support and actual release fit. Native learning establishes no coordinate. Preserve existing calibration and expanded limits. No automatic restricted recovery from span alone.
