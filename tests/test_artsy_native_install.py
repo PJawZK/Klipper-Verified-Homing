@@ -1,3 +1,4 @@
+import json
 import os
 from subprocess import TimeoutExpired
 from pathlib import Path
@@ -37,12 +38,12 @@ class NativeConfigTest(unittest.TestCase):
         with self.assertRaises(installer.checks.TrialError):
             installer.edit_config(installer.edit_config(CONFIG_TEXT))
 
-    def test_copy_and_parser_timeout_name_the_operation_without_logging_payload(self):
+    def test_patch_and_parser_timeout_name_the_operation_without_logging_payload(self):
         expired = TimeoutExpired(["private argument"], 35)
         with patch.object(installer.subprocess, "run", side_effect=expired):
-            with self.assertRaisesRegex(installer.checks.TrialError, "^copy verified host runtime klippy timed out after 60s$"):
-                installer.as_owner("/usr/bin/cp", "-a", "/private", deadline=60,
-                                   operation="copy verified host runtime klippy")
+            with self.assertRaisesRegex(installer.checks.TrialError, "^apply reviewed patch timed out after 12s$"):
+                installer.as_owner("/usr/bin/git", "apply", "/private", deadline=12,
+                                   operation="apply reviewed patch")
             with self.assertRaisesRegex(installer.checks.TrialError, "^parse proposed config timed out after 35s$"):
                 installer.parsed_config(Path("/private"), b"private config", proposed=True)
 
@@ -68,6 +69,7 @@ class NativeRollbackTest(unittest.TestCase):
         (job / "original-mode.json").write_text(f"[384, {os.getuid()}, {os.getgid()}]")
         (job / "native-dropin.txt").write_text("[Service]\n")
         (job / "launch-ready").touch()
+        (job / "cutover-armed").touch()
         self.job = job
         self.config = root / "printer.cfg"
         self.config.write_text("candidate or later SAVE_CONFIG contents\n")
@@ -75,7 +77,10 @@ class NativeRollbackTest(unittest.TestCase):
         self.drop.write_text("[Service]\n")
         self.receipt = root / "transaction"
         self.receipt.write_text(job.name)
-        ctx = patch.multiple(installer, ROOT=root, CONFIG=self.config, DROP=self.drop, RECEIPT=self.receipt)
+        self.mask = root / "trial.service"
+        self.mask.symlink_to("/dev/null")
+        ctx = patch.multiple(installer, ROOT=root, CONFIG=self.config, DROP=self.drop,
+                             RECEIPT=self.receipt, SUPERVISOR_MASK=self.mask)
         ctx.start()
         self.addCleanup(ctx.stop)
 
@@ -88,12 +93,14 @@ class NativeRollbackTest(unittest.TestCase):
                 self.assertIn("candidate", self.config.read_text())
 
         with (patch.object(installer.checks, "systemctl", side_effect=ctl),
+              patch.object(installer.checks, "property_of", return_value="masked"),
               patch.object(installer.checks, "stopped", return_value=True),
               patch.object(installer.checks, "klippy_processes", return_value=set()),
               patch.object(installer, "start", return_value=42),
               patch.object(installer.checks, "check_moonraker") as moonraker):
             installer.rollback(self.job, automatic=True)
-        self.assertEqual(changes, ["stop", "daemon-reload"])
+        self.assertEqual(changes, ["stop", "daemon-reload", "daemon-reload"])
+        self.assertFalse(self.mask.is_symlink())
         self.assertEqual(self.config.read_text(), CONFIG_TEXT)
         self.assertFalse(self.drop.exists())
         self.assertFalse(self.receipt.exists())
@@ -114,9 +121,15 @@ class NativeRollbackTest(unittest.TestCase):
     def test_install_checks_normal_restart_and_keeps_same_config_path(self):
         self.receipt.unlink()
         self.drop.unlink()
+        self.mask.unlink()
         self.config.write_text(CONFIG_TEXT)
         self.job.joinpath("installed").unlink(missing_ok=True)
         source = self.config.parent / "new-source"
+        helper = source / "klippy/chelper/c_helper.so"
+        helper.parent.mkdir(parents=True)
+        helper.touch()
+        (self.job / "source-hashes.json").write_text(json.dumps({
+            "helper": installer.digest(helper), "helper_mtime": helper.stat().st_mtime_ns}))
         running = {"extruder": {"nozzle_diameter": "0.6"}}
         settings = {"bdsensor": {}, "shaketune": {},
                     "virtual_sdcard": {"path": str(self.config.parent.parent / "gcodes")}}
@@ -137,13 +150,14 @@ class NativeRollbackTest(unittest.TestCase):
               patch.object(installer, "compare_live_config"),
               patch.object(installer, "parsed_config", side_effect=[running, expected]),
               patch.object(installer.checks, "systemctl", side_effect=ctl),
+              patch.object(installer.checks, "property_of", return_value="masked"),
               patch.object(installer.checks, "stopped", return_value=True),
               patch.object(installer.checks, "klippy_processes", return_value=set()),
               patch.object(installer, "start", return_value=20),
               patch.object(installer.checks, "ready", return_value=21),
               patch.object(installer, "verify_frontend", return_value=100.) as frontend):
             installer.install(self.job)
-        self.assertEqual(changes, ["cat", "stop", "daemon-reload"])
+        self.assertEqual(changes, ["cat", "daemon-reload", "stop", "daemon-reload"])
         self.assertIn(str(self.config), self.drop.read_text())
         self.assertIn(str(installer.SOCKET), self.drop.read_text())
         self.assertIn("[verified_homing]", self.config.read_text())
@@ -158,3 +172,69 @@ class NativeRollbackTest(unittest.TestCase):
             installer.rollback(self.job, automatic=True)
         ctl.assert_not_called()
         self.assertTrue(self.receipt.exists())
+
+
+    def test_pre_cutover_failure_reverses_stage_without_restarting_original(self):
+        (self.job / "cutover-armed").unlink()
+        with (patch.object(installer, "baseline"),
+              patch.object(installer, "restore_stage") as restore,
+              patch.object(installer.checks, "systemctl") as ctl):
+            installer.rollback(self.job, automatic=True)
+        restore.assert_called_once_with(self.job)
+        ctl.assert_called_once_with("daemon-reload")
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse(self.mask.is_symlink())
+
+
+class StageRollbackTest(unittest.TestCase):
+    def test_experimental_supervisor_cannot_submit_or_read_staged_files(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            mask = root / "supervisor.service"
+            mask.symlink_to("/dev/null")
+            with (patch.multiple(installer.checks, STATE=root / "trial", NATIVE_MASK=mask),
+                  patch.object(installer.checks, "start_supervisor") as start,
+                  patch.object(installer.checks, "check_inputs") as check_inputs):
+                with self.assertRaisesRegex(installer.checks.TrialError, "Native installation owns"):
+                    installer.checks.submit("unused", "attempt")
+                with self.assertRaisesRegex(installer.checks.TrialError, "Native installation owns"):
+                    installer.checks.switch()
+            start.assert_not_called()
+            check_inputs.assert_not_called()
+
+    def test_reverse_patch_stack_removes_only_matching_modules(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            job = folder / "job"
+            job.mkdir()
+            source = folder / "stage"
+            source.mkdir()
+            file = source / "tracked.py"
+            states = []
+            for value in ("old", "intermediate", "new"):
+                file.write_text(value + "\n")
+                states.append({file.name: installer.digest(file)})
+            digest = {}
+            for name, old, new in zip(installer.PATCHES, ("old", "intermediate"),
+                                      ("intermediate", "new")):
+                patch_path = job / name
+                patch_path.write_text(f"--- a/tracked.py\n+++ b/tracked.py\n@@ -1 +1 @@\n-{old}\n+{new}\n")
+                digest[name] = installer.digest(patch_path)
+            module = source / "added.py"
+            module.write_text("reviewed")
+            (job / "source-hashes.json").write_text(json.dumps({
+                "states": states, "patches": digest,
+                "modules": {module.name: installer.digest(module)},
+            }))
+            with (patch.object(installer.checks, "NEW_SRC", source),
+                  patch.object(installer, "as_owner", side_effect=lambda *a, **k:
+                               installer.action(*map(str, a), **k))):
+                module.write_text("unexpected edit")
+                with self.assertRaisesRegex(installer.checks.TrialError, "Staged module differs"):
+                    installer.restore_stage(job)
+                self.assertEqual(file.read_text(), "new\n")
+                module.write_text("reviewed")
+                installer.restore_stage(job)
+                installer.restore_stage(job)
+            self.assertEqual(file.read_text(), "old\n")
+            self.assertFalse(module.exists())

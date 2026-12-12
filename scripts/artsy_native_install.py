@@ -2,11 +2,14 @@
 
 from configparser import RawConfigParser
 import fcntl
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import pwd
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -30,6 +33,13 @@ LOG = checks.ORIG_LOG
 SOCKET = checks.ORIG_SOCK
 RECEIPT = ROOT / "transaction"
 UNIT = "kvh-artsy-native-cutover"
+SUPERVISOR_MASK = BASE_UNIT.with_name(checks.SUPERVISOR)
+PATCHES = ("artsy-phase4a-legacy.patch", "native-verified-homing-legacy.patch")
+MODULES = {
+    "extra.py": "klippy/extras/verified_homing.py",
+    "kvh_pair_engine.py": "klippy/kvh_pair_engine.py",
+    "verified_homing.py": "klippy/verified_homing.py",
+}
 MANIFEST = (
     "artsy_native_install.py", "artsy_stationary_trial.py", "artsy-phase4a-legacy.patch",
     "native-verified-homing-legacy.patch", "extra.py", "kvh_pair_engine.py", "verified_homing.py",
@@ -193,62 +203,114 @@ def idle_state(*, fresh=False, development=False):
     return config, settings, telemetry["identity"]
 
 
+def digest(path):
+    if not os.path.lexists(path):
+        return None
+    require(path.is_file() and not path.is_symlink() and path.parent.resolve() == path.parent,
+            f"Unsafe staged file: {path.name}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def apply_patch(source, patch, *, reverse=False, owner=True, paths=()):
+    label = ("reverse " if reverse else "apply ") + patch.name
+    args = ["/usr/bin/git", "-C", source, "apply"]
+    if reverse:
+        args.append("--reverse")
+    args.extend(f"--include={path}" for path in paths)
+    run = as_owner if owner else action
+    run(*args, "--check", patch, deadline=12, operation=f"check {label}")
+    run(*args, patch, deadline=12, operation=label)
+
+
 def stage(job):
-    native = checks.HOME / "KVH-Preparation" / ("native-candidate-" + job.name)
-    source = native / "klipper"
-    require(not os.path.lexists(native), "Native staging destination already exists")
-    require(checks.command("/usr/bin/git", "-C", str(checks.NEW_SRC), "rev-parse", "HEAD",
-                           as_user=True) == checks.REVISION, "Staged source revision differs")
+    source = checks.NEW_SRC
+    require(as_owner("/usr/bin/git", "-C", source, "rev-parse", "HEAD",
+                     capture_output=True, deadline=12, operation="verify staged revision"
+                     ).stdout.decode().strip() == checks.REVISION, "Staged source revision differs")
     print("Preflight: verify staged tracked code and add-on fingerprints", flush=True)
     require(not checks.candidate_tracked_changes(), "Staged tracked files differ")
-    # Staged config is intentionally unused. Check the reviewed add-on inputs.
-    import hashlib
-    for name, digest in checks.INPUTS.items():
+    for name, expected in checks.INPUTS.items():
         if name.startswith(("addons/", "klipper/")):
             path = checks.STAGED / name
-            require(path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest,
+            require(path.is_file() and digest(path.resolve()) == expected,
                     f"Reviewed staged add-on differs: {name}")
-    require(checks.NEW_PY.is_file(), "Staged Python environment is missing")
-    # The tracked tree is already checked against the exact pin above.
-    # Copy the host runtime without a checkout, repository metadata or firmware build tree.
-    as_owner("/usr/bin/mkdir", "-p", source / "lib", operation="create isolated native source directory")
-    for relative in ("klippy", "scripts", "COPYING", "lib/hub-ctrl"):
-        as_owner("/usr/bin/cp", "-a", checks.NEW_SRC / relative, source / relative,
-                 operation=f"copy verified host runtime {relative}")
-    as_owner("/usr/bin/cp", "-a", checks.STAGED / "addons", native / "addons",
-             operation="copy staged add-ons")
-    require((source / "klippy/extras/BDsensor.py").is_file()
-            and (source / "klippy/extras/shaketune").is_dir(),
-            "Reviewed add-ons do not resolve from the new host runtime")
-    marker = source / "klippy/.version"
-    require(not marker.is_symlink(), "Host version marker is redirected")
-    as_owner("/usr/bin/tee", marker, input=f"{checks.REVISION}-kvh-99e40be\n".encode(),
-             capture_output=True, operation="record pinned host version")
-    # Keep original loose extensions that are absent from the pinned candidate.
-    source_extras = checks.ORIG_SRC / "klippy/extras"
-    destination = source / "klippy/extras"
-    tracked = set(checks.command("/usr/bin/git", "-C", str(checks.ORIG_SRC), "ls-files",
-                                 "klippy/extras", as_user=True).splitlines())
-    for item in source_extras.iterdir():
-        if item.name != "__pycache__" and f"klippy/extras/{item.name}" not in tracked:
-            if not os.path.lexists(destination / item.name):
-                if item.is_symlink() and item.exists():
-                    as_owner("/usr/bin/ln", "-s", item.resolve(strict=True), destination / item.name)
-                else:
-                    as_owner("/usr/bin/cp", "-a", item, destination)
-    # Patches and modules are provided over the authenticated owner submission.
-    # Run source writes as the eventual service account.
-    for patch in ("artsy-phase4a-legacy.patch", "native-verified-homing-legacy.patch"):
-        as_owner("/usr/bin/env", f"GIT_CEILING_DIRECTORIES={native}", "/usr/bin/git",
-                 "-C", source, "apply", job / patch, operation=f"apply {patch}")
-    for payload, destination in (("extra.py", "extras/verified_homing.py"),
-                                 ("kvh_pair_engine.py", "kvh_pair_engine.py"),
-                                 ("verified_homing.py", "verified_homing.py")):
-        path = source / "klippy" / destination
-        require(not os.path.lexists(path), f"Candidate already supplies {destination}")
-        as_owner("/usr/bin/install", "-m", "0644", job / payload, path, operation=f"stage {payload}")
-
+    require((source / "klippy/extras/shaketune").resolve() == checks.STAGED / "addons/shaketune",
+            "Staged ShakeTune link differs")
+    require(checks.NEW_PY.is_file() and os.access(checks.NEW_PY, os.X_OK),
+            "Staged Python environment is missing")
+    helper = source / "klippy/chelper/c_helper.so"
+    helper_hash = digest(helper)
+    require(helper_hash is not None, "Staged compiled helper is missing")
+    helper_mtime = helper.stat().st_mtime_ns
+    require(all(path.stat().st_mtime_ns <= helper_mtime
+                for path in helper.parent.iterdir()
+                if path.suffix in {".c", ".h"} or path.name == "__init__.py"),
+            "Staged compiled helper is older than its inputs; startup would rebuild it")
+    require(all(digest(source / path) is None for path in MODULES.values()),
+            "Staged native module path already exists")
+    # Predict each patch state using only the five touched files. Record every
+    # state before writing to the live tree, including interrupted installs.
+    paths = sorted(checks.PHASE4A_CORE)
+    states = [{path: digest(source / path) for path in paths}]
+    with tempfile.TemporaryDirectory() as directory:
+        scratch = Path(directory)
+        for path in paths:
+            (scratch / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / path, scratch / path)
+        for name in PATCHES:
+            apply_patch(scratch, job / name, owner=False)
+            states.append({path: digest(scratch / path) for path in paths})
+    require(states[1] == checks.PHASE4A_CORE, "Phase 4A patch result differs from the reviewed hashes")
+    modules = {path: digest(job / name) for name, path in MODULES.items()}
+    atomic(job / "source-hashes.json", json.dumps({
+        "states": states, "modules": modules, "helper": helper_hash, "helper_mtime": helper_mtime,
+        "patches": {name: digest(job / name) for name in PATCHES},
+    }).encode(), 0o600)
+    for name, expected in zip(PATCHES, states[1:]):
+        apply_patch(source, job / name)
+        require(all(digest(source / path) == value for path, value in expected.items()),
+                f"Staged files differ after {name}")
+    owner = pwd.getpwnam("biqu")
+    for name, path in MODULES.items():
+        # Rename an entirely written module into place, so interruption leaves
+        # either the recorded bytes or an absent module.
+        atomic(source / path, (job / name).read_bytes(), 0o644, (owner.pw_uid, owner.pw_gid))
+        require(digest(source / path) == modules[path], f"Staged module differs: {path}")
+    require(digest(helper) == helper_hash and helper.stat().st_mtime_ns == helper_mtime,
+            "Staged compiled helper changed")
     return source
+
+
+def restore_stage(job):
+    receipt = job / "source-hashes.json"
+    if not receipt.exists():
+        return
+    record = json.loads(receipt.read_text())
+    source = checks.NEW_SRC
+    states = record["states"]
+    observed = {path: digest(source / path) for path in states[0]}
+    require(all(any(state[path] == value for state in states) for path, value in observed.items()),
+            "Staged patch hashes differ; reversal requires review")
+    for name in PATCHES:
+        require(digest(job / name) == record["patches"][name], f"Rollback patch differs: {name}")
+    for path, expected in record["modules"].items():
+        require(digest(source / path) in (None, expected),
+                f"Staged module differs; reversal requires review: {path}")
+    for path in record["modules"]:
+        (source / path).unlink(missing_ok=True)
+    for index in range(len(PATCHES), 0, -1):
+        # A killed git apply may have written only some of its files.
+        paths = [path for path, value in observed.items()
+                 if value == states[index][path] and value != states[index - 1][path]]
+        if paths:
+            apply_patch(source, job / PATCHES[index - 1], reverse=True, paths=paths)
+            for path in paths:
+                observed[path] = digest(source / path)
+                require(observed[path] == states[index - 1][path],
+                        f"Staged file differs after reversal: {path}")
+    require(observed == states[0], "Staged files did not return to the reviewed base")
+    print("PASS: staged patch and module files restored to recorded hashes", flush=True)
+
 
 def sd_path(settings):
     path = settings["virtual_sdcard"]["path"]
@@ -314,6 +376,13 @@ def install(job):
     (job / "original-mode.json").write_text(json.dumps(
         [stat.S_IMODE(mode.st_mode), mode.st_uid, mode.st_gid]))
     (job / "original-unit.txt").write_text(checks.systemctl("cat", ORIGINAL))
+    require(not os.path.lexists(SUPERVISOR_MASK), "Experimental supervisor unit path already exists")
+    atomic(RECEIPT, job.name.encode(), 0o600)
+    SUPERVISOR_MASK.symlink_to("/dev/null")
+    checks.systemctl("daemon-reload")
+    require(checks.property_of(checks.SUPERVISOR, "LoadState") == "masked",
+            "Experimental supervisor mask not confirmed")
+    require(baseline() == pid, "Original or experimental service changed before staging")
     source = stage(job)
     compare_live_config(parsed_config(source, original), running)
     expected_config = parsed_config(source, candidate, proposed=True)
@@ -331,7 +400,7 @@ def install(job):
                                    "-I", SOCKET.with_name("klippy.serial"), "-l", LOG, "-a", SOCKET)))
               + "\n")
     (job / "native-dropin.txt").write_text(dropin)
-    atomic(RECEIPT, job.name.encode(), 0o600)
+    atomic(job / "cutover-armed", b"yes\n", 0o600)
     print("Cutover armed: stopping original Klipper", flush=True)
     checks.systemctl("stop", ORIGINAL, deadline=20)
     require(checks.stopped(ORIGINAL) and not checks.klippy_processes(),
@@ -360,6 +429,11 @@ def install(job):
     verify_frontend(pid, observed)
     print("PASS: native restart through Moonraker returned ready on the normal socket", flush=True)
     print("PASS: all four MCUs ready, idle, heaters off, no axes homed", flush=True)
+    helper = source / "klippy/chelper/c_helper.so"
+    recorded = json.loads((job / "source-hashes.json").read_text())
+    require(digest(helper) == recorded["helper"]
+            and helper.stat().st_mtime_ns == recorded["helper_mtime"],
+            "Compiled helper changed during stationary startup")
     atomic(job / "installed", b"yes\n", 0o640)
 
 
@@ -372,33 +446,44 @@ def rollback(job, automatic=False):
     original = ROOT / attempt
     if automatic and (original != job or (job / "installed").exists()):
         return
-    if not automatic and not checks.stopped(ORIGINAL):
-        idle_state()
-    if os.path.lexists(DROP):
-        require(DROP.is_file() and not DROP.is_symlink()
-                and DROP.read_bytes() == (original / "native-dropin.txt").read_bytes(),
-                "Native service drop-in changed; rollback requires review")
-    checks.systemctl("stop", ORIGINAL, deadline=20)
-    require(checks.stopped(ORIGINAL) and not checks.klippy_processes(),
-            "Candidate stop unconfirmed; original remains stopped")
-    current = CONFIG.read_bytes()
-    previous = (original / "original.cfg").read_bytes()
-    if current != previous:
-        (job / "config-before-rollback.cfg").write_bytes(current)
-        # Keep later calibration/edits private and recoverable.
-        mode, uid, gid = json.loads((original / "original-mode.json").read_text())
-        atomic(CONFIG, previous, mode, (uid, gid))
-    (original / "launch-ready").unlink(missing_ok=True)
-    DROP.unlink(missing_ok=True)
+    if (original / "cutover-armed").exists():
+        if not automatic and not checks.stopped(ORIGINAL):
+            idle_state()
+        if os.path.lexists(DROP):
+            require(DROP.is_file() and not DROP.is_symlink()
+                    and DROP.read_bytes() == (original / "native-dropin.txt").read_bytes(),
+                    "Native service drop-in changed; rollback requires review")
+        checks.systemctl("stop", ORIGINAL, deadline=20)
+        require(checks.stopped(ORIGINAL) and not checks.klippy_processes(),
+                "Candidate stop unconfirmed; original remains stopped")
+        current = CONFIG.read_bytes()
+        previous = (original / "original.cfg").read_bytes()
+        if current != previous:
+            (job / "config-before-rollback.cfg").write_bytes(current)
+            # Keep later calibration/edits private and recoverable.
+            mode, uid, gid = json.loads((original / "original-mode.json").read_text())
+            atomic(CONFIG, previous, mode, (uid, gid))
+        (original / "launch-ready").unlink(missing_ok=True)
+        DROP.unlink(missing_ok=True)
+        checks.systemctl("daemon-reload")
+        pid = start(checks.ORIG_SRC, checks.ORIG_PY)
+        checks.check_moonraker(pid, 25)
+        require(CONFIG.read_bytes() == previous, "Restored config integrity differs")
+        (original / "cutover-armed").unlink()
+        print("PASS: original unit/config restored and Moonraker reconnected", flush=True)
+    else:
+        baseline()
+        print("Original Klipper stayed active; restoring staged inputs only.", flush=True)
+    restore_stage(original)
+    if os.path.lexists(SUPERVISOR_MASK):
+        require(SUPERVISOR_MASK.is_symlink() and os.readlink(SUPERVISOR_MASK) == "/dev/null",
+                "Experimental supervisor mask changed; rollback requires review")
+        SUPERVISOR_MASK.unlink()
     checks.systemctl("daemon-reload")
-    pid = start(checks.ORIG_SRC, checks.ORIG_PY)
-    checks.check_moonraker(pid, 25)
-    require(CONFIG.read_bytes() == previous, "Restored config integrity differs")
     RECEIPT.unlink()
-    print("PASS: original unit/config restored and Moonraker reconnected", flush=True)
 
 
-def submit(mode, attempt):
+def submit(mode, attempt, payload):
     require(mode in ("install", "rollback") and re.fullmatch(r"[a-f0-9]{32}", attempt),
             "Invalid action or attempt")
     account = pwd.getpwnam("biqu")
@@ -410,7 +495,7 @@ def submit(mode, attempt):
     job.mkdir(mode=0o750)
     os.chown(job, 0, account.pw_gid)
     job.chmod(0o750)
-    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|*") as archive:
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r|*") as archive:
         seen = set()
         for member in archive:
             require(member.name in MANIFEST and member.name not in seen and member.isfile()
@@ -418,6 +503,7 @@ def submit(mode, attempt):
             seen.add(member.name)
             atomic(job / member.name, archive.extractfile(member).read(), 0o640, (0, account.pw_gid))
         require(seen == set(MANIFEST), "Installer bundle is incomplete")
+    print("Submission: reviewed bundle stored", flush=True)
     worker = job / "artsy_native_install.py"
     command = f"/usr/bin/python3 -I -B {worker}"
     try:
@@ -427,7 +513,9 @@ def submit(mode, attempt):
         action("/usr/bin/systemd-run", "--quiet", "--no-block", f"--unit={UNIT}",
                "--property=Type=exec", "--property=RuntimeMaxSec=260s", "--property=TimeoutStopSec=130s",
                f"--property=ExecStopPost={command} finalize {mode} {job}",
-               "/usr/bin/python3", "-I", "-B", str(worker), "work", mode, str(job))
+               "/usr/bin/python3", "-I", "-B", str(worker), "work", mode, str(job),
+               operation="submit stationary cutover to systemd")
+        print("Submission: systemd accepted cutover job", flush=True)
     except Exception as error:
         # A concurrent worker may already have the unit, but cannot own this job.
         atomic(job / "report", (f"STOP: {checks.safe_error(error)}\nFINAL: submit-failed\n").encode(),
@@ -439,20 +527,25 @@ def submit(mode, attempt):
 def main():
     os.umask(0o077)
     require(os.geteuid() == 0, "Cutover worker requires the existing sudo authorization")
-    if len(sys.argv) == 4 and sys.argv[1] == "submit":
-        return submit(*sys.argv[2:])
     phase, mode, path = sys.argv[1:]
     job = Path(path)
     require(job.parent == ROOT and mode in ("install", "rollback")
             and phase in ("work", "finalize"), "Invalid cutover invocation")
     gid = pwd.getpwnam("biqu").pw_gid
-    with (ROOT / "lock").open("a") as lock, (job / "report").open("a", buffering=1) as report:
+    trial_lock = checks.STATE.with_name(f"{checks.STATE.name}.submit.lock")
+    fd = os.open(trial_lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+") as trial, (ROOT / "lock").open("a") as lock, (
+            job / "report").open("a", buffering=1) as report:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        metadata = os.fstat(trial.fileno())
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0
+                and not metadata.st_mode & 0o077, "Unsafe experimental supervisor lock")
         os.fchown(report.fileno(), 0, gid)
         os.fchmod(report.fileno(), 0o640)
         sys.stdout = sys.stderr = report
         if phase == "work":
             try:
+                fcntl.flock(trial, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 install(job) if mode == "install" else rollback(job)
             except Exception as error:
                 print("STOP:", checks.safe_error(error), flush=True)
@@ -468,6 +561,8 @@ def main():
             if mode == "install" and not success:
                 if not RECEIPT.exists():
                     print("Preflight ended before service or config changes were armed.", flush=True)
+                if RECEIPT.exists() and RECEIPT.read_text() == job.name:
+                    fcntl.flock(trial, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 rollback(job, automatic=True)
             result = ("installed-stationary" if mode == "install" else "rolled-back") if success else "failed"
         except Exception as error:

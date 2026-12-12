@@ -48,21 +48,34 @@ HASHES
     tar -czf payload.tar.gz artsy_native_install.py artsy_stationary_trial.py \
         artsy-phase4a-legacy.patch native-verified-homing-legacy.patch extra.py \
         kvh_pair_engine.py verified_homing.py
-    bootstrap='import io,subprocess,sys,tarfile,tempfile
+    payload=$(base64 -w0 payload.tar.gz)
+    bootstrap='import base64,io,runpy,sys,tarfile,tempfile
 from pathlib import Path
-payload=sys.stdin.buffer.read(1048577)
-assert 0<len(payload)<=1048576
+payload=base64.b64decode(sys.argv[1],validate=True)
+print("Submission: authenticated worker received",flush=True)
 with tempfile.TemporaryDirectory() as directory:
     with tarfile.open(fileobj=io.BytesIO(payload),mode="r:gz") as archive:
         for name in ("artsy_native_install.py","artsy_stationary_trial.py"):
             member=archive.getmember(name)
             assert member.isfile() and 0<member.size<=1048576
             Path(directory,name).write_bytes(archive.extractfile(member).read())
-    sys.exit(subprocess.run(["/usr/bin/python3","-I","-B",str(Path(directory,"artsy_native_install.py")),"submit",*sys.argv[1:]],input=payload).returncode)'
-    printf -v remote 'sudo -n /usr/bin/python3 -I -B -c %q %q %q' "$bootstrap" "$mode" "$attempt"
+    sys.path.insert(0,directory)
+    runpy.run_path(str(Path(directory,"artsy_native_install.py")))["submit"](*sys.argv[2:],payload)'
+    printf -v remote 'sudo -n /usr/bin/python3 -I -B -c %q %q %q %q' "$bootstrap" "$payload" "$mode" "$attempt"
+    # Linux limits each execve argument to 32 pages including its NUL.
+    # Use the 4 KiB page floor for both hosts and check the final SSH argument.
+    bytes=$(LC_ALL=C printf '%s' "$remote" | wc -c)
+    arg_max=$(getconf ARG_MAX)
+    env_bytes=$(env -0 | wc -c)
+    if (( bytes + 1 > 32 * 4096 || bytes + env_bytes + 8192 > arg_max )); then
+        printf 'STOP: encoded SSH command exceeds argument budget (%s bytes).\n' "$bytes" | tee -a "$report"
+        printf 'Private report: %s\n' "$report"
+        exit 2
+    fi
+    printf 'Submission: %s-byte encoded SSH command within argument budget.\n' "$bytes" | tee -a "$report"
     printf '%s\n' 'Be beside Artsy with the power cutoff within reach. Keep heaters off, virtual SD idle and all HBB buttons untouched.' \
         'SSH password entry authorizes this stationary service change. Normal firmware initialization will occur.'
-    if ! ssh "${ssh_args[@]}" -T -- "$target" "$remote" <payload.tar.gz 2>&1 | tee -a "$report"; then
+    if ! ssh "${ssh_args[@]}" -tt -- "$target" "$remote" </dev/null 2>&1 | tee -a "$report"; then
         printf '%s\n' 'Submission was not confirmed. Collecting by attempt ID without resubmitting.' | tee -a "$report"
     fi
 fi
@@ -72,7 +85,7 @@ for ((poll=0; poll<100; poll++)); do
     batch=yes
     if (( poll == 0 )); then batch=no; fi
     if ssh "${ssh_args[@]}" -o "BatchMode=$batch" -T -- "$target" "$collect" >result.txt 2>/dev/null; then
-        { printf 'Artsy native installation report\nAttempt: %s\n' "$attempt"; cat result.txt; } >"$report"
+        { printf '\nSystemd report for attempt %s\n' "$attempt"; cat result.txt; } >>"$report"
         cat result.txt
         printf '\nPrivate report: %s\n' "$report"
         grep -Eq '^FINAL: (installed-stationary|rolled-back)$' result.txt

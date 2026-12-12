@@ -28,6 +28,7 @@ ARMED = STATE / "rollback-armed"
 ORIGINAL = "klipper.service"
 CANDIDATE = "kvh-artsy-stationary-candidate.service"
 SUPERVISOR = "kvh-artsy-stationary-trial.service"
+NATIVE_MASK = Path("/etc/systemd/system") / SUPERVISOR
 HOME = Path("/home/biqu")
 STAGED = HOME / "KVH-Preparation/Phase-3B2/candidate"
 ORIG_SRC = HOME / "klipper"
@@ -1686,6 +1687,7 @@ def development_session(api, pid, motion_deadline, *, acceptance_key=""):
 
 
 def switch(phase4a=False, development=False):
+    require(not os.path.lexists(NATIVE_MASK), "Native installation owns the staged Klipper tree")
     motion_deadline = time.monotonic() + 19 * 60 if development else None
     require(not any(p.exists() for p in (DROPIN, FENCE, ARMED)), "An earlier trial fence exists")
     require(property_of(CANDIDATE, "LoadState") == "not-found" and not queued(CANDIDATE),
@@ -1865,6 +1867,7 @@ def submit(payload, attempt, phase4a=False, development=False):
         require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
                 and not metadata.st_mode & 0o077, "Unsafe trial submission lock")
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(not os.path.lexists(NATIVE_MASK), "Native installation owns the staged Klipper tree")
         if development:
             start_supervisor(payload, attempt, phase4a=True, development=True)
         elif phase4a:

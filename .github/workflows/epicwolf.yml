@@ -24,7 +24,9 @@ jobs:
       - name: Artsy legacy Python compatibility
         run: python -B -m unittest discover -s tests -v
       - name: Check attended launcher syntax
-        run: bash -n scripts/artsy_stationary_trial.sh
+        run: |
+          bash -n scripts/artsy_stationary_trial.sh
+          bash -n scripts/artsy_native_install.sh
       - name: Ensure derived state is not tracked
         run: |
           test -z "$(git ls-files .wolf/buglog.json .wolf/anatomy.md .wolf/anatomy-index.json .wolf/hooks/sessions .wolf/hooks/session-identities)"
