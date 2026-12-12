@@ -2,6 +2,9 @@
 """Opt-in Klipper entry point for native verified homing."""
 
 import json
+import gc
+import logging
+import time
 
 
 def travel_comparison(minimum, maximum, learned, measured):
@@ -58,6 +61,7 @@ class VerifiedHoming:
             gcode.register_command("VERIFIED_HOMING_STATUS", self.cmd_VERIFIED_HOMING_STATUS,
                                    desc="Show native homing geometry and Verified Homing availability")
             if self.motion_configured:
+                self.printer.register_event_handler("klippy:notify_mcu_shutdown", self._mcu_shutdown)
                 gcode.register_command("VERIFIED_HOME", self.cmd_VERIFIED_HOME,
                                        desc="Verify selected CoreXY axes in explicit order")
                 gcode.register_command("VERIFIED_HOMING_LEARN", self.cmd_VERIFIED_HOMING_LEARN,
@@ -157,6 +161,46 @@ class VerifiedHoming:
             self._report_travel(gcmd, axis, travel_comparison(
                 minimum, maximum, policy.learned, self.latest_measured.get(axis)))
 
+    def _mcu_shutdown(self, message, details):
+        if self._active is not None and message == "MCU shutdown" and details.get("reason"):
+            self._shutdown_reason = "MCU '%s' shutdown: %s" % (
+                details.get("mcu", "unknown"), details["reason"])
+
+    def _failure(self, axis, report, error):
+        legs = report.get("legs", [])
+        leg = legs[-1] if legs else {}
+        stage = report.get("stage", "admission")
+        if stage in ("first", "second"):
+            stage += " " + leg.get("phase", "preparation")
+        errors = list(leg.get("errors", []))
+        chain = []
+        while error is not None and error not in chain:
+            chain.append(error)
+            error = error.__cause__ or error.__context__
+        causes = [str(exc) or type(exc).__name__ for exc in reversed(chain)]
+        if self._shutdown_reason:
+            primary = self._shutdown_reason
+        elif errors and errors[0][0] not in ("cleanup", "endstop cancellation"):
+            primary = errors[0][1]
+            stage = report["stage"] + " " + errors[0][0]
+        else:
+            primary = causes[0]
+        secondary = []
+        for phase, reason in errors + [("exception", reason) for reason in causes]:
+            if reason != primary and reason not in secondary:
+                secondary.append(reason)
+        restores = [row for key in ("uart", "homing_uart") for row in leg.get(key, [])
+                    if row[-3] == "restore"]
+        bad = [row[-2] for row in restores if row[-1] == "unconfirmed"]
+        restoration = ("unconfirmed: " + ", ".join(bad) if bad else
+                       "confirmed" if restores and leg.get("leg_confirmed") else
+                       "no writes" if not leg.get("uart") and not leg.get("homing_uart")
+                       else "unconfirmed")
+        return dict(axis=axis, result="failed", phase=stage, reason=primary, secondary=secondary,
+                    driver_restoration=restoration, reference_valid=False,
+                    shutdown=self.printer.is_shutdown(), commanded_span=report.get("commanded_span"),
+                    generation2=report.get("generation2"))
+
     def _run_pair(self, gcmd, axis, index, policy, *, learning):
         from greenlet import getcurrent
         from kvh_pair_engine import observe_pair
@@ -168,6 +212,16 @@ class VerifiedHoming:
         self.last = {"axis": axis, "result": "learning" if learning else "running"}
         report = {}
         self.save_eligible.discard(axis)
+        self._shutdown_reason = None
+
+        def record_gc(phase, info):
+            if info["generation"] == 2:
+                if phase == "start":
+                    report["generation2"] = {"start": time.monotonic()}
+                elif "generation2" in report:
+                    report["generation2"]["end"] = time.monotonic()
+
+        gc.callbacks.append(record_gc)
         try:
             observe_pair(printer, None, report, policy.ceiling, policy.ceiling,
                          adaptive=policy, verification=capability, publish=not learning,
@@ -180,12 +234,19 @@ class VerifiedHoming:
                 raise gcmd.error("Verified reference was not accepted")
         except Exception as error:
             self.failed_axis = axis
-            self.last = {"axis": axis, "result": "failed", "reason": str(error),
-                         "commanded_span": report.get("commanded_span")}
             if not report.get("safe_to_rollback"):
                 printer.invoke_shutdown("Verified homing cleanup or position unconfirmed")
-            raise gcmd.error(str(error))
+            self.last = failure = self._failure(axis, report, error)
+            logging.exception("Verified homing failure %s", failure)
+            message = "Verified %s failed during %s. Primary: %s" % (
+                axis.upper(), failure["phase"], failure["reason"])
+            if failure["secondary"]:
+                message += "\nSecondary: " + " | ".join(failure["secondary"])
+            message += "\nDriver restoration: %s. Reference invalid. Shutdown: %s" % (
+                failure["driver_restoration"], failure["shutdown"])
+            raise gcmd.error(message) from error
         finally:
+            gc.callbacks.remove(record_gc)
             if self._valid_pair(report):
                 self.latest_measured[axis] = report["commanded_span"]
             printer._kvh_command_active = False
@@ -340,7 +401,7 @@ class VerifiedHoming:
             return {"enabled": False, "state": "disabled", "axes": {}}
         toolhead = self.printer.lookup_object("toolhead", None)
         if toolhead is None or self.printer.get_state_message()[1] != "ready":
-            return {"enabled": True, "state": "host_unavailable", "axes": {}}
+            return {"enabled": True, "state": "host_unavailable", "axes": {}, "last": self.last}
         kin = toolhead.get_kinematics()
         if kin.__class__.__module__ != "kinematics.corexy":
             return {"enabled": True, "state": "unsupported_kinematics", "axes": {}}

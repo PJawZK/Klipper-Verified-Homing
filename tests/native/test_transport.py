@@ -223,6 +223,53 @@ class HomingUARTTests(unittest.TestCase):
         uart.mcu_uart.reg_write.assert_not_called()
 
 
+    @unittest.skipUnless(NATIVE_UART, "requires native patch")
+    def test_motion_and_multiple_cleanup_failures(self):
+        import gc
+        import runpy
+        from pathlib import Path
+        from extras.homing import HomingMove
+        extra = runpy.run_path(str(Path(__file__).resolve().parents[2]
+                                   / "extras/verified_homing.py"))["VerifiedHoming"]
+        for shutdown in (False, True):
+            host = Mock(command_error=ValueError)
+            host.is_shutdown.return_value = False
+            host.invoke_shutdown.side_effect = lambda msg: setattr(host.is_shutdown, "return_value", True)
+            vh = extra.__new__(extra)
+            vh.printer, vh.homing_current, vh.save_eligible = host, None, set()
+            move = HomingMove(host, [], toolhead=Mock())
+            endstop = Mock()
+            endstop.home_cancel.side_effect = ValueError("disable timeout")
+            move._armed_endstops.append(endstop)
+            cleanup = Mock(side_effect=ValueError("restore timeout"))
+            move.add_cleanup(cleanup)
+            move._homing_move = Mock(side_effect=ValueError("primary motion fault"))
+
+            def observe(printer, token, report, *args, **kwargs):
+                leg = dict(errors=[], homing_uart=[("restore", "TPWMTHRS", "unconfirmed")])
+                report.update(stage="second", legs=[leg], safe_to_rollback=False)
+                move.verified_errors = leg["errors"]
+                gc.collect(2)
+                if shutdown:
+                    vh._mcu_shutdown("MCU shutdown", dict(mcu="mcu", reason="Timer too close"))
+                move.homing_move([1, 0, 0], 75)
+
+            callbacks = list(gc.callbacks)
+            with patch.dict(sys.modules, kvh_pair_engine=Mock(observe_pair=observe)), self.assertLogs():
+                with self.assertRaisesRegex(ValueError, "Verified X failed"):
+                    vh._run_pair(Mock(error=ValueError), "x", 0, Mock(), learning=True)
+            self.assertEqual(gc.callbacks, callbacks)
+            self.assertIn("end", vh.last["generation2"])
+            self.assertIn("Timer too close" if shutdown else "primary motion fault", vh.last["reason"])
+            self.assertIn("disable timeout", vh.last["secondary"])
+            self.assertIn("restore timeout", vh.last["secondary"])
+            self.assertIn("TPWMTHRS", vh.last["driver_restoration"])
+            self.assertTrue(vh.last["shutdown"])
+            self.assertFalse(vh.last["reference_valid"])
+            self.assertFalse(host._kvh_command_active)
+            endstop.home_cancel.assert_called_once()
+            cleanup.assert_called_once()
+
     def test_busy_uart_does_not_wait_or_send(self):
         self.driver.mutex.test.return_value = True
         with self.assertRaisesRegex(ValueError, "bus is busy"):

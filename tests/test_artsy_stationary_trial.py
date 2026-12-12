@@ -959,6 +959,14 @@ class StartupLogGateTest(unittest.TestCase):
                             and "configured=4/4" in call.args[0] and "errno=11/EAGAIN" in call.args[0]
                             for call in report.call_args_list))
 
+    def test_fatal_traceback_keeps_exception_without_source(self):
+        log = ('Traceback (most recent call last):\n  File "private", line 3\n'
+               '    private_statement()\nValueError: invalid configuration\n')
+        _, allowed, error = trial.startup_progress(log, native_update=True)
+        self.assertFalse(allowed)
+        self.assertIn("ValueError: invalid configuration", error)
+        self.assertNotIn("private", error)
+
     def test_explicit_config_error_aborts_before_connect(self):
         with (patch.object(trial, "read_startup_tail", return_value="Config error\nTraceback ..."),
               patch.object(trial, "rpc") as rpc, patch.object(trial, "property_of", return_value="25"),

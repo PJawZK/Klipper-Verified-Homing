@@ -62,3 +62,65 @@
          reactor = self.printer.get_reactor()
          while True:
              if getattr(self.mcu_uart, "homing_unconfirmed", False):
+--- a/klippy/extras/homing.py
++++ b/klippy/extras/homing.py
+@@ -92,6 +92,9 @@
+         return self.cleanup_deadline() - 0.5 * mcu.RetryAsyncCommand.TIMEOUT_TIME
+     def add_cleanup(self, callback):
+         self._cleanup.append(callback)
++    def _note_verified_error(self, phase, error):
++        if hasattr(self, "verified_errors"):
++            self.verified_errors.append((phase, str(error)))
+     def _finish_cleanup(self):
+         failed = None
+         for endstop in reversed(self._armed_endstops):
+@@ -105,6 +108,7 @@
+                 else:
+                     cancel()
+             except Exception as e:
++                self._note_verified_error("endstop cancellation", e)
+                 logging.exception("Homing endstop cancellation failed")
+                 failed = e
+         self._armed_endstops.clear()
+@@ -112,6 +116,7 @@
+             try:
+                 callback()
+             except Exception as e:
++                self._note_verified_error("cleanup", e)
+                 logging.exception("Homing cleanup failed")
+                 failed = e
+         self._cleanup.clear()
+@@ -144,6 +149,9 @@
+             try:
+                 result = self._homing_move(movepos, speed, probe_pos,
+                                            triggered, check_triggered)
++            except Exception as exc:
++                self._note_verified_error("seek", exc)
++                raise
+             finally:
+                 self._finish_cleanup()
+             if ref is not None:
+@@ -195,6 +203,7 @@
+                 self.toolhead.drip_move(movepos, speed, all_endstop_trigger,
+                                         homing_ref=self._homing_ref)
+         except self.printer.command_error as e:
++            self._note_verified_error("motion", e)
+             error = "Error during homing move: %s" % (str(e),)
+         # Wait for endstops to trigger
+         trigger_times = {}
+@@ -206,6 +215,7 @@
+                 else:
+                     trigger_time = mcu_endstop.home_wait(move_end_print_time)
+             except self.printer.command_error as e:
++                self._note_verified_error("endstop wait", e)
+                 if error is None:
+                     error = "Error during homing %s: %s" % (name, str(e))
+                 continue
+@@ -214,6 +224,7 @@
+                 trigger_times[name] = trigger_time
+             elif check_triggered and error is None:
+                 error = "No trigger on %s after full movement" % (name,)
++                self._note_verified_error("trigger", error)
+         self.confirmed_triggers = frozenset(trigger_times)
+         # Determine stepper halt positions
+         self.toolhead.flush_step_generation()

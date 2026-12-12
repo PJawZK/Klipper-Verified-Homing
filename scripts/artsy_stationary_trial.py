@@ -310,6 +310,14 @@ def startup_progress(text, since=None, *, native_update=False):
             if line.startswith(("Config error", "Protocol error", "MCU error during connect",
                                 "Unhandled exception during", "Transition to shutdown state:",
                                 "Traceback (most recent call last):")):
+                # Keep the fatal gate. Include the exception, without copying
+                # stack frames, source statements or the rest of the log.
+                for detail in lines[index + 1:index + 65]:
+                    if not detail.strip() or detail.startswith((" ", "Traceback (")):
+                        continue
+                    if re.match(r"^[A-Za-z_][.\w]*:", detail):
+                        line += " " + detail[:300]
+                    break
                 return milestone, False, line
             if line.startswith(("Starting Klippy", "Start printer at")):
                 milestone = "Klippy process starting"

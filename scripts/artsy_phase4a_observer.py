@@ -239,6 +239,9 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
     native_completed = False
     try:
         move = HomingMove(printer, endstops, homing_ref=ref)
+        if native:
+            move.verified_errors = report.setdefault("errors", [])
+            report["phase"] = "motor enable"
         if expected_start is not None:
             if own_reference:
                 _assert_pair_start(printer, toolhead, ref, motors, expected_start, expected_provenance)
@@ -251,6 +254,7 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
         report["current_before"] = {
             motor: [d.get_status()[key] for key in ("run_current", "hold_current")]
             for motor, d in drivers.items()}
+        report["phase"] = "current preparation"
         report["current_applied"] = {}
         try:
             for motor, driver in drivers.items():
@@ -268,6 +272,7 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
                 report["pair_start_verified"] = True
             target = toolhead.get_position(homing_ref=ref)
             target[axis] += direction * budget
+            report["phase"] = "seek"
             move.homing_move(target, speed, probe_pos=True,
                              check_triggered=getattr(ref, "verification_pair", False))
             native_completed = True
@@ -516,6 +521,8 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
         report.update(outcome="pair_observed", stage="complete")
         completed = True
         if verification is not None and not learning and (axis == 1 or publish or adaptive.learned is not None):
+            if native:
+                report["stage"] = "comparison"
             measured = report["commanded_span"]
             verdict = adaptive.assess(measured, complete=True, cleanup_confirmed=True,
                                       limit_coincident=report["limit_coincident"])
@@ -531,6 +538,8 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
                 if abs(from_trigger[other]) > 1.e-9:
                     raise printer.command_error("Invalid final release accounting")
                 info = rail.get_homing_info()
+                if native:
+                    report["stage"] = "publication"
                 position = released_position(
                     adaptive, info.position_endstop, 1 if info.positive_dir else -1,
                     second["direction"], measured, from_trigger[axis], require_working_fit=native or axis == 0,
