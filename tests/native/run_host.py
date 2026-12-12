@@ -211,6 +211,8 @@ def check_native_verified_command(printer, calibration=False):
         def drip(target, *args, **kwargs):
             from greenlet import greenlet
 
+            if "homing_ref" not in kwargs:
+                return native_drip(target, *args, **kwargs)
             assert all(run < 0.75 for run, _ in current())
             ref = kwargs["homing_ref"]
             axis = ref.axis
@@ -253,12 +255,45 @@ def check_native_verified_command(printer, calibration=False):
             assert current() == original_current
             gcode.run_script_from_command("G1 X100 Y100 F600")
             assert toolhead.get_position()[:2] == [100., 100.]
+        # Install only a fixture policy. Product code has no autonomous policy.
+        from types import SimpleNamespace
+        allowed = True
+        decisions = []
+
+        def allows_axis(index):
+            decisions.append(index)
+            return allowed
+
+        printer.add_object("verified_homing_reachability", SimpleNamespace(allows_axis=allows_axis))
+        with patch.object(toolhead, "drip_move", side_effect=drip):
+            for command, axes in (("G28 Y", [1]), ("G28 X", [0]), ("G28 Y X", [0, 1])):
+                decisions.clear()
+                captured.clear()
+                gcode.run_script_from_command(command)
+                assert decisions == axes
+                assert [axis for axis, _ in captured] == [
+                    "xy"[axis] for axis in axes for _ in range(2)]
+            allowed = False
+            captured.clear()
+            expect_error(printer, "clearance is unconfirmed",
+                         lambda: gcode.run_script_from_command("G28 X"))
+            assert captured == []
+            with patch.object(sd, "current_file", object()):
+                expect_error(printer, "idle virtual SD",
+                             lambda: gcode.run_script_from_command("G28 Y"))
+            allowed = True
+            captured.clear()
+            gcode.run_script_from_command("G28")
+            assert [axis for axis, _ in captured] == ["x", "x", "y", "y"]
+            assert toolhead.get_status(now())["homed_axes"] == "xyz"
+        decisions.clear()
         gcode.run_script_from_command("G28 Z\nG1 Z10 F240\nPROBE")
         assert toolhead.get_status(now())["homed_axes"] == "xyz"
+        assert decisions == []
         reject = True
         with patch.object(gcode, "is_fileinput", False), patch.object(toolhead, "drip_move", side_effect=drip):
             expect_error(printer, "does not match", lambda: gcode.run_script_from_command(
-                "VERIFIED_HOME AXES=Y CLEARANCE=1"))
+                "G28 Y"))
             assert toolhead.get_status(now())["homed_axes"] == "xz"
             status = extra.get_status(now())
             assert status["last"]["result"] == "failed"
@@ -602,7 +637,7 @@ def main():
     parser.add_argument("--fail-restore", action="store_true")
     parser.add_argument("--verify", nargs=2, metavar=("AXIS", "SCENARIO"))
     parser.add_argument("--readiness", action="store_true")
-    parser.add_argument("--native-kvh", choices=("disabled", "preview", "motion", "motion-safe-z", "motion-override", "motion-reverse", "motion-calibration"))
+    parser.add_argument("--native-kvh", choices=("disabled", "preview", "motion", "motion-safe-z", "motion-override", "motion-reverse", "motion-calibration", "motion-rename"))
     parser.add_argument("--artsy-start-macros", type=Path, help="trusted private Artsy macro export")
     args = parser.parse_args()
     native_motion = (args.native_kvh or "").startswith("motion")
@@ -679,6 +714,13 @@ gcode:
 axes: xyz
 gcode:
     G28 {rawparams}
+"""
+            elif args.native_kvh == "motion-rename":
+                config_text += """
+[gcode_macro G28]
+rename_existing: G28.1
+gcode:
+    G28.1 {rawparams}
 """
         if args.verify and args.verify[1] == "artsy-accept-command-xy":
             config_text += "\n[gcode_macro TEST_VERIFY_Y]\ngcode:\n    KVH_VERIFY_Y\n"

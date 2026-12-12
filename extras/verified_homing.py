@@ -87,7 +87,7 @@ class VerifiedHoming:
     def admits_calibration_save(self):
         return bool(self.staged) and self.failed_axis is None and self._idle()
 
-    def _motion_context(self, gcmd):
+    def _motion_context(self, gcmd, *, require_clearance=True):
         printer = self.printer
         toolhead = printer.lookup_object("toolhead")
         gcode = printer.lookup_object("gcode")
@@ -96,7 +96,7 @@ class VerifiedHoming:
             raise gcmd.error("Normal-host private-reference support is unavailable")
         if not self._idle() or not gcode.get_mutex().test():
             raise gcmd.error("Verified homing requires exclusive G-code dispatch and idle virtual SD")
-        if gcmd.get_int("CLEARANCE", 0) != 1:
+        if require_clearance and gcmd.get_int("CLEARANCE", 0) != 1:
             raise gcmd.error("Establish physical clearance for every selected seek and release")
         kin = toolhead.get_kinematics()
         if kin.__class__.__module__ != "kinematics.corexy":
@@ -117,10 +117,30 @@ class VerifiedHoming:
 
         return min(motor.get_step_dist() for motor in context[-2].values())
 
+    def handles_g28(self, rails, axes):
+        if not self.motion_configured or len(axes) != 1 or axes[0] not in (0, 1):
+            return False
+        policy = self.printer.lookup_object("verified_homing_reachability", None)
+        if policy is None or "xy"[axes[0]] not in self.axis_options:
+            return False
+        kin = self.printer.lookup_object("toolhead").get_kinematics()
+        return (kin.__class__.__module__ == "kinematics.corexy"
+                and rails == [kin.rails[axes[0]]])
+
+    def home_g28_axis(self, gcmd, index):
+        kin = self._motion_context(gcmd, require_clearance=False)
+        # This policy must check live geometry for this axis without moving.
+        policy = self.printer.lookup_object("verified_homing_reachability")
+        if not policy.allows_axis(index):
+            raise gcmd.error("Verified G28 axis clearance is unconfirmed")
+        self._verify_axes(gcmd, kin, "xy"[index])
+
     def cmd_VERIFIED_HOME(self, gcmd):
-        printer = self.printer
         kin = self._motion_context(gcmd)
-        axes = gcmd.get("AXES").lower()
+        self._verify_axes(gcmd, kin, gcmd.get("AXES").lower())
+
+    def _verify_axes(self, gcmd, kin, axes):
+        printer = self.printer
         if (not axes or len(set(axes)) != len(axes)
                 or any(axis not in self.calibration for axis in axes)):
             raise gcmd.error("AXES must list each calibrated axis once, in the intended order")
