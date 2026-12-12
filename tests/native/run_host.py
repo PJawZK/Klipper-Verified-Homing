@@ -717,7 +717,7 @@ def main():
                 repo = extra.parents[1]
                 shutil.copy2(repo / "scripts/artsy_phase4a_observer.py", source / "kvh_pair_engine.py")
                 shutil.copy2(repo / "offline/verified_homing.py", source)
-                shutil.copy2(repo / "extras/artsy_verified_homing.py", source / "extras")
+                shutil.copy2(repo / "extras/verified_homing_reachability.py", source / "extras")
         sys.path.insert(0, str(source))
         import klippy
 
@@ -776,7 +776,8 @@ gcode:
             if args.native_kvh == "motion-calibration":
                 config_text = config_text.replace("y_reference: 241\n", "")
             if args.native_kvh == "motion-reverse":
-                config_text = config_text.replace("second_homing_speed: 75", "second_homing_speed: 42")
+                config_text = config_text.replace("second_homing_speed: 75", "second_homing_speed: 82")
+                config_text = config_text.replace("homing_retract_speed: 20", "homing_retract_speed: 90")
                 config_text = config_text.replace("position_endstop: -34", "position_endstop: 249.5")
                 config_text = config_text.replace("position_endstop: 238.5", "position_endstop: 0")
             if args.native_kvh == "motion-safe-z":

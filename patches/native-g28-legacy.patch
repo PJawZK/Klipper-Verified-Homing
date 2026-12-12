@@ -34,8 +34,13 @@
          # Register g-code commands
          gcode = self.printer.lookup_object('gcode')
          gcode.register_command('G28', self.cmd_G28)
-@@ -388,10 +408,14 @@
+@@ -386,12 +406,19 @@
+                 axes.append(pos)
+         if not axes:
              axes = [0, 1, 2]
++        extra = self.printer.lookup_object("verified_homing", None)
++        if extra is not None:
++            axes = extra.order_g28_axes(axes)
          homing_state = Homing(self.printer)
          homing_state.set_axes(axes)
 +        homing_state.verified_g28_command = gcmd

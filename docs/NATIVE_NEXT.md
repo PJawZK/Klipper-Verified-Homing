@@ -31,3 +31,27 @@ For Artsy, keep homing_speed at 75 and homing_retract_dist at 0 in the existing 
 The Artsy verified branch preserves Y-first combined requests, Y118.5 and X118.5 parks and native G28 Z. It checks clearance before the override can provisionally set Z. The attended verified branch uses the physically established clearance instead of the stock forced Z0 and lift. Use G28 Y C1 or G28 X C1 only after establishing physical clearance. C1 is a single-letter G-code parameter on this legacy parser. X needs trusted Y inside the configured corridor. Y needs trusted clear X or an attended declaration from unhomed X. A trusted restricted X is rejected even with C1. Machine-coordinate parks do not depend on G90 or G92. XY/Z requests require the missing XY coordinate to be established first. YZ additionally requires X at the reviewed park. Z-only and disabled behavior continue through the existing native override branch.
 
 For physical acceptance, first review the actual macro and configuration diff and confirm compatibility with the saved calibration. Establish real nozzle clearance and clear X before an attended G28 Y C1. Confirm one pair and the Y park before G28 X C1. Confirm one pair, the X park and driver run/hold restoration, then exercise the reviewed combined path and BDsensor Z. Check denied starts offline and keep restricted recovery and unhomed START_PRINT for separate stages. The current stationary updater remains pinned to the prior accepted installation and does not carry this proposed config.
+
+## Generalized machine policy
+
+Use optional [verified_homing_reachability] with g28_mode: policy. The Artsy example uses this section and the generic policy. Unrestricted and stock G28 still work without it. The policy covers managed G28 and explicit trusted recovery. VERIFIED_HOME and learning remain attended diagnostics with their existing clearance declaration.
+
+| Option for either x or y | Meaning |
+|---|---|
+| axis_clearance_min / axis_clearance_max | Open interval on the orthogonal coordinate in which this axis has full travel. Either end can be omitted. |
+| axis_corridor_min / axis_corridor_max | Open interval on this axis required while homing the orthogonal axis. This conservatively assumes the opposite seek can cross the restriction. Use either end independently or omit both. |
+| axis_park / axis_park_speed | Optional machine-coordinate park and its speed, applied after verification. Both values are required when a park is configured. |
+| homing_order | Optional xy or yx. Omit for native ordering. Existing wrappers may select and sequence individual G28 calls. |
+| require_clearance | Require an attended C1 declaration for each managed motion. Even with C1 a known restricted coordinate blocks a full seek. |
+| guard_override | Run the machine gate before homing_override can force coordinates or execute a wrapper. The template can inspect verified_xy. |
+| allow_trusted_recovery | Optional explicit VERIFIED_RECOVER AXIS=X or Y C=1. Off by default. |
+
+Every configured rule applies. A known restriction is inferred from trusted orthogonal position. Recovery additionally requires a trusted coordinate inside the restricted axis's configured corridor, verified travel of the escape axis, and its configured park in the clear region. The verifier rechecks the full travel gate after escape, then verifies the requested axis. Untrusted geometry and short-span classification cannot authorize recovery. No relative-motion recovery from an unknown restricted start is included.
+
+Independent release and second-seek speeds use their own configured values as phase-specific private move limits, bounded by the CoreXY toolhead max_velocity. The pinned planner retains its normal acceleration checks. Earlier sections describe the original prototype and its first-seek cap, which this patch supersedes.
+
+### Source update and configuration acceptance
+
+The targeted update takes the previously accepted 575f17b installation and rehearses the incremental patch and combined receipt rollback on a scratch copy. It updates three core source files and the existing module payload, and adds the generic reachability extra. Source acceptance checks the unchanged live configuration and saved calibration before any config migration. Keep G28 in stock mode until reviewing and merging the proposed Artsy configuration. With the old zero-retract configuration, explicit native verified motion requires the release settings before use.
+
+Merge config/artsy-verified-g28.cfg into the existing Artsy configuration rather than appending a second homing_override. Keep the saved XY references, native speed, zero native retract and 0.7 A homing current. Apply the 75 mm/s second seek, 5 mm verified release, 20 mm/s retract speed and one-second settle settings above. The example uses Y clearance above X=-14, Y corridor (59,176), parks at 118.5 and Y-before-X order. Trusted recovery remains disabled in this example. After stationary acceptance, follow the attended Y, X and combined BDsensor Z checks before considering recovery. A separate physical characterization is required to attempt recovery from an untrusted start.

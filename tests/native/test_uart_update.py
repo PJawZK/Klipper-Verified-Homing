@@ -85,6 +85,58 @@ class UpdateTest(unittest.TestCase):
                 worker.restore_stage(original)
                 self.assertEqual({p: worker.digest(source / p) for p in paths}, states[0])
 
+    def test_g28_update_rehearses_accepted_receipt_and_reverses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, original, job = [Path(directory, name) for name in ("source", "original", "job")]
+            for folder in (source, original, job):
+                folder.mkdir()
+            for name in worker.PATCHES:
+                shutil.copyfile(ROOT / "patches" / name, original / name)
+            for name in worker.G28_PATCHES:
+                shutil.copyfile(ROOT / "patches" / name, job / name)
+            paths = [*worker.checks.PHASE4A_CORE, worker.OVERRIDE]
+            for path in paths:
+                target = source / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(subprocess.check_output(["git", "-C", PIN, "show", "HEAD:" + path]))
+            base = {path: worker.digest(source / path) for path in paths}
+            states = []
+            for name in (None, *worker.PATCHES):
+                if name:
+                    worker.apply_patch(source, original / name, owner=False)
+                states.append({path: worker.digest(source / path) for path in worker.checks.PHASE4A_CORE})
+            helper = source / "klippy/chelper/c_helper.so"
+            helper.parent.mkdir()
+            helper.write_bytes(b"unchanged")
+            for name, module in zip(worker.G28_MODULES, (
+                    "extras/verified_homing.py", "scripts/artsy_phase4a_observer.py",
+                    "offline/verified_homing.py", "extras/verified_homing_reachability.py")):
+                shutil.copyfile(ROOT / module, job / name)
+            for path in worker.MODULES.values():
+                (source / path).write_bytes(b"previous")
+            receipt = original / "source-hashes.json"
+            receipt.write_text(json.dumps(dict(
+                states=states, patches={p: worker.digest(original / p) for p in worker.PATCHES},
+                helper=worker.digest(helper), helper_mtime=helper.stat().st_mtime_ns,
+                modules={p: worker.digest(source / p) for p in worker.MODULES.values()})))
+            prior = receipt.read_bytes()
+            new_module = source / worker.G28_MODULES[worker.REACHABILITY]
+            with patch.object(worker.checks, "NEW_SRC", source), patch.object(worker, "as_owner", worker.action):
+                worker.prepare_update(job, original)
+                new_module.write_bytes((job / worker.REACHABILITY).read_bytes())
+                worker.replace_update(job, original, reverse=True)
+                self.assertFalse(new_module.exists())
+                self.assertEqual(receipt.read_bytes(), prior)
+                worker.replace_update(job, original)
+                self.assertTrue(new_module.is_file())
+                worker.replace_update(job, original, reverse=True)
+                self.assertFalse(new_module.exists())
+                self.assertEqual(receipt.read_bytes(), prior)
+                worker.replace_update(job, original)
+                worker.restore_stage(original)
+                self.assertFalse(new_module.exists())
+                self.assertEqual({p: worker.digest(source / p) for p in paths}, base)
+
 
 if __name__ == "__main__":
     unittest.main()

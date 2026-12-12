@@ -1,6 +1,7 @@
 """One-time reversible Artsy service cutover. No motion or heater commands."""
 
 from configparser import RawConfigParser
+import difflib
 import fcntl
 import hashlib
 import io
@@ -44,6 +45,12 @@ MANIFEST = (
     "artsy_native_install.py", "artsy_stationary_trial.py", "artsy-phase4a-legacy.patch",
     "native-verified-homing-legacy.patch", "extra.py", "kvh_pair_engine.py", "verified_homing.py",
 )
+
+G28_PATCHES = ("native-g28-legacy.patch", "native-motion-speeds-legacy.patch",
+               "artsy-verified-g28-legacy.patch")
+REACHABILITY = "verified_homing_reachability.py"
+G28_MODULES = {**MODULES, REACHABILITY: "klippy/extras/" + REACHABILITY}
+G28_MANIFEST = MANIFEST + G28_PATCHES + (REACHABILITY,)
 
 OPTIONS = {
     "enabled": "true", "x_extension": "19", "x_tolerance": "1",
@@ -577,15 +584,26 @@ def rollback(job, automatic=False):
 
 HOMING = "klippy/extras/homing.py"
 OLD_NATIVE = "770602279bd30297fe0fac05bfa9d6905eacdcde9f9d5f00dfecbf69e676f364"
+ACTIVE_NATIVE = "75c5d6f1efcf429ce9f6befa479c680628fefba5e3797092182b7430f23aa530"
+OVERRIDE = "klippy/extras/homing_override.py"
+OVERRIDE_BASE = "22b2d6915fe96575e3bc38ba1dc2e8ab2c9773cf002607e097eca63e0074f15e"
+G28_HASHES = {
+    "klippy/toolhead.py": "b0cb137a1b04fa449af47bc8edf51154f94b62d20cf70f0691fc6e46fd3f8170",
+    HOMING: "aa65411dc9a8c41ecd2423fe6c9128586772e4a90d854e04d52bb29439f1ebd2",
+    OVERRIDE: "be51267933aa4a617d5af9862b7d373fa9ad5eabf38d35259f3d4ded2ad6c3e5",
+}
 NEW_HOMING = "a1c7e913dc8958aceaf105baf7a5090a2cc0dac063501ef7c3c583c552657c43"
 
 
 def check_installed(original):
     source = checks.NEW_SRC
     record = json.loads((original / "source-hashes.json").read_text())
-    require(record["states"][1] == checks.PHASE4A_CORE
-            and set(record["states"][2]) == set(checks.PHASE4A_CORE)
-            and set(record["modules"]) == set(MODULES.values()), "Unexpected staged manifest")
+    extended = OVERRIDE in record["states"][1]
+    expected_base = {**checks.PHASE4A_CORE, OVERRIDE: OVERRIDE_BASE} if extended else checks.PHASE4A_CORE
+    modules = G28_MODULES if extended else MODULES
+    require(record["states"][1] == expected_base
+            and set(record["states"][2]) == set(expected_base)
+            and set(record["modules"]) == set(modules.values()), "Unexpected staged manifest")
     for path, expected in {**record["states"][2], **record["modules"]}.items():
         require(expected and digest(source / path) == expected, f"Installed file differs: {path}")
     for name in PATCHES:
@@ -604,8 +622,71 @@ def update_files(original):
     return files
 
 
+def g28_update_files(original):
+    files = {name: checks.NEW_SRC / path for name, path in G28_MODULES.items()}
+    files.update({f"new-{Path(path).name}": checks.NEW_SRC / path for path in G28_HASHES})
+    files.update({"new-rollback-patch": original / PATCHES[1],
+                  "new-receipt": original / "source-hashes.json"})
+    return files
+
+
+def prepare_g28_update(job, original, record):
+    source = checks.NEW_SRC
+    require(record["patches"][PATCHES[1]] == ACTIVE_NATIVE
+            and record["states"][2][HOMING] == NEW_HOMING
+            and digest(source / OVERRIDE) == OVERRIDE_BASE
+            and digest(source / G28_MODULES[REACHABILITY]) is None,
+            "Expected the accepted stationary reliability installation")
+    for state in record["states"]:
+        state[OVERRIDE] = OVERRIDE_BASE
+    with tempfile.TemporaryDirectory() as directory:
+        scratch = Path(directory)
+        for path in record["states"][2]:
+            target = scratch / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / path, target)
+        for name in G28_PATCHES:
+            apply_patch(scratch, job / name, owner=False)
+        for path, expected in G28_HASHES.items():
+            require(digest(scratch / path) == expected, f"G28 patch result differs: {path}")
+            atomic(job / f"new-{Path(path).name}", (scratch / path).read_bytes(), 0o600)
+        # Reconstruct the verified Phase 4A state, then derive one complete
+        # reverse patch for the original receipt's two-stage rollback.
+        final = {path: (scratch / path).read_bytes() for path in record["states"][2]}
+        for name in reversed(G28_PATCHES):
+            apply_patch(scratch, job / name, owner=False, reverse=True)
+        apply_patch(scratch, original / PATCHES[1], owner=False, reverse=True)
+        combined = job / "new-rollback-patch"
+        patch_lines = []
+        for path, expected in record["states"][1].items():
+            require(digest(scratch / path) == expected, f"G28 baseline reversal differs: {path}")
+            patch_lines.extend(difflib.diff_bytes(
+                difflib.unified_diff, (scratch / path).read_bytes().splitlines(keepends=True),
+                final[path].splitlines(keepends=True), ("a/" + path).encode(), ("b/" + path).encode()))
+        atomic(combined, b"".join(patch_lines), 0o600)
+        apply_patch(scratch, combined, owner=False)
+        record["states"][2].update(G28_HASHES)
+        require(all(digest(scratch / path) == expected for path, expected in record["states"][2].items()),
+                "Combined G28 rollback patch does not reproduce the reviewed source")
+        apply_patch(scratch, combined, owner=False, reverse=True)
+        require(all(digest(scratch / path) == expected for path, expected in record["states"][1].items()),
+                "Combined G28 reverse patch does not restore the reviewed source")
+        record["patches"][PATCHES[1]] = digest(combined)
+    for name, path in G28_MODULES.items():
+        compile((job / name).read_bytes(), path, "exec")
+        record["modules"][path] = digest(job / name)
+    atomic(job / "new-receipt", json.dumps(record).encode(), 0o600)
+    for name, path in g28_update_files(original).items():
+        if name != REACHABILITY:
+            atomic(job / ("old-" + name), path.read_bytes(), 0o600)
+    check_installed(original)
+
+
 def prepare_update(job, original):
     record = check_installed(original)
+    if (job / REACHABILITY).exists():
+        prepare_g28_update(job, original, record)
+        return
     patch = original / PATCHES[1]
     replacement = job / patch.name
     require(record["patches"][patch.name] == OLD_NATIVE
@@ -640,14 +721,22 @@ def stop_native(original):
 
 
 def replace_update(job, original, reverse=False):
-    for new, path in update_files(original).items():
+    files = g28_update_files(original) if (job / REACHABILITY).exists() else update_files(original)
+    for new, path in files.items():
         old = job / ("old-" + new)
         replacement = job / new
         allowed = (digest(old), digest(replacement)) if reverse else (digest(old),)
         require(digest(path) in allowed, f"Unexpected update state: {path.name}")
-        info = path.stat()
-        atomic(path, (old if reverse else replacement).read_bytes(), stat.S_IMODE(info.st_mode),
-               (info.st_uid, info.st_gid))
+        if new == REACHABILITY:
+            if reverse:
+                path.unlink(missing_ok=True)
+            else:
+                owner = (checks.NEW_SRC / "klippy/extras/verified_homing.py").stat()
+                atomic(path, replacement.read_bytes(), 0o644, (owner.st_uid, owner.st_gid))
+        else:
+            info = path.stat()
+            atomic(path, (old if reverse else replacement).read_bytes(), stat.S_IMODE(info.st_mode),
+                   (info.st_uid, info.st_gid))
     check_installed(original)
 
 
@@ -709,14 +798,15 @@ def submit(mode, attempt, payload):
     job.mkdir(mode=0o750)
     os.chown(job, 0, account.pw_gid)
     job.chmod(0o750)
+    manifest = G28_MANIFEST if mode == "update" else MANIFEST
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r|*") as archive:
         seen = set()
         for member in archive:
-            require(member.name in MANIFEST and member.name not in seen and member.isfile()
+            require(member.name in manifest and member.name not in seen and member.isfile()
                     and 0 < member.size <= 1024 * 1024, "Invalid installer bundle")
             seen.add(member.name)
             atomic(job / member.name, archive.extractfile(member).read(), 0o640, (0, account.pw_gid))
-        require(seen == set(MANIFEST), "Installer bundle is incomplete")
+        require(seen == set(manifest), "Installer bundle is incomplete")
     print("Submission: reviewed bundle stored", flush=True)
     worker = job / "artsy_native_install.py"
     command = f"/usr/bin/python3 -I -B {worker}"

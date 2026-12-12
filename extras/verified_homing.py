@@ -152,6 +152,14 @@ class VerifiedHoming:
             raise self.printer.command_error("Verified G28 received an unsupported rail")
         return True
 
+    def order_g28_axes(self, axes):
+        if self.enabled and self.g28_mode == "policy":
+            policy = self.printer.lookup_object("verified_homing_reachability")
+            order = getattr(policy, "ordered_axes", None)
+            if order is not None:
+                return order(axes)
+        return axes
+
     def home_g28_axis(self, gcmd, index):
         kin = self._motion_context(gcmd, require_clearance=False)
         if self.g28_mode == "policy":
@@ -159,6 +167,10 @@ class VerifiedHoming:
             if not policy.allows_axis(index, gcmd):
                 raise gcmd.error("Verified G28 axis clearance is unconfirmed")
         self._verify_axes(gcmd, kin, "xy"[index])
+        if self.g28_mode == "policy":
+            after_axis = getattr(policy, "after_axis", None)
+            if after_axis is not None:
+                after_axis(index, gcmd)
 
     def _release_parameters(self, axis, rail, error):
         info = rail.get_homing_info()
@@ -168,10 +180,15 @@ class VerifiedHoming:
         if not math.isfinite(distance) or distance <= 0.:
             raise error("Verified %s requires positive homing_retract_dist or %s_release_distance"
                         % (axis.upper(), axis))
-        if (not all(math.isfinite(value) for value in (info.speed, info.retract_speed,
-                                                      info.second_homing_speed, self.release_settle))
-                or max(info.retract_speed, info.second_homing_speed) > info.speed):
-            raise error("Verified seek and release speeds must fit the native first-seek speed limit")
+        toolhead = self.printer.lookup_object("toolhead")
+        speeds = (info.speed, info.retract_speed, info.second_homing_speed)
+        if (not math.isfinite(self.release_settle)
+                or not all(math.isfinite(speed) and 0. < speed <= toolhead.max_velocity
+                           for speed in speeds)):
+            raise error("Verified X/Y seek and release speeds must fit max_velocity")
+        if (max(speeds) > info.speed
+                and not getattr(toolhead, "supports_verified_phase_speeds", False)):
+            raise error("Independent verified seek and release speeds require the native speed patch")
         return distance, info.retract_speed, self.release_settle
 
     def cmd_VERIFIED_HOME(self, gcmd):

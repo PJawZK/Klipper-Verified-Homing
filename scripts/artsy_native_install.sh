@@ -43,13 +43,29 @@ else
 f72c71834d64657583bf306717f0835c4d5b92947370dce8093a2e8d0ef95212  artsy_stationary_trial.py
 171fba6a0e8e36065ab19e46006545c25087246815a5227081c2d0cbe9205fea  artsy-phase4a-legacy.patch
 75c5d6f1efcf429ce9f6befa479c680628fefba5e3797092182b7430f23aa530  native-verified-homing-legacy.patch
-c28cf04be8403f688e3eeb1329b3a3f7a7e9a78aa8723e6148f5391b635d7dae  extra.py
-cc86f04537e6126d8c67b654dec5575e7d483409ee967a36e44f66b48dc61976  kvh_pair_engine.py
+060e4fd2b61dbb92e7897eed1c79f95380f7030d66bdbd2baf186b9e1a50d8be  extra.py
+66f868b054ea15ca3cd0fda33431f0c850f49172839a70103236b19ce7b7bb3b  kvh_pair_engine.py
 d23e00c09e3bb83505cddb80f786358b7e170942a3c3204de8433ff400583c3f  verified_homing.py
 HASHES
+    extension=()
+    if [[ $mode == update ]]; then
+        extension=(native-g28-legacy.patch native-motion-speeds-legacy.patch
+                   artsy-verified-g28-legacy.patch verified_homing_reachability.py)
+        for name in "${extension[@]}"; do
+            directory=patches
+            if [[ $name == *.py ]]; then directory=extras; fi
+            curl -fsSLo "$name" "$reviewed/$directory/$name"
+        done
+        sha256sum -c <<'HASHES'
+c8dadd563719c06d0604cb17b1bce2df846962ac581beb30583bae262fafbc63  native-g28-legacy.patch
+98d093ac165988fa0adf6ab61bef85a3f911786740a426bf0e95e015affba887  native-motion-speeds-legacy.patch
+f9c6fdac9d7ce34c71a32f39d605d103660a077acd6ed5976ea97e1eb3f8dd16  artsy-verified-g28-legacy.patch
+3d75e422209b735c26f3b35a0e139f2c43f99c87aef6f64b8faef51a7ddcddab  verified_homing_reachability.py
+HASHES
+    fi
     tar -czf payload.tar.gz artsy_native_install.py artsy_stationary_trial.py \
         artsy-phase4a-legacy.patch native-verified-homing-legacy.patch extra.py \
-        kvh_pair_engine.py verified_homing.py
+        kvh_pair_engine.py verified_homing.py "${extension[@]}"
     payload=$(base64 -w0 payload.tar.gz)
     bootstrap='import base64,io,runpy,sys,tarfile,tempfile
 from pathlib import Path
