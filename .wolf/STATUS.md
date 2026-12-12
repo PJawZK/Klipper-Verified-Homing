@@ -1,12 +1,48 @@
 # STATUS — Klipper Verified Homing
 
-_Updated 2026-12-10_
+_Updated 2026-12-12_
 
 ## 🚀 Next quest
 
-- Phase 4A physical Y+ repeatability is demonstrated at the unchanged pinned baseline `9a457a7`. On the separate `chatgpt/artsy-bidirectional-observation` branch, review the new standalone Y- and Y+ / bounded release / Y- observation implementation and branch CI. Do not merge or deploy before review. Obtain separate owner clearance and execution approval for Y- and the complete pair.
+Review the owner-operated stationary reliability update. Investigate host scheduling before autonomous motion. Unhomed virtual SD and restricted recovery remain open.
 
 ## Context
+- The second X seek missed its step deadline. The MCU shutdown preceded cleanup errors. GC duration is unknown. See docs/ARTSY_TIMING.md. Range and failure changes are tested off-device only.
+- Persistent UART update passed. Both saved references, XY publication, BDsensor Z, cold START_PRINT and the already-homed cube passed on the normal host. Owner accepted motion qualitatively. See docs/ARTSY_NATIVE_ACCEPTANCE.md for measurements and later expanded limits.
+- Native learning now supports reference-free per-axis sampling, review, rejection and deliberate relearning. Explicit staging and native SAVE_CONFIG persist a reviewed median and separate measurement/working-range metadata.
+### Earlier development and trial history
+- The cold-start report recorded X273.625 mm against 273.425 mm (+0.200 mm) and Y240.8125 mm against 240.81875 mm (−0.00625 mm). Both passed the existing 1 mm tolerance. The references and tolerance are unchanged.
+- The standalone read-only extra registers native status and an opt-in G-code status command. Both public pins exercised disabled and enabled modes, ordinary G28 and probing in file output. Normal-host motion admission remains open.
+- Attended cold START_PRINT passed on 4f1f8c8. The saved default mesh loaded with XYZ unchanged at X91.240/Y118.500/Z0.280. The owner observed intended operation. Original Klipper recovered alone and Moonraker reconnected.
+- The owner witnessed successful option 20 XY motion on 7113f2b. The report logged commanded spans of Y241.000 and X273.4125 mm, accepted readback X234.425/Y118.5 with both axes homed, restored XY current, and clean original-host/Moonraker rollback.
+- The owner confirmed the full attended cycle on debe950, including the inward park, 15 mm lift and native BDsensor Z approach. The candidate read back X91.240/Y118.500/Z0.280 with xyz homed and unchanged XY counters during Z. Original Klipper recovered alone and Moonraker reconnected.
+- The first X237 candidate stopped during configuration loading. Exact archived-config parsing showed that the include wrapper lost the main-file autosave BDsensor Z offset. The corrected candidate changes X maximum after normal parsing and preserves calibration.
+- The owner confirmed Artsy X−34 and candidate-only X237. Option 20 loads the inactive overlay and witnessed proposal, requires a fresh X comparison and reads back both homed axes before rollback. The witnessed run ended at XY.
+- Built and tested the offline X reference importer using the private witnessed Artsy report. It reproduced 273.425 mm and produces a candidate-only X limit overlay. Native print-handoff CI loads that overlay. A live candidate limit and a fresh comparison remain pending.
+- X commissioning logged two distinct witnessed samples, 273.4125 and 273.4375 mm, with clean rollback and no save action. The native XY-to-Z handoff passes with an isolated hypothetical reduced X rail. Live X acceptance remains blocked by the current X249.5 working limit.
+- The 273.4375 mm adaptive X run completed its motion. The interrupted rollback report confirmed original service running and candidate inactive. It stopped before readiness verification completed and contained no final result. The next launcher can archive that partial report after confirming original readiness and Moonraker live.
+- The first live combined sequence logged 273.4125 mm commanded X span and clean rollback. The owner observed no physical issue. A subsequent menu editing report showed literal Backspace control bytes. Interactive worker submission now requests a dedicated PTY.
+
+- The first live X− observation hit the intended contact at 142.6125 mm commanded within the 150 mm ceiling. The owner witnessed it. Y stayed at 118.5 mm, driver restoration passed, X stayed unhomed and original Klipper recovered.
+
+- Artsy option 16 passed: normal G-code accepted Y at 2.675 mm, issued G1 to Y118.5 and read back 118.5 before clean rollback. The commanded Y displacement was 115.825 mm.
+
+- Both automatic Y traverses accepted Y=2.675 mm, reached their commanded targets of 238.0 and 237.5 mm, and rolled back cleanly. The owner observed no apparent skipping. Exact physical clearance was unmeasured.
+
+- Live Y publication succeeded at 2.675 mm with owner observation. The original startup check stopped at a traceback header. Automatic read-only follow-up confirmed original Klippy ready alone, Moonraker connected and both fences gone. The traceback body was unavailable.
+
+- The attended retry passed Always double-check with two 240.8000 mm commanded spans and Auto with two independent 240.8125 mm spans. Cleanup, inward releases and original-host rollback were confirmed. The dedicated G-code command remains file-output-only. The attended supervisor may opt into a separate one-shot publication endpoint.
+- Auto passed the attended check. The first double-check run completed, then the supervisor stopped before run two while the idle timer was still in Printing. Original Klippy and Moonraker recovered. The fix requires Ready or Idle before run two within the existing telemetry window.
+
+- The attended reference-learning session completed four adaptive pairs, including each final 5 mm inward release. Commanded spans were 240.8125–240.8250 mm. Two operator-confirmed samples produced a 240.818750 mm comparison reference. A fresh run was consistent and rollback confirmed original Klippy ready alone and Moonraker connected.
+
+- Five attended adaptive observations returned commanded spans of 240.8000–240.8250 mm. The owner observed normal operation. Primary, CB1, EBB36 and HBB sampled zero invalid bytes, and HBB's nine cumulative retransmitted bytes were unchanged in the sample window. The previous rollback report specifically showed print standby and inactive virtual SD with the original host idle timer still in Printing. The follow-up confirmed original Klippy ready alone.
+
+- At the owner's request, adaptive Y uses the active span and the entered extension directly, without preset extension, tolerance or leg-distance caps. Independent and original paired menu actions retain their prior fixture bounds. The adaptive endpoint guard and observation-only behavior remain.
+
+- The first attended adaptive run accepted a 5 mm extension and 1 mm tolerance and previewed 243.5 mm. The first seek triggered at 119.10 mm, 0.15 mm before its 119.25 mm fixture limit, and the 0.25 mm guard ended the observation without release or reversal. Cleanup was confirmed. Later read-only recovery confirmed original Klippy ready alone and Moonraker connected. No calibration was learned.
+
+- The owner handoff records independent Y+ and Y− observations and a complete automated Y+ / release / Y− session on the bidirectional branch. The commanded span was 240.0125 mm against the 238.5 mm configured span. Both independent Y− triggers were four steps from the limit. The combined first leg was also near its limit. No coordinate acceptance or trusted learning followed.
 
 - 2026-12-10 owner reports: 101.45 mm Y+ trigger before 119.25 mm limit, zero commanded overrun, clean rollback; then three seeks at 116.40 / 36.40 / 81.20 mm in one candidate with 0 / 0 / 0.0125 mm commanded overrun. XY release/re-enable, driver restoration, MCU stop and untrusted Y confirmed. Final idle gate was unconfirmed; appended read-only check verified original Klippy ready alone, Moonraker connected and both fences absent. See docs/PHASE_4B_ARTSY_BIDIRECTIONAL_OBSERVATION.md.
 

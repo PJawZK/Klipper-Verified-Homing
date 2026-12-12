@@ -205,6 +205,9 @@ class StationaryTrialTest(unittest.TestCase):
               patch.object(trial, "rpc_once", side_effect=replies) as request):
             trial.switch(phase4a=True, development=True)
         self.assertEqual(self.events, [("stop", trial.ORIGINAL), ("launch", trial.CANDIDATE)])
+        candidate_readiness = next(call for call in self.ready.call_args_list
+                                   if call.args[0] == trial.CANDIDATE)
+        self.assertEqual(candidate_readiness.args[5], 40)
         trial.check_inputs.assert_called_once()
         saved = json.loads((trial.STATE / "baseline").read_text())
         self.assertEqual(saved["comms"]["mcu"]["bytes_invalid"], 25)
@@ -336,6 +339,33 @@ class StationaryTrialTest(unittest.TestCase):
                             for arg in self.submission))
         self.assertIn("--property=RuntimeMaxSec=110s", self.submission)
 
+    def test_interactive_supervisor_uses_pty_and_retains_rollback(self):
+        with (patch.object(trial, "STATE", trial.STATE / "interactive"),
+              patch.object(trial.os, "chown"), patch.object(Path, "chmod"),
+              patch.object(trial.pwd, "getpwnam") as account,
+              patch.object(trial.subprocess, "Popen") as invoke):
+            account.return_value.pw_gid = 1000
+            relay = invoke.return_value.__enter__.return_value
+            relay.poll.return_value = None
+            relay.returncode = 0
+
+            def finish_rollback(_delay):
+                relay.terminate.assert_not_called()
+                (trial.STATE / "result").write_text("session-complete\n")
+
+            relay.wait.side_effect = [trial.subprocess.TimeoutExpired("relay", 2), 0]
+            with patch.object(trial.time, "sleep", side_effect=finish_rollback):
+                trial.start_supervisor(base64.b64encode(b"example").decode(), "test",
+                                       phase4a=True, development=True)
+            relay.terminate.assert_called_once()
+        args = invoke.call_args.args[0]
+        self.assertIn("--pty", args)
+        self.assertNotIn("--pipe", args)
+        self.assertIn("--wait", args)
+        self.assertIn("--property=RuntimeMaxSec=20min", args)
+        self.assertTrue(any("ExecStopPost=" in arg and "rollback-session </dev/null >/dev/null" in arg
+                            for arg in args))
+
     def prior_abort(self):
         for name, data in {
             "worker.py": "# old worker\n",
@@ -404,6 +434,29 @@ class StationaryTrialTest(unittest.TestCase):
         }.items():
             (state / name).write_text(value)
 
+    def test_interrupted_rollback_report_requires_live_readiness_before_archival(self):
+        with tempfile.TemporaryDirectory() as parent:
+            state = Path(parent) / "trial"
+            state.mkdir()
+            self.previous_candidate_timeout(state)
+            (state / "result").unlink()
+            for name in ("development-session", "session-complete", "candidate-start"):
+                (state / name).touch()
+            with (state / "report").open("a") as report:
+                report.write("Rollback: candidate unit stopped. Checking Klippy process exclusivity.\n"
+                             "Rollback: original unit start completed; checking readiness and measurements.\n")
+            with (patch.object(trial, "STATE", state),
+                  patch.object(trial, "check_moonraker") as moonraker):
+                moonraker.side_effect = trial.TrialError("Moonraker unavailable")
+                with self.assertRaisesRegex(trial.TrialError, "Moonraker unavailable"):
+                    trial.archive_prior_attempt()
+                self.assertTrue(state.exists())
+                moonraker.side_effect = None
+                trial.archive_prior_attempt()
+            saved, = Path(parent).glob("trial.archived-*")
+            self.assertFalse((saved / "result").exists())
+            self.assertFalse(state.exists())
+
     def test_candidate_timeout_can_be_archived_after_verified_recovery(self):
         with tempfile.TemporaryDirectory() as parent:
             state = Path(parent) / "trial"
@@ -433,6 +486,30 @@ class StationaryTrialTest(unittest.TestCase):
         self.moonraker.assert_not_called()
         self.assertTrue(trial.FENCE.exists())
         self.assertEqual(self.events, [])
+
+
+class NativeZHandoffReceiptTest(unittest.TestCase):
+    def test_receipt_requires_matching_xyz_readback(self):
+        from scripts import artsy_phase4a_observer as observer
+
+        result = {"safe_to_rollback": True, "homed_axes": "xyz", "position": [91.24, 118.5, 0.7]}
+        for axes in ("xy", "xyz"):
+            with (self.subTest(axes=axes), tempfile.TemporaryDirectory() as directory,
+                  patch.dict(trial.sys.modules, {"observer": observer}),
+                  patch.object(trial, "STATE", Path(directory)),
+                  patch.object(trial, "rpc_once", return_value=result) as dispatch,
+                  patch.object(trial, "rpc", return_value={"status": {"toolhead": {
+                      "homed_axes": axes, "position": [*result["position"], 0.]}}})):
+                deadline = trial.time.monotonic() + 200
+                if axes == "xy":
+                    with self.assertRaisesRegex(trial.TrialError, "XYZ readback differs"):
+                        trial.live_z_handoff("socket", "key", deadline=deadline)
+                else:
+                    self.assertEqual(trial.live_z_handoff("socket", "key", deadline=deadline),
+                                     result["position"])
+                dispatch.assert_called_once_with("socket", observer.ENDPOINT_Z_HANDOFF,
+                                                 {"key": "key"}, timeout=135)
+                self.assertEqual((trial.STATE / "motion-pending").exists(), axes == "xy")
 
 
 class ManifestTest(unittest.TestCase):
@@ -596,6 +673,57 @@ class StatusGatesTest(unittest.TestCase):
         report.assert_any_call("Stationary gate:",
                                "Effective HBB pins or callback templates differ from the audited profile",
                                flush=True)
+
+    def test_idle_rollback_failure_reports_which_fields_failed(self):
+        self.status["idle_timeout"]["state"] = "Printing"
+        self.status["print_stats"]["state"] = "printing"
+        with (patch.object(trial, "rpc", return_value={"status": self.status}),
+              patch("builtins.print") as report,
+              self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed")):
+            trial.snapshot(trial.ORIG_SOCK, fresh_rollback=True)
+        report.assert_any_call(
+            "Stationary gate:", "Printer idle state is not confirmed (print_stats='printing', "
+            "idle_timeout='Printing', virtual_sd_active=False)", flush=True)
+
+    def test_fresh_rollback_waits_for_idle_timer_with_no_active_print(self):
+        boot = json.loads(json.dumps(self.status))
+        boot["idle_timeout"]["state"] = "Printing"
+        with (patch.object(trial, "rpc", side_effect=[{"status": boot}, {"status": self.status}]),
+              patch.object(trial.time, "sleep") as pause):
+            trial.settled_snapshot(trial.ORIG_SOCK, fresh_rollback=True)
+        pause.assert_called_once_with(0.5)
+
+    def test_fresh_native_waits_for_idle_and_stops_on_unsafe_status(self):
+        boot = json.loads(json.dumps(self.status))
+        boot["idle_timeout"]["state"] = "Printing"
+        with (patch.object(trial, "rpc", side_effect=[{"status": boot}, {"status": self.status}]),
+              patch.object(trial.time, "sleep") as pause):
+            trial.settled_snapshot(trial.ORIG_SOCK, True, fresh_observer=True)
+        pause.assert_called_once_with(0.5)
+        with (patch.object(trial, "rpc", return_value={"status": boot}),
+              patch.object(trial.time, "monotonic", side_effect=[0, 4]),
+              self.assertRaisesRegex(trial.TelemetryPending, "Fresh native")):
+            trial.settled_snapshot(trial.ORIG_SOCK, True, fresh_observer=True)
+        boot["virtual_sdcard"]["is_active"] = True
+        with (patch.object(trial, "rpc", return_value={"status": boot}),
+              self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed")):
+            trial.snapshot(trial.ORIG_SOCK, True, fresh_observer=True)
+
+    def test_adaptive_repeat_waits_for_motion_timer_and_still_requires_ready(self):
+        busy = json.loads(json.dumps(self.status))
+        busy["idle_timeout"]["state"] = "Printing"
+        with (patch.object(trial, "rpc", side_effect=[{"status": busy}, {"status": self.status}]),
+              patch.object(trial.time, "sleep") as pause):
+            trial.settled_snapshot(trial.NEW_SOCK, True, after_adaptive_run=True)
+        pause.assert_called_once_with(0.5)
+        with (patch.object(trial, "rpc", return_value={"status": busy}),
+              patch.object(trial.time, "monotonic", side_effect=[0, 4]),
+              self.assertRaises(trial.TelemetryPending)):
+            trial.settled_snapshot(trial.NEW_SOCK, True, after_adaptive_run=True)
+        busy["virtual_sdcard"]["is_active"] = True
+        with (patch.object(trial, "rpc", return_value={"status": busy}),
+              self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed")):
+            trial.snapshot(trial.NEW_SOCK, True, after_adaptive_run=True)
 
     def test_primary_baseline_is_original_development_only(self):
         self.status["mcu"]["last_stats"]["bytes_invalid"] = 25
@@ -788,6 +916,32 @@ class StartupLogGateTest(unittest.TestCase):
         self.configured = "\n".join(f"Configured MCU '{name}' (500 moves)"
                                     for name in ("mcu", "CB1", "EBB36", "HBB"))
 
+    def test_native_update_only_recognizes_bounded_pre_ready_button_errors(self):
+        trace = "\n".join(trial._HBB_STARTUP) + "\n"
+        prefix = self.configured + "\n"
+        observed = prefix + trace * 7
+        self.assertIsNotNone(trial.startup_progress(observed)[2])
+        self.assertEqual(trial.startup_progress(observed, native_update=True)[1:], (True, None))
+        for bad in (trace + prefix, observed + trace, observed + "Transition to shutdown state: MCU",
+                    prefix + trace.replace("button_callback", "other_callback"),
+                    prefix + trace.replace("Printer is not ready", "Printer is shutdown"),
+                    prefix + trace.replace("gcode.CommandError:", "ValueError:"),
+                    prefix + trace.split("Printer is")[0], observed + "Traceback (most recent call last):"):
+            with self.subTest(log=bad[-100:]):
+                self.assertIsNotNone(trial.startup_progress(bad, native_update=True)[2])
+
+    def test_native_update_button_exception_still_requires_live_ready(self):
+        log = self.configured + "\n" + "\n".join(trial._HBB_STARTUP)
+        info = dict(self.info, config_file=str(trial.ORIG_CFG))
+        with (patch.object(trial, "read_startup_tail", return_value=log),
+              patch.object(trial, "property_of", return_value="25"),
+              patch.object(trial, "klippy_processes", return_value={25}),
+              patch.object(trial, "rpc", side_effect=[dict(info, state="shutdown"), info])):
+            args = (trial.ORIGINAL, trial.NEW_SRC, trial.NEW_PY, trial.ORIG_CFG, trial.ORIG_SOCK, 3)
+            with self.assertRaisesRegex(trial.TrialError, "state=shutdown"):
+                trial.ready(*args, log=Path("attempt.log"), native_update=True)
+            self.assertEqual(trial.ready(*args, log=Path("attempt.log"), native_update=True), 25)
+
     def test_defers_socket_until_all_mcus_configured_and_retries_with_context(self):
         with (patch.object(trial, "read_startup_tail", side_effect=[
                     "Start printer at now\n===== Config file =====\n=======================\n",
@@ -804,6 +958,14 @@ class StartupLogGateTest(unittest.TestCase):
         self.assertTrue(any("startup_elapsed=" in call.args[0]
                             and "configured=4/4" in call.args[0] and "errno=11/EAGAIN" in call.args[0]
                             for call in report.call_args_list))
+
+    def test_fatal_traceback_keeps_exception_without_source(self):
+        log = ('Traceback (most recent call last):\n  File "private", line 3\n'
+               '    private_statement()\nValueError: invalid configuration\n')
+        _, allowed, error = trial.startup_progress(log, native_update=True)
+        self.assertFalse(allowed)
+        self.assertIn("ValueError: invalid configuration", error)
+        self.assertNotIn("private", error)
 
     def test_explicit_config_error_aborts_before_connect(self):
         with (patch.object(trial, "read_startup_tail", return_value="Config error\nTraceback ..."),

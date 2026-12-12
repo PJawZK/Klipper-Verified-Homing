@@ -16,3 +16,9 @@ Closed-loop control, replacement of StallGuard, arbitrary endstop support, autom
 
 ## Open decisions
 Tolerance, retry defaults, exact command/API, final endpoint reference policy, supported versions and safe search bounds are not frozen. Determine in source analysis.
+
+## Native integration acceptance
+
+- Extend Klipper's native homing, movement authorization, status and configuration interfaces. Preserve native G28, individual axis requests, homing direction and sequencing, homing_override, safe_z_home and macro composition. Ordinary homing remains available when verification is disabled, and unmanaged axes retain their normal behavior.
+- Use native parsed rail limits, speeds, driver settings and step geometry with their existing semantics. Add settings only for new verification behavior. Separate printer-specific reachability, positioning and recovery from the generic engine. The generic engine must support either sequencing order.
+- A supported installation should retain the existing Klipper host, Moonraker connection, Mainsail and KlipperScreen, configuration and normal print workflow. Use native G-code and status objects for opt-in verification and errors. Keep emergency stop and ordinary recovery available.

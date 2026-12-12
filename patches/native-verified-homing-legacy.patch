@@ -1,0 +1,126 @@
+--- a/klippy/toolhead.py
++++ b/klippy/toolhead.py
+@@ -521,8 +521,22 @@
+         if (self._homing_reference_rejected
+                 and command in ("STATUS", "RESTART", "FIRMWARE_RESTART")):
+             return
++        native_extra = self.printer.lookup_object("verified_homing", None)
++        if native_extra is not None and native_extra.motion_configured:
++            if command == "VERIFIED_HOMING_STATUS":
++                return
++            if self._homing_reference is None and self._homing_reference_rejected:
++                if command in ("VERIFIED_HOME", "VERIFIED_HOMING_LEARN",
++                               "VERIFIED_HOMING_STAGE_REFERENCE",
++                               "VERIFIED_HOMING_REJECT_REFERENCE"):
++                    return
++                if command == "SAVE_CONFIG" and native_extra.admits_calibration_save():
++                    return
+         self.check_homing_reference()
+ 
++    def supports_native_verified_homing(self):
++        return True
++
+     def begin_homing_reference(self, axis, limits, *, observation=None,
+                                observation_direction=None, observation_pair=False,
+                                verification=None, verification_direction=None):
+@@ -552,6 +566,12 @@
+             and verification is getattr(self.printer, "_artsy_y_verification", None)
+             and observation is None and not observation_pair
+             and observation_direction is None)
++        native_extra = self.printer.lookup_object("verified_homing", None)
++        native_pair = (native_extra is not None and verification is not None
++                       and observation is None and not observation_pair
++                       and observation_direction is None
++                       and native_extra.admits_reference(verification, axis))
++        verification_pair = verification_pair or native_pair
+         if verification is not None and not verification_pair:
+             raise self.printer.command_error("Y verification requires the authorized candidate")
+         if verification_direction is not None and (
+--- a/klippy/extras/tmc.py
++++ b/klippy/extras/tmc.py
+@@ -399,8 +399,10 @@
+         else:
+             cb = (lambda ev: self._do_disable(print_time))
+         completion = self.printer.get_reactor().register_callback(cb)
++        native_extra = self.printer.lookup_object("verified_homing", None)
+         if (getattr(self.printer, "_artsy_y_observation", None) is not None
+-                or getattr(self.printer, "_artsy_y_verification", None) is not None):
++                or getattr(self.printer, "_artsy_y_verification", None) is not None
++                or (native_extra is not None and native_extra.motion_configured)):
+             self._artsy_enable_completion = completion
+     def _handle_connect(self):
+         # Check if using step on both edges optimization
+--- a/klippy/extras/tmc_uart.py
++++ b/klippy/extras/tmc_uart.py
+@@ -272,7 +272,8 @@
+     def _await_observer_homing_bus(self, deadline):
+-        if getattr(self.printer, "_artsy_y_observation", None) is None:
++        if (getattr(self.printer, "_artsy_y_observation", None) is None
++                and getattr(self.printer, "_kvh_command_active", False) is not True):
+             self._check_homing_bus()
+             return
+         reactor = self.printer.get_reactor()
+         while True:
+             if getattr(self.mcu_uart, "homing_unconfirmed", False):
+--- a/klippy/extras/homing.py
++++ b/klippy/extras/homing.py
+@@ -92,6 +92,9 @@
+         return self.cleanup_deadline() - 0.5 * mcu.RetryAsyncCommand.TIMEOUT_TIME
+     def add_cleanup(self, callback):
+         self._cleanup.append(callback)
++    def _note_verified_error(self, phase, error):
++        if hasattr(self, "verified_errors"):
++            self.verified_errors.append((phase, str(error)))
+     def _finish_cleanup(self):
+         failed = None
+         for endstop in reversed(self._armed_endstops):
+@@ -105,6 +108,7 @@
+                 else:
+                     cancel()
+             except Exception as e:
++                self._note_verified_error("endstop cancellation", e)
+                 logging.exception("Homing endstop cancellation failed")
+                 failed = e
+         self._armed_endstops.clear()
+@@ -112,6 +116,7 @@
+             try:
+                 callback()
+             except Exception as e:
++                self._note_verified_error("cleanup", e)
+                 logging.exception("Homing cleanup failed")
+                 failed = e
+         self._cleanup.clear()
+@@ -144,6 +149,9 @@
+             try:
+                 result = self._homing_move(movepos, speed, probe_pos,
+                                            triggered, check_triggered)
++            except Exception as exc:
++                self._note_verified_error("seek", exc)
++                raise
+             finally:
+                 self._finish_cleanup()
+             if ref is not None:
+@@ -195,6 +203,7 @@
+                 self.toolhead.drip_move(movepos, speed, all_endstop_trigger,
+                                         homing_ref=self._homing_ref)
+         except self.printer.command_error as e:
++            self._note_verified_error("motion", e)
+             error = "Error during homing move: %s" % (str(e),)
+         # Wait for endstops to trigger
+         trigger_times = {}
+@@ -206,6 +215,7 @@
+                 else:
+                     trigger_time = mcu_endstop.home_wait(move_end_print_time)
+             except self.printer.command_error as e:
++                self._note_verified_error("endstop wait", e)
+                 if error is None:
+                     error = "Error during homing %s: %s" % (name, str(e))
+                 continue
+@@ -214,6 +224,7 @@
+                 trigger_times[name] = trigger_time
+             elif check_triggered and error is None:
+                 error = "No trigger on %s after full movement" % (name,)
++                self._note_verified_error("trigger", error)
+         self.confirmed_triggers = frozenset(trigger_times)
+         # Determine stepper halt positions
+         self.toolhead.flush_step_generation()

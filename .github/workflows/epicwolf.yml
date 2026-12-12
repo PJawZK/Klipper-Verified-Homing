@@ -1,7 +1,7 @@
 name: EpicWolf checks
 on:
   push:
-    branches: [development, main, chatgpt/artsy-bidirectional-observation]
+    branches: [development, main, chatgpt/artsy-bidirectional-observation, chatgpt/artsy-adaptive-homing]
   pull_request:
 permissions:
   contents: read
@@ -24,7 +24,9 @@ jobs:
       - name: Artsy legacy Python compatibility
         run: python -B -m unittest discover -s tests -v
       - name: Check attended launcher syntax
-        run: bash -n scripts/artsy_stationary_trial.sh
+        run: |
+          bash -n scripts/artsy_stationary_trial.sh
+          bash -n scripts/artsy_native_install.sh
       - name: Ensure derived state is not tracked
         run: |
           test -z "$(git ls-files .wolf/buglog.json .wolf/anatomy.md .wolf/anatomy-index.json .wolf/hooks/sessions .wolf/hooks/session-identities)"
@@ -144,6 +146,12 @@ jobs:
       - name: Native Klippy with file-output MCU
         if: ${{ !matrix.cleanup }}
         run: timeout 60 python -B tests/native/run_host.py klipper-pin "$RUNNER_TEMP/kvh-mcu/klipper.dict"
+      - name: Native disabled and read-only Verified Homing integration
+        if: ${{ !matrix.cleanup }}
+        run: |
+          for mode in disabled preview; do
+            timeout 60 python -B tests/native/run_host.py klipper-pin "$RUNNER_TEMP/kvh-mcu/klipper.dict" --native-kvh "$mode"
+          done
       - name: Native Klippy cleanup regressions
         if: ${{ matrix.cleanup }}
         run: |
@@ -199,4 +207,21 @@ jobs:
           timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-observer-no-trigger --readiness
           timeout 30 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-development-session --readiness
           timeout 45 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-bidirectional-session --readiness
+          timeout 45 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y artsy-adaptive-session --readiness
           timeout 60 python -B tests/native/run_host.py klipper-pin "$dictionary" --expect-cleanup
+      - name: Native isolated Artsy Y coordinate acceptance
+        if: ${{ matrix.artsy_protocol }}
+        run: |
+          dictionary="$RUNNER_TEMP/kvh-mcu/klipper.dict"
+          for scenario in artsy-accept-auto artsy-accept-double artsy-reject-double artsy-accept-callback-failure artsy-accept-live-admission artsy-accept-live-traverse artsy-accept-command-xy artsy-accept-live-normal-command artsy-accept-live-first-x artsy-accept-live-first-x-miss artsy-accept-live-x-pair artsy-accept-live-x-pair-miss artsy-accept-live-x-pair-first-miss artsy-accept-live-x-pair-adaptive artsy-verify-xy-clear artsy-verify-xy-corridor artsy-verify-xy-short-span artsy-verify-xy-print-handoff artsy-accept-live-xy artsy-accept-live-xyz artsy-accept-live-xyz-miss; do
+            timeout 45 python -B tests/native/run_host.py klipper-pin "$dictionary" --verify Y "$scenario" --readiness
+          done
+      - name: Native verified homing command and ordinary motion handoff
+        if: ${{ matrix.artsy_protocol }}
+        run: |
+          git -C klipper-pin apply "$GITHUB_WORKSPACE/patches/native-verified-homing-legacy.patch"
+          python -B tests/native/test_transport.py klipper-pin --native-uart -v
+          python -B tests/native/test_uart_update.py klipper-pin -v
+          for mode in motion motion-safe-z motion-override motion-reverse motion-calibration; do
+            timeout 45 python -B tests/native/run_host.py klipper-pin "$RUNNER_TEMP/kvh-mcu/klipper.dict" --native-kvh "$mode"
+          done

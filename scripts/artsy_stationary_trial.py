@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import time
+import tempfile
 import urllib.request
 
 STATE = Path("/run/kvh-artsy-phase3c")
@@ -27,6 +28,7 @@ ARMED = STATE / "rollback-armed"
 ORIGINAL = "klipper.service"
 CANDIDATE = "kvh-artsy-stationary-candidate.service"
 SUPERVISOR = "kvh-artsy-stationary-trial.service"
+NATIVE_MASK = Path("/etc/systemd/system") / SUPERVISOR
 HOME = Path("/home/biqu")
 STAGED = HOME / "KVH-Preparation/Phase-3B2/candidate"
 ORIG_SRC = HOME / "klipper"
@@ -46,14 +48,16 @@ BASE_CURRENT = 1.3054279037290106
 REVISION = "ae67559aa4f24dc2049fb4df97b55817b29e87cd"
 # Exact patched files from patches/artsy-phase4a-legacy.patch.
 PHASE4A_CORE = {
-    "klippy/toolhead.py": "73ffeee4df025738124f1039e7e4b14ecbe60fc18d8af47a475346122df7a4fb",
-    "klippy/extras/homing.py": "c8abad61c1bd0f8f1968108a94c9e189c1b9ddb4b21ef820ca814d339cb2526f",
+    "klippy/toolhead.py": "367da6a8111198a2922a47913cb25e8cad20fdc05cefaedcd8a5002f49f07639",
+    "klippy/extras/homing.py": "d728dfbc31a0a58075be68b43e8c3987e298b555f3cb2b4e919e2c76e6a0d50c",
     "klippy/extras/gcode_button.py": "aa38aa8909b1cfee273580e9701fb362623d923739a770f5a43886a0403d5fc5",
-    "klippy/extras/tmc.py": "7e0b3a9dff6d395accf7ebb95f64cc2ab03e7240e2f35c247d2e8c1d87e1d419",
+    "klippy/extras/tmc.py": "a176a70a04858734bd2d573aa26d65a60104a5dd85ada9c7b438bd895236f90e",
     "klippy/extras/tmc_uart.py": "c7d10d1fae27712a66c96110fad9da200ada44db2b0590b9c26b2234964534f1",
 }
 # Populated by the independently reviewed owner launcher, never by stationary mode.
 PHASE4A_PAYLOAD = None
+LIVE_Y_ACCEPTANCE = False
+LIVE_X_PROPOSAL = None
 # Accepted Phase 3B.2 export manifest. Fingerprints only.
 INPUTS = {
     'addons/shaketune/__init__.py':
@@ -259,7 +263,25 @@ with open(sys.argv[1], "rb") as stream:
         return ""
 
 
-def startup_progress(text, since=None):
+# Pinned legacy stack. Match only a complete pre-ready button rejection.
+# Do not alter live callbacks (including M112) or general trial admission.
+_HBB_STARTUP = f"""Script running error
+Traceback (most recent call last):
+  File "{NEW_SRC}/klippy/extras/gcode_button.py", line 46, in button_callback
+    self.gcode.run_script(template.render())
+  File "{NEW_SRC}/klippy/gcode.py", line 232, in run_script
+    self._process_commands(script.split('\\n'), need_ack=False)
+  File "{NEW_SRC}/klippy/gcode.py", line 214, in _process_commands
+    handler(gcmd)
+  File "{NEW_SRC}/klippy/gcode.py", line 288, in cmd_default
+    raise gcmd.error(self.printer.get_state_message()[0])
+gcode.CommandError:
+Printer is not ready
+The klippy host software is attempting to connect.  Please
+retry in a few moments.""".splitlines()
+
+
+def startup_progress(text, since=None, *, native_update=False):
     if since is not None:
         starts = list(re.finditer(r"^Start printer at .* \((\d+\.\d+) [\d.]+\)$", text, re.M))
         if not starts or float(starts[-1][1]) < since - 0.1:
@@ -268,7 +290,10 @@ def startup_progress(text, since=None):
     loaded, configured = set(), set()
     milestone = "waiting for Klippy log"
     in_config = False
-    for line in text.splitlines():
+    required = {"mcu", "CB1", "EBB36", "HBB"}
+    lines = text.splitlines()
+    callbacks = 0
+    for index, line in enumerate(lines):
         if line.startswith("===== Config file ====="):
             milestone = "reading configuration"
             in_config = True
@@ -276,9 +301,23 @@ def startup_progress(text, since=None):
             in_config = False
             milestone = "configuration dumped; loading modules"
         elif not in_config:
+            if (native_update and required <= configured and callbacks < len(BUTTONS)
+                    and index and line == _HBB_STARTUP[1]
+                    and [part.rstrip() for part in lines[index - 1:index - 1 + len(_HBB_STARTUP)]]
+                    == _HBB_STARTUP):
+                callbacks += 1
+                continue
             if line.startswith(("Config error", "Protocol error", "MCU error during connect",
                                 "Unhandled exception during", "Transition to shutdown state:",
                                 "Traceback (most recent call last):")):
+                # Keep the fatal gate. Include the exception, without copying
+                # stack frames, source statements or the rest of the log.
+                for detail in lines[index + 1:index + 65]:
+                    if not detail.strip() or detail.startswith((" ", "Traceback (")):
+                        continue
+                    if re.match(r"^[A-Za-z_][.\w]*:", detail):
+                        line += " " + detail[:300]
+                    break
                 return milestone, False, line
             if line.startswith(("Starting Klippy", "Start printer at")):
                 milestone = "Klippy process starting"
@@ -288,11 +327,13 @@ def startup_progress(text, since=None):
             if match:
                 (loaded if match[1] == "Loaded" else configured).add(match[2])
                 milestone = f"MCUs identified={len(loaded)}/4 configured={len(configured)}/4"
-    required = {"mcu", "CB1", "EBB36", "HBB"}
+    if callbacks:
+        print(f"Native update: {callbacks} pre-ready HBB callback rejections; checking API", flush=True)
     return milestone, required <= configured, None
 
 
-def ready(unit, src, python, config, api, seconds, *, log=None, since=None, began=None):
+def ready(unit, src, python, config, api, seconds, *, log=None, since=None, began=None,
+          native_update=False):
     began = time.monotonic() if began is None else began
     end = began + seconds
     last = "no process reported"
@@ -301,7 +342,7 @@ def ready(unit, src, python, config, api, seconds, *, log=None, since=None, bega
         pid = int(property_of(unit, "MainPID"))
         state = property_of(unit, "ActiveState") if not pid else "running"
         if log is not None:
-            current, poll_api, error = startup_progress(read_startup_tail(log), since)
+            current, poll_api, error = startup_progress(read_startup_tail(log), since, native_update=native_update)
             elapsed = time.monotonic() - began
             if current != milestone:
                 print(f"{unit}: startup_elapsed={elapsed:.2f}s {current}", flush=True)
@@ -379,7 +420,7 @@ class TelemetryPending(TrialError):
     pass
 
 
-def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False):
+def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False, after_adaptive_run=False):
     keys = {name: ["mcu_version", "mcu_build_versions", "mcu_constants", "last_stats"]
             for name in MCUS}
     keys.update({name: ["run_current", "hold_current"] for name in DRIVERS})
@@ -416,10 +457,18 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
             issues.append(f"{name}: expected idle-high PRESSED, got {state} (low action: {action})")
     print("Controller button states:", json.dumps(result["buttons"], sort_keys=True), flush=True)
     print("Audited HBB idle is logical PRESSED. Keep the keys untouched.", flush=True)
-    if (known(field("print_stats", "state"), {"standby", "complete", "cancelled", "error"})
-            == "UNAVAILABLE" or known(field("idle_timeout", "state"), {"Ready", "Idle"})
-            == "UNAVAILABLE" or field("virtual_sdcard", "is_active") is not False):
-        issues.append("Printer idle state is not confirmed")
+    print_state = field("print_stats", "state")
+    idle_state = field("idle_timeout", "state")
+    sd_active = field("virtual_sdcard", "is_active")
+    idle_print_state = known(print_state, {"standby", "complete", "cancelled", "error"}) != "UNAVAILABLE"
+    fresh_native = fresh_observer and candidate and api == ORIG_SOCK
+    waiting_for_ready = (fresh_native or (fresh_rollback and api == ORIG_SOCK and not candidate)
+                         or (after_adaptive_run and api != ORIG_SOCK and candidate))
+    idle_pending = waiting_for_ready and idle_print_state and sd_active is False and idle_state == "Printing"
+    if (not idle_print_state or sd_active is not False
+            or (known(idle_state, {"Ready", "Idle"}) == "UNAVAILABLE" and not idle_pending)):
+        issues.append(f"Printer idle state is not confirmed (print_stats={print_state!r}, "
+                      f"idle_timeout={idle_state!r}, virtual_sd_active={sd_active!r})")
     if candidate:
         if field("toolhead", "homed_axes") != "":
             issues.append("Candidate unhomed state is not confirmed")
@@ -461,17 +510,23 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
         raise TrialError("Stationary status checks failed")
     if hbb_pending:
         raise TelemetryPending("Fresh host HBB states still match the initialization default")
+    if idle_pending:
+        stage = ("Fresh native" if fresh_native else
+                 "After adaptive run" if after_adaptive_run else "Fresh original")
+        raise TelemetryPending(f"{stage}: no active print, waiting for idle_timeout to settle")
     if pending:
         raise TelemetryPending("MCU statistics still pending: " + ", ".join(pending))
     return result
 
 
-def settled_snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False):
+def settled_snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False, fresh_observer=False, historical_primary=False, after_adaptive_run=False):
     # Klippy may report ready before the first periodic MCU stats callback.
     # Retry absent stats or a socket timeout; a reported unsafe status stops immediately.
     deadline = time.monotonic() + 4
     while True:
         try:
+            if after_adaptive_run:
+                return snapshot(api, candidate, historical_ebb, after_adaptive_run=True)
             if fresh_rollback or fresh_observer or historical_primary:
                 return snapshot(api, candidate, historical_ebb, fresh_rollback=fresh_rollback,
                                 fresh_observer=fresh_observer, historical_primary=historical_primary)
@@ -907,6 +962,161 @@ def pair_observation(api, first_budget, second_budget):
     return result
 
 
+def adaptive_store_path(axis="y"):
+    # Keep persistent calibration outside the mutable staging tree.
+    return Path("/var/lib/kvh-artsy") / f"adaptive-{axis}-reference.json"
+
+
+def require_private_calibration_directory(directory):
+    info = directory.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+            and info.st_mode & 0o077 == 0, "Unsafe adaptive calibration directory")
+
+
+def load_adaptive_policy(profile, path):
+    from verified_homing import AdaptiveSpan
+    policy = AdaptiveSpan(profile["low"], profile["high"],
+                          profile["extension"], profile["tolerance"])
+    try:
+        require_private_calibration_directory(path.parent)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return policy
+    except OSError as error:
+        raise TrialError("Adaptive calibration file could not be opened safely") from error
+    with os.fdopen(fd) as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and info.st_mode & 0o077 == 0 and info.st_size <= 8192,
+                "Unsafe adaptive calibration file")
+        try:
+            record = json.load(stream)
+        except (ValueError, UnicodeError) as error:
+            raise TrialError("Malformed adaptive calibration record") from error
+    require(isinstance(record, dict) and record.get("version") == 2
+            and type(record.get("learned")) in (int, float),
+            "Unsupported adaptive calibration record")
+    require(record.get("mechanical_profile") == profile["mechanical_profile"]
+            and record.get("range") == [profile["low"], profile["high"]],
+            "Calibration profile changed; inspect and archive old reference before recalibration")
+    return AdaptiveSpan(policy.low, policy.high, policy.extension,
+                        policy.tolerance, record["learned"])
+
+
+def save_adaptive_policy(profile, policy, path, *, samples=()):
+    require(policy.learned is not None, "No approved learned span")
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    require_private_calibration_directory(path.parent)
+    # Atomic replacement, private mode, durable file and directory.
+    fd, temporary = tempfile.mkstemp(prefix=".adaptive-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump({"version": 2, "mechanical_profile": profile["mechanical_profile"],
+                       "range": [policy.low, policy.high], "learned": policy.learned,
+                       "operator_observed_spans": list(samples)}, stream,
+                      allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def adaptive_observation(api, profile, policy, *, timeout=40):
+    from observer import ENDPOINT_ADAPTIVE
+    params = {"extension": profile["extension"], "tolerance": profile["tolerance"], "profile": profile}
+    result = protected_motion_rpc(api, ENDPOINT_ADAPTIVE, params, timeout=timeout)
+    print("Physical adaptive Y observation:", json.dumps(result, sort_keys=True), flush=True)
+    require(result.get("safe_to_rollback") is True
+            and result.get("reference_accepted") is False
+            and result.get("y_untrusted") is True
+            and result.get("kind") == "adaptive"
+            and result.get("profile") == profile
+            and result.get("first_budget") == profile["first_budget"],
+            "Adaptive endpoint stop or cleanup unconfirmed")
+    outcome = result.get("outcome")
+    require(outcome in {"pair_observed", "no_trigger", "suspect_trigger"}
+            and "error" not in result, "Adaptive observation failed")
+    verdict = outcome
+    if outcome == "pair_observed":
+        span = result.get("commanded_span")
+        halt_span = result.get("commanded_halt_span")
+        require(type(span) in (float, int) and type(halt_span) in (float, int)
+                and 0 < span <= halt_span + 1.e-9 <= policy.ceiling + 2.e-9,
+                "Adaptive span or halt outside envelope")
+        verdict = policy.assess(span, complete=True, cleanup_confirmed=True,
+                                limit_coincident=result.get("limit_coincident") is not False)
+        require(verdict != "fault", "Adaptive span failed validation")
+    (STATE / "motion-pending").unlink()
+    result["validation"] = verdict
+    result["learned_reference"] = policy.learned
+    print("Adaptive validation:", json.dumps(result, sort_keys=True), flush=True)
+    return result
+
+
+def learning_sample(result, profile):
+    require(result is not None
+            and result.get("kind") == "adaptive"
+            and result.get("profile") == profile
+            and result.get("outcome") == "pair_observed"
+            and result.get("validation") in {"consistent", "review", "calibration_required"}
+            and result.get("limit_coincident") is False
+            and result.get("safe_to_rollback") is True
+            and result.get("reference_accepted") is False
+            and result.get("y_untrusted") is True
+            and bool(result.get("final_release")),
+            "Learning requires a complete adaptive pair with confirmed release and cleanup")
+    return result["commanded_span"]
+
+
+def propose_learned_policy(policy, samples):
+    try:
+        from verified_homing import VerificationError
+    except ModuleNotFoundError as error:
+        if error.name != "verified_homing":
+            raise
+        from offline.verified_homing import VerificationError
+    try:
+        return policy.propose(samples)
+    except VerificationError as error:
+        raise TrialError(str(error)) from error
+
+
+def adaptive_checks(api, pid, profile, policy, count, timeout, deadline):
+    spans = []
+    first = None
+    for run in range(1, count + 1):
+        check_session_candidate(api, pid)
+        if run == 1:
+            settled_snapshot(api, True)
+        else:
+            settled_snapshot(api, True, after_adaptive_run=True)
+            check_session_candidate(api, pid)
+        require(time.monotonic() + timeout < deadline,
+                "Adaptive check exceeds remaining session time")
+        print(f"Adaptive bidirectional run {run}/{count}.", flush=True)
+        result = adaptive_observation(api, profile, policy, timeout=timeout)
+        verdict = result["validation"]
+        if verdict in {"no_trigger", "suspect_trigger", "fault"}:
+            return None, verdict
+        span = learning_sample(result, profile)
+        if policy.learned is not None and verdict != "consistent":
+            return None, "reference mismatch"
+        if spans and abs(span - spans[0]) > policy.tolerance + 1.e-9:
+            return None, "run-to-run mismatch"
+        if first is None:
+            first = result
+        spans.append(span)
+    print("Adaptive check passed. Commanded spans:", spans, flush=True)
+    return first, "passed"
+
+
 def read_session_input(prompt, api, pid, motion_deadline):
     print(prompt, end="", flush=True)
     while time.monotonic() < motion_deadline:
@@ -925,7 +1135,225 @@ def check_session_candidate(api, pid):
             "Development candidate is no longer ready")
 
 
-def development_session(api, pid, motion_deadline):
+def live_y_acceptance(api, profile, policy, count, key, *, timeout, target=None, normal_gcode=False):
+    from observer import ENDPOINT_VERIFY_Y
+    params = {
+        **({"target_y": target} if target is not None else {}),
+        **({"normal_gcode": True} if normal_gcode else {}),
+        "profile": profile, "extension": policy.extension, "tolerance": policy.tolerance,
+        "learned": policy.learned, "count": count, "key": key,
+    }
+    result = protected_motion_rpc(api, ENDPOINT_VERIFY_Y, params, timeout=timeout)
+    print("Live Y coordinate acceptance:", json.dumps(result, sort_keys=True), flush=True)
+    require(result.get("safe_to_rollback") is True, "Y acceptance cleanup unconfirmed")
+    runs = result.get("runs")
+    require(isinstance(runs, list) and 0 < len(runs) <= count, "Y acceptance run results missing")
+    if result.get("reference_accepted") is not True:
+        require(result.get("reference_accepted") is False
+                and all(run.get("reference_accepted") is False for run in runs),
+                "Y acceptance failure outcome unconfirmed")
+        (STATE / "motion-pending").unlink()
+        raise TrialError("Y reference was rejected")
+    require(len(runs) == count and
+            all(run.get("reference_accepted") is (i == count - 1)
+                and run.get("y_untrusted") is (i != count - 1)
+                and run.get("safe_to_rollback") is True for i, run in enumerate(runs)),
+            "Y acceptance run results unconfirmed")
+    if normal_gcode:
+        require(result.get("normal_gcode") is True, "Normal G-code execution unconfirmed")
+    position = result.get("accepted_y")
+    require(type(position) in (float, int) and policy.low <= position <= policy.high
+            and position == runs[-1].get("accepted_y"), "Y acceptance position unconfirmed")
+    status = rpc(api, "objects/query", {"objects": {"toolhead": ["homed_axes", "position"]}})["status"]["toolhead"]
+    final = position if target is None else target
+    if target is not None:
+        traverse = result.get("traverse")
+        require(isinstance(traverse, dict) and traverse.get("start_y") == position
+                and traverse.get("target_y") == target and position < target < policy.high,
+                "Y traverse completion unconfirmed")
+    require(status["homed_axes"] == "y" and math.isclose(status["position"][1], final, abs_tol=1.e-9),
+            "Candidate status does not confirm the published Y position")
+    (STATE / "motion-pending").unlink()
+    return final
+
+
+def live_first_x(api, budget, key, *, timeout, opposite=None, extension=None, commissioning=False):
+    from observer import ENDPOINT_X_FIRST
+    params = {"key": key, "budget": budget}
+    if opposite is not None:
+        params["opposite_budget"] = opposite
+    if extension is not None:
+        params["extension"] = extension
+    if commissioning:
+        params["commissioning"] = True
+    result = protected_motion_rpc(api, ENDPOINT_X_FIRST, params, timeout=timeout)
+    print("Physical X endpoint observation:", json.dumps(result, sort_keys=True), flush=True)
+    require(result.get("axis") == "x" and result.get("direction") == -1
+            and result.get("budget") == budget
+            and result.get("x_untrusted") is True and result.get("y_retained") is True
+            and result.get("reference_accepted") is False
+            and result.get("safe_to_rollback") is True
+            and "error" not in result, "X endpoint observation stop or restoration unconfirmed")
+    outcome = result.get("outcome")
+    if opposite is None:
+        require(result.get("leg_confirmed") is True and outcome in {"trigger", "no_trigger"},
+                "X endpoint observation stop or restoration unconfirmed")
+    else:
+        legs = result.get("legs", [])
+        require(result.get("opposite_ceiling") == opposite
+                and (extension is None or result.get("search_extension") == extension)
+                and 1 <= len(legs) <= 2
+                and all(leg.get("leg_confirmed") is True for leg in legs)
+                and (len(legs) == 1 or 0 < legs[1]["budget"] <= opposite)
+                and outcome in {"pair_observed", "no_trigger", "suspect_trigger"}
+                and (outcome != "pair_observed" or len(legs) == 2),
+                "Paired X stop or ceiling unconfirmed")
+    (STATE / "motion-pending").unlink()
+    return result
+
+
+def commission_x(api, pid, deadline, key, profile):
+    policy = load_adaptive_policy(profile, adaptive_store_path("x"))
+    speed = profile["mechanical_profile"]["speed"]
+    timeout = 85 + 2 * policy.ceiling / speed
+    samples = []
+    first_start = None
+    print(f"X ceiling {policy.ceiling:g} mm. X+ deducts the net inward release.")
+    print("Watch both contacts on each pair. The next pair starts at the prior final release.")
+    while True:
+        action = read_session_input("1 Observe X pair  2 Preview and save  6 End: ",
+                                    api, pid, deadline).strip()
+        if action == "6":
+            return
+        if action == "1":
+            print("Confirm Y is still in the corridor, Z is clear, and both seeks are contained "
+                  "if either trigger is missed. Keep hands clear.")
+            if read_session_input("1 Execute the X pair / anything else cancels: ",
+                                  api, pid, deadline).strip() != "1":
+                continue
+            check_session_candidate(api, pid)
+            require(time.monotonic() + timeout < deadline, "X commissioning exceeds remaining session time")
+            report = live_first_x(api, policy.ceiling, key, timeout=timeout, opposite=policy.ceiling,
+                                  extension=policy.extension, commissioning=True)
+            if (report["outcome"] != "pair_observed" or report.get("limit_coincident") is not False
+                    or not report.get("final_release")):
+                print("X pair was inconclusive. Ending commissioning.", flush=True)
+                return
+            span = report["commanded_span"]
+            verdict = policy.assess(span, complete=True, cleanup_confirmed=True)
+            print(f"Commanded X span {span:.6f} mm (working span {policy.span:g} mm), comparison {verdict}.")
+            if policy.learned is not None:
+                if verdict != "consistent":
+                    print("X comparison failed. Preserving the saved reference.", flush=True)
+                return
+            start = report["legs"][0]["start"]
+            if samples and start == first_start:
+                print("The start matches the first sample. This pair does not count.")
+                continue
+            if len(samples) >= 2:
+                print("Two samples are recorded. Review them with option 2.")
+                continue
+            if read_session_input("1 Confirm both physical contacts and a distinct safe start "
+                                  "/ anything else discards the sample: ",
+                                  api, pid, deadline).strip() == "1":
+                if not samples:
+                    first_start = start
+                samples.append(span)
+                print("Operator-confirmed X samples:", samples, flush=True)
+        elif action == "2" and policy.learned is None:
+            try:
+                proposed = propose_learned_policy(policy, samples)
+            except (TrialError, ValueError) as error:
+                print(error, flush=True)
+                continue
+            print(f"Proposed X reference {proposed.learned:.6f} mm. "
+                  f"Sample spread {max(samples) - min(samples):.6f} mm. "
+                  f"Difference from configured working span {proposed.learned - policy.span:+.6f} mm.")
+            if read_session_input("1 Save the X comparison reference / anything else cancels: ",
+                                  api, pid, deadline).strip() == "1":
+                check_session_candidate(api, pid)
+                save_adaptive_policy(profile, proposed, adaptive_store_path("x"), samples=tuple(samples))
+                policy = proposed
+                print("X reference saved. Select 1 for a fresh comparison or 6 to finish.", flush=True)
+
+
+def live_x_acceptance(api, key, proposal, *, deadline):
+    from observer import ENDPOINT_ADAPTIVE_CONFIG, ENDPOINT_X_ACCEPT, RELEASE_DISTANCE
+    from verified_homing import AdaptiveSpan, released_position
+
+    anchor = proposal["anchor"]
+    upper = proposal["candidate_x_max"]
+    learned = proposal["learned_span"]
+    tolerance = proposal["comparison_tolerance"]
+    ceiling = proposal["search_ceiling"]
+    extension = ceiling - (upper - anchor)
+    policy = AdaptiveSpan(anchor, upper, extension, tolerance, learned)
+    released_position(policy, anchor, -1, 1, learned, -RELEASE_DISTANCE, require_working_fit=True)
+    profile = rpc(api, ENDPOINT_ADAPTIVE_CONFIG, {"axis": "x", "extension": extension,
+                                                 "tolerance": tolerance})
+    observed = proposal["observed_motion"]
+    mechanical = profile["mechanical_profile"]
+    require(profile["low"] == anchor and profile["high"] == upper
+            and (mechanical["speed"], mechanical["sgthrs"], mechanical["release_speed"],
+                 mechanical["release_settle"]) ==
+                (observed["speed"], observed["sgthrs"], observed["release_speed"], observed["release_settle"]),
+            "Candidate X settings differ from the witnessed proposal")
+    timeout = 85 + 2 * ceiling / mechanical["speed"]
+    require(time.monotonic() + timeout < deadline, "X acceptance exceeds remaining session time")
+    result = protected_motion_rpc(api, ENDPOINT_X_ACCEPT, {
+        "key": key, "extension": extension, "tolerance": tolerance, "learned": learned,
+        "profile": profile, "x_max": upper,
+    }, timeout=timeout)
+    print("Live XY acceptance:", json.dumps(result, sort_keys=True), flush=True)
+    require(result.get("safe_to_rollback") is True and result.get("y_retained") is True,
+            "X acceptance cleanup or Y retention unconfirmed")
+    if result.get("reference_accepted") is False and result.get("homed_axes") == "y":
+        (STATE / "motion-pending").unlink()
+        raise TrialError("X comparison rejected the reference")
+    require(result.get("reference_accepted") is True and result.get("homed_axes") == "xy",
+            "X publication unconfirmed")
+    status = rpc(api, "objects/query", {"objects": {"toolhead": ["homed_axes", "position"]}})["status"]["toolhead"]
+    require(status["homed_axes"] == "xy" and status["position"][:2] == [result["accepted_x"], result["park_y"]],
+            "Final candidate XY readback differs from the accepted coordinates")
+    (STATE / "motion-pending").unlink()
+    return status["position"][:2]
+
+
+def live_z_handoff(api, key, *, deadline):
+    from observer import ENDPOINT_Z_HANDOFF
+
+    timeout = 135
+    require(time.monotonic() + timeout < deadline, "Native Z handoff exceeds remaining session time")
+    result = protected_motion_rpc(api, ENDPOINT_Z_HANDOFF, {"key": key}, timeout=timeout)
+    print("Native Z handoff:", json.dumps(result, sort_keys=True), flush=True)
+    require(result.get("safe_to_rollback") is True and result.get("homed_axes") == "xyz",
+            "Native Z homing or cleanup unconfirmed")
+    status = rpc(api, "objects/query", {"objects": {"toolhead": ["homed_axes", "position"]}})["status"]["toolhead"]
+    require(status["homed_axes"] == "xyz" and status["position"][:3] == result["position"],
+            "Final candidate XYZ readback differs from the native homing result")
+    (STATE / "motion-pending").unlink()
+    return status["position"][:3]
+
+
+def live_cold_start(api, key, xyz, *, deadline):
+    from observer import ENDPOINT_COLD_START
+
+    require(time.monotonic() + 12 < deadline, "Cold START_PRINT exceeds remaining session time")
+    def check_heaters():
+        status = rpc(api, "objects/query", {"objects": {name: ["target"] for name in HEATERS}})["status"]
+        require(all(status.get(name, {}).get("target") == 0 for name in HEATERS),
+                "Cold START_PRINT requires zero heater targets")
+
+    check_heaters()
+    result = rpc_once(api, ENDPOINT_COLD_START, {"key": key}, timeout=8)
+    print("Cold START_PRINT:", json.dumps(result, sort_keys=True), flush=True)
+    require(result == {"homed_axes": "xyz", "position": xyz,
+                       "mesh": "default", "cold_start_pass": True},
+            "Cold START_PRINT result unconfirmed")
+    check_heaters()
+
+
+def development_session(api, pid, motion_deadline, *, acceptance_key=""):
     from observer import (BUDGET, CURRENT, SPEED, THRESHOLD, PAIR_BUDGET,
                           RELEASE_DISTANCE, RELEASE_SPEED, RELEASE_SETTLE)
 
@@ -933,10 +1361,27 @@ def development_session(api, pid, motion_deadline):
     latest = None
     can_release = False
     negative_observed = False
+    adaptive_profile = None
+    adaptive_policy = None
+    learning_samples = []
+    reviewed_pair = None
+    double_check = False
     while True:
-        print(f"Independent Y+ / Y- settings: {budget:g} mm, {SPEED:g} mm/s, {CURRENT:g} A, SGTHRS {THRESHOLD}")
-        print("1 Observe Y+  2 Set independent search ceiling  3 Release XY  4 Latest  5 Status  6 End session")
-        print("7 Observe Y-  8 Observe combined Y+ / release / Y- (requires independent Y- trigger)")
+        if LIVE_X_PROPOSAL is not None:
+            print("5 Status  6 End  9 Configure adaptive Y  13 Select adaptive mode")
+            print("20 Verify Y, park, then accept the approved X reference")
+        else:
+            print(f"Independent Y+ / Y- settings: {budget:g} mm, {SPEED:g} mm/s, {CURRENT:g} A, SGTHRS {THRESHOLD}")
+            print("1 Observe Y+  2 Set independent search ceiling  3 Release XY  4 Latest  5 Status  6 End session")
+            print("7 Observe Y-  8 Observe combined Y+ / release / Y- (requires independent Y- trigger)")
+            print("9 Configure adaptive Y  10 Observe adaptive Y")
+            print("11 Review latest pair for learning  12 Review and save learned span")
+            print("13 Select adaptive mode (current: " + ("Always double-check" if double_check else "Auto") + ")")
+            if acceptance_key:
+                print("14 Verify and publish Y for stationary inspection  15 Verify and traverse Y+")
+                print("16 Verify through normal G-code and park Y in the corridor")
+                print("17 Park verified Y, then observe X−  18 Verify Y and observe both X endpoints")
+                print("19 Commission or compare an X reference")
         try:
             choice = read_session_input("Artsy> ", api, pid, motion_deadline).strip()
         except EOFError:
@@ -944,6 +1389,9 @@ def development_session(api, pid, motion_deadline):
             return
         if choice == "6":
             return
+        if LIVE_X_PROPOSAL is not None and choice not in {"5", "9", "13", "20"}:
+            print("Select a menu number.")
+            continue
         if choice == "2":
             try:
                 requested = float(read_session_input(f"Search ceiling in mm (up to {BUDGET:g}): ",
@@ -962,7 +1410,9 @@ def development_session(api, pid, motion_deadline):
         if choice == "4":
             print("Latest observation:", json.dumps(latest, sort_keys=True), flush=True)
             continue
-        if choice not in {"1", "3", "5", "7", "8"}:
+        if ((choice not in {"1", "3", "5", "7", "8", "9", "10", "11", "12", "13"}
+                and (choice not in {"14", "15", "16", "17", "18", "19", "20"} or not acceptance_key))
+                or (choice == "20" and LIVE_X_PROPOSAL is None)):
             print("Select a menu number.")
             continue
         check_session_candidate(api, pid)
@@ -979,6 +1429,261 @@ def development_session(api, pid, motion_deadline):
             (STATE / "motion-pending").unlink()
             can_release = False
             print("Native XY disable completed. Confirm both motors are free before repositioning by hand. Preserve Z.", flush=True)
+        elif choice == "9":
+            from observer import ENDPOINT_ADAPTIVE_CONFIG
+            try:
+                raw = read_session_input(
+                    "Extension added to active Y span (mm, blank cancels): ",
+                    api, pid, motion_deadline).strip()
+                if not raw:
+                    continue
+                try:
+                    extension = float(raw)
+                except ValueError:
+                    extension = math.nan
+                if not math.isfinite(extension) or extension < 0:
+                    print("Enter a finite, nonnegative extension in mm.")
+                    continue
+                raw = read_session_input("Span comparison tolerance in mm (blank cancels): ",
+                                         api, pid, motion_deadline).strip()
+                if not raw:
+                    continue
+                try:
+                    tolerance = float(raw)
+                except ValueError:
+                    tolerance = math.nan
+                if not math.isfinite(tolerance) or tolerance < 0:
+                    print("Enter a finite, nonnegative tolerance in mm. It does not set travel distance.")
+                    continue
+            except EOFError:
+                return
+            adaptive_profile = rpc(api, ENDPOINT_ADAPTIVE_CONFIG,
+                                   {"extension": extension, "tolerance": tolerance})
+            latest = None
+            learning_samples.clear()
+            reviewed_pair = None
+            try:
+                adaptive_policy = load_adaptive_policy(adaptive_profile, adaptive_store_path())
+            except (TrialError, ValueError) as error:
+                adaptive_policy = None
+                print(f"Adaptive reference unavailable: {error}", flush=True)
+                continue
+            print("Adaptive active rail:", json.dumps(adaptive_profile, sort_keys=True), flush=True)
+            print("Learned span:", adaptive_policy.learned, flush=True)
+        elif choice == "10":
+            if adaptive_policy is None:
+                print("Configure adaptive Y with option 9 first.")
+                continue
+            count = 2 if double_check or adaptive_policy.learned is None else 1
+            print(f"This check requests {count} complete bidirectional run(s). "
+                  "A second run starts automatically from the first inward-release position.")
+            print("Confirm both intended contacts, fixed X/Z clearance, and missed-trigger containment "
+                  "for every seek and release. Keep hands clear until the menu returns.")
+            print(f"Active span {adaptive_policy.span:g} mm + extension {adaptive_policy.extension:g} mm "
+                  f"= {adaptive_policy.ceiling:g} mm maximum first seek per run.")
+            print("The opposite allowance subtracts net inward displacement and rounds down to a motor step.")
+            if read_session_input("1 Execute adaptive check / anything else cancels: ",
+                                  api, pid, motion_deadline).strip() != "1":
+                continue
+            speed = adaptive_profile["mechanical_profile"]["speed"]
+            timeout = 40 + 2 * (adaptive_policy.ceiling / speed)
+            if time.monotonic() + count * timeout >= motion_deadline:
+                print("Adaptive check needs more time than remains in this attended session.")
+                continue
+            latest, verdict = adaptive_checks(api, pid, adaptive_profile, adaptive_policy,
+                                              count, timeout, motion_deadline)
+            can_release = True
+            if verdict != "passed":
+                learning_samples.clear()
+                print(f"Adaptive check failed: {verdict}. Y remains untrusted.", flush=True)
+                if verdict != "no_trigger":
+                    return
+        elif choice == "13":
+            mode = read_session_input("1 Auto / 2 Always double-check / anything else cancels: ",
+                                      api, pid, motion_deadline).strip()
+            if mode in {"1", "2"}:
+                double_check = mode == "2"
+        elif choice == "11":
+            if adaptive_policy is None or latest is reviewed_pair:
+                print("Run a new adaptive pair before reviewing a learning sample.")
+                continue
+            try:
+                span = learning_sample(latest, adaptive_profile)
+            except TrialError as error:
+                print(error, flush=True)
+                continue
+            print(f"First run from the selected start: {span:.6f} mm commanded span.")
+            if read_session_input(
+                    "1 Confirm both contacts were seen and the safe start differs from prior samples "
+                    "/ anything else cancels: ", api, pid, motion_deadline).strip() != "1":
+                continue
+            learning_samples.append(span)
+            reviewed_pair = latest
+            print("Operator-confirmed learning samples:", learning_samples, flush=True)
+        elif choice == "12":
+            if adaptive_policy is None:
+                print("Configure adaptive Y with option 9 first.")
+                continue
+            try:
+                proposed = propose_learned_policy(adaptive_policy, learning_samples)
+            except (TrialError, ValueError) as error:
+                print(error, flush=True)
+                continue
+            print(f"Proposed reference {proposed.learned:.6f} mm from {len(learning_samples)} "
+                  f"samples ({min(learning_samples):.6f}–{max(learning_samples):.6f} mm). "
+                  f"Current learned reference: {adaptive_policy.learned}.")
+            if read_session_input("1 Save this comparison reference / anything else cancels: ",
+                                  api, pid, motion_deadline).strip() != "1":
+                continue
+            check_session_candidate(api, pid)
+            save_adaptive_policy(adaptive_profile, proposed, adaptive_store_path(),
+                                 samples=tuple(learning_samples))
+            adaptive_policy = proposed
+            print(f"Saved learned comparison span {proposed.learned:.6f} mm.", flush=True)
+            learning_samples.clear()
+        elif choice in {"14", "15", "16", "17", "18", "19", "20"}:
+            if adaptive_policy is None or adaptive_policy.learned is None:
+                print("Configure adaptive Y with an approved saved reference first.")
+                continue
+            count = 2 if double_check else 1
+            speed = adaptive_profile["mechanical_profile"]["speed"]
+            timeout = 5 + count * (40 + 2 * adaptive_policy.ceiling / speed)
+            target = None
+            if choice in {"15", "16", "17", "18", "19", "20"}:
+                from observer import ARTSY_Y_PARK, TRAVERSE_SPEED
+            if choice in {"16", "17", "18", "19", "20"}:
+                target = ARTSY_Y_PARK
+                timeout += 10 + adaptive_policy.span / min(TRAVERSE_SPEED, speed)
+                print(f"After verified Y, issue one normal G1 to Y={target:g} mm. X and Z stay fixed.")
+            elif choice == "15":
+                raw = read_session_input("Clearance to leave before the configured Y+ limit (mm): ",
+                                         api, pid, motion_deadline).strip()
+                try:
+                    margin = float(raw)
+                except ValueError:
+                    print("Traverse cancelled. Enter a positive clearance in mm.")
+                    continue
+                target = adaptive_policy.high - margin
+                if not adaptive_policy.low < target < adaptive_policy.high:
+                    print("Traverse cancelled. The target must be strictly inside the Y range.")
+                    continue
+                traverse_speed = min(TRAVERSE_SPEED, speed)
+                timeout += 10 + adaptive_policy.span / traverse_speed
+                print(f"After acceptance, automatically traverse once at {traverse_speed:g} mm/s "
+                      f"to Y={target:g} mm ({margin:g} mm inside Y+). "
+                      "The exact starting coordinate and displacement depend on the verified result.")
+            print(f"Y acceptance requests {count} bidirectional run(s), with a "
+                  f"{adaptive_policy.ceiling:g} mm first-seek ceiling per run.")
+            print("Confirm both intended contacts, fixed X/Z clearance, missed-trigger containment "
+                  "and power-cutoff access. Keep clear throughout all seeks and releases.")
+            if read_session_input("1 Start displayed Y sequence / anything else cancels: ",
+                                  api, pid, motion_deadline).strip() != "1":
+                continue
+            check_session_candidate(api, pid)
+            settled_snapshot(api, True, after_adaptive_run=True)
+            require(time.monotonic() + timeout < motion_deadline,
+                    "Y acceptance exceeds remaining session time")
+            position = live_y_acceptance(api, adaptive_profile, adaptive_policy,
+                                         count, acceptance_key, timeout=timeout, target=target,
+                                         normal_gcode=choice in {"16", "17", "18", "19", "20"})
+            if choice == "20":
+                print(f"Y is parked at {position:g}. X working maximum {LIVE_X_PROPOSAL['candidate_x_max']:g} mm, "
+                      f"witnessed span {LIVE_X_PROPOSAL['learned_span']:g} mm, "
+                      f"X seek ceiling {LIVE_X_PROPOSAL['search_ceiling']:g} mm.")
+                print("Confirm containment of both X seeks, both inward releases and clear Z. Keep hands clear.")
+                if read_session_input("1 Compare and accept X / anything else ends session: ",
+                                      api, pid, motion_deadline).strip() != "1":
+                    return
+                check_session_candidate(api, pid)
+                xpos, ypos = live_x_acceptance(api, acceptance_key, LIVE_X_PROPOSAL, deadline=motion_deadline)
+                print(f"Verified XY readback: X={xpos:.6f}, Y={ypos:.6f}, homed_axes=xy.", flush=True)
+                print("The next action moves X inward at fixed Y and Z, lifts Z 15 mm, then runs native "
+                      "BDsensor Z homing including its retract. Confirm the full XY sweep is clear at "
+                      "the present height, clearance for the lift and probe approach, acceptable native "
+                      "missed-trigger exposure, and access to the power cutoff.")
+                if read_session_input("1 Park inboard and home Z / anything else ends session: ",
+                                      api, pid, motion_deadline).strip() != "1":
+                    return
+                check_session_candidate(api, pid)
+                xpos, ypos, zpos = live_z_handoff(api, acceptance_key, deadline=motion_deadline)
+                print(f"Verified XYZ readback: X={xpos:.6f}, Y={ypos:.6f}, Z={zpos:.6f}, homed_axes=xyz.",
+                      flush=True)
+                if read_session_input("1 Check existing START_PRINT cold / anything else ends session: ",
+                                      api, pid, motion_deadline).strip() == "1":
+                    check_session_candidate(api, pid)
+                    live_cold_start(api, acceptance_key, [xpos, ypos, zpos], deadline=motion_deadline)
+                return
+            if choice in {"17", "18", "19"}:
+                print(f"Verified Y parked at {position:.6f} mm. X and Z have stayed fixed.", flush=True)
+                settings = rpc(api, "objects/query", {"objects": {"configfile": ["settings"]}})
+                rail = settings["status"]["configfile"]["settings"]["stepper_x"]
+                x_span = rail["position_max"] - rail["position_min"]
+                x_speed = rail["homing_speed"]
+                paired_x = choice in {"18", "19"}
+                prompt = (f"Total X search ceiling in mm (active span {x_span:g} plus any extension; "
+                          "blank ends session): " if paired_x else
+                          "Authorized X− travel ceiling from this pose (mm, blank ends session): ")
+                raw = read_session_input(prompt, api, pid, motion_deadline).strip()
+                if not raw:
+                    return
+                try:
+                    x_budget = float(raw)
+                except ValueError:
+                    x_budget = math.nan
+                valid_budget = (x_budget >= x_span if paired_x else 0. < x_budget <= x_span)
+                if not valid_budget or not math.isfinite(x_budget) or not math.isfinite(x_speed) or x_speed <= 0.:
+                    print("Invalid X travel ceiling. Ending session.", flush=True)
+                    return
+                opposite = x_budget if paired_x else None
+                extension = x_budget - x_span if paired_x else None
+                if choice == "19":
+                    from observer import ENDPOINT_ADAPTIVE_CONFIG
+                    raw = read_session_input("X span comparison tolerance (mm, blank ends session): ",
+                                             api, pid, motion_deadline).strip()
+                    try:
+                        x_tolerance = float(raw)
+                    except ValueError:
+                        return
+                    require(math.isfinite(x_tolerance) and x_tolerance >= 0., "Invalid X comparison tolerance")
+                    x_profile = rpc(api, ENDPOINT_ADAPTIVE_CONFIG, {
+                        "axis": "x", "extension": extension, "tolerance": x_tolerance,
+                    })
+                    commission_x(api, pid, motion_deadline, acceptance_key, x_profile)
+                    return
+                if paired_x:
+                    print(f"X− ≤ {x_budget:g} mm ({x_span:g} mm span + {extension:g} mm extension). "
+                          f"After the {RELEASE_DISTANCE:g} mm inward release, X+ uses the same ceiling "
+                          "minus net inward displacement, rounded down to a motor step. "
+                          f"Seek speed is {x_speed:g} mm/s.")
+                else:
+                    print(f"One X− seek up to {x_budget:g} mm at {x_speed:g} mm/s.")
+                print("Confirm Z clearance and safe exposure if a trigger never arrives. Keep hands clear.")
+                print("After the seek, keep Y in the corridor until X is back in the clear region.")
+                if read_session_input("1 Execute the displayed X sequence / anything else ends session: ",
+                                      api, pid, motion_deadline).strip() != "1":
+                    return
+                check_session_candidate(api, pid)
+                timeout = 40 + x_budget / x_speed
+                if opposite is not None:
+                    timeout += 45 + opposite / x_speed
+                require(time.monotonic() + timeout < motion_deadline,
+                        "X observation exceeds remaining session time")
+                result = live_first_x(api, x_budget, acceptance_key, timeout=timeout,
+                                     opposite=opposite, extension=extension)
+                if result.get("limit_coincident") or result["outcome"] == "suspect_trigger":
+                    print("X trigger was near the limit. Treat it as inconclusive.", flush=True)
+                elif opposite is not None and result["outcome"] == "pair_observed":
+                    print(f"Observed commanded X span: {result['commanded_span']:.6f} mm.", flush=True)
+                return
+            if target is not None:
+                print(f"Completed traverse at reported Y={position:.6f} mm. Starting rollback.", flush=True)
+                return
+            print(f"Published Y = {position:.6f} mm. Inspect position without touching the toolhead.",
+                  flush=True)
+            while read_session_input("6 End session and restore original Klipper: ",
+                                     api, pid, motion_deadline).strip() != "6":
+                pass
+            return
         elif choice == "8":
             if not negative_observed:
                 print("Combined observation is blocked until an independent Y- trigger is observed.")
@@ -987,7 +1692,7 @@ def development_session(api, pid, motion_deadline):
                   f"at {RELEASE_SPEED:g} mm/s; settle {RELEASE_SETTLE:g} s; then Y-.")
             print("Confirm intended contacts, clear initial pose and both swept paths at fixed X/Z.")
             print("The first trigger may be false. Confirm containment of missed triggers in BOTH legs.")
-            print("Do not touch or reposition the toolhead during the combined sequence.")
+            print("A confirmed Y- trigger is followed by a 5 mm inward release. Do not touch or reposition the toolhead during the combined sequence.")
             try:
                 second_budget = float(read_session_input(
                     f"Select opposite-leg ceiling in mm (up to {PAIR_BUDGET:g}; blank cancels): ",
@@ -1021,6 +1726,7 @@ def development_session(api, pid, motion_deadline):
 
 
 def switch(phase4a=False, development=False):
+    require(not os.path.lexists(NATIVE_MASK), "Native installation owns the staged Klipper tree")
     motion_deadline = time.monotonic() + 19 * 60 if development else None
     require(not any(p.exists() for p in (DROPIN, FENCE, ARMED)), "An earlier trial fence exists")
     require(property_of(CANDIDATE, "LoadState") == "not-found" and not queued(CANDIDATE),
@@ -1028,6 +1734,12 @@ def switch(phase4a=False, development=False):
     require(not property_of(ORIGINAL, "DropInPaths"), "Original service drop-ins changed")
     print("Preflight: checking the staged Klipper revision, source and manifest.", flush=True)
     check_inputs()
+    if LIVE_X_PROPOSAL is not None:
+        require(development and phase4a and LIVE_Y_ACCEPTANCE, "X limit requires an authorized development session")
+        upper = LIVE_X_PROPOSAL["candidate_x_max"]
+        require(type(upper) in (float, int) and math.isfinite(upper)
+                and LIVE_X_PROPOSAL["anchor"] == -34. and -34. < upper < 249.5,
+                "Invalid Artsy candidate X limit")
     launcher = ["-I", "-B", str(phase4a_launcher())] if phase4a else []
     print("Reviewed staged manifest verified; checking original host status.", flush=True)
     original_pid = ready(ORIGINAL, ORIG_SRC, ORIG_PY, ORIG_CFG, ORIG_SOCK, 8)
@@ -1056,6 +1768,11 @@ def switch(phase4a=False, development=False):
     began = time.monotonic()
     candidate_runtime = "21min" if development else "55s"
     session_env = ["--setenv=KVH_ARTSY_SESSION=1"] if development else []
+    acceptance_key = os.urandom(24).hex() if development and LIVE_Y_ACCEPTANCE else ""
+    if acceptance_key:
+        session_env.append(f"--setenv=KVH_ARTSY_ACCEPTANCE_KEY={acceptance_key}")
+    if LIVE_X_PROPOSAL is not None:
+        session_env.append(f"--setenv=KVH_ARTSY_X_MAX={upper:.12g}")
     command("/usr/bin/systemd-run", "--quiet", f"--unit={CANDIDATE}",
             "--property=Type=exec", "--property=Restart=no",
             f"--property=RuntimeMaxSec={candidate_runtime}", *session_env,
@@ -1064,7 +1781,7 @@ def switch(phase4a=False, development=False):
             f"--property=WorkingDirectory={NEW_SRC}", f"--setenv=HOME={HOME}",
             str(NEW_PY), *launcher, str(NEW_SRC / "klippy/klippy.py"), str(NEW_CFG),
             "-I", str(candidate_pty), "-l", str(candidate_log(stamp)), "-a", str(candidate_socket))
-    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 24,
+    pid = ready(CANDIDATE, NEW_SRC, NEW_PY, NEW_CFG, candidate_socket, 40 if development else 24,
                 log=candidate_log(stamp), began=began)
     if phase4a:
         compare(original, settled_snapshot(candidate_socket, True, fresh_observer=True),
@@ -1072,7 +1789,11 @@ def switch(phase4a=False, development=False):
         require(klippy_processes() == {pid} and FENCE.exists() and stopped(ORIGINAL),
                 "Physical observation process isolation changed")
         if development:
-            development_session(candidate_socket, pid, motion_deadline)
+            if acceptance_key:
+                development_session(candidate_socket, pid, motion_deadline, acceptance_key=acceptance_key)
+            else:
+                development_session(candidate_socket, pid, motion_deadline)
+            print("Motion session ended. Restoring original Klipper and collecting the report.", flush=True)
             (STATE / "session-complete").touch()
         else:
             endpoint_observation(candidate_socket)
@@ -1136,16 +1857,22 @@ def archive_prior_attempt():
     files = {path.name for path in STATE.iterdir()}
     require(all(path.is_file() and not path.is_symlink() and path.stat().st_uid == os.geteuid()
                 for path in STATE.iterdir()), "Prior trial files are not trusted")
-    basic = {"worker.py", "report", "result"}
-    allowed = basic | {"attempt", "baseline", "rollback-armed", "candidate-start", "measurement-pass", "session-complete"}
-    observer_files = {"phase4a", "observer.py", "verified_homing.py", "legacy.patch", "development-session"}
+    basic = {"worker.py", "report"}
+    allowed = basic | {"result", "attempt", "baseline", "rollback-armed", "candidate-start",
+                       "measurement-pass", "session-complete"}
+    observer_files = {"phase4a", "observer.py", "verified_homing.py", "legacy.patch", "development-session", "candidate-x.cfg"}
     require(basic <= files <= allowed | observer_files, "Prior trial has unexpected or missing evidence")
-    result = (STATE / "result").read_text().strip()
+    result = (STATE / "result").read_text().strip() if "result" in files else None
     report = (STATE / "report").read_text().splitlines()
-    preflight_only = (files <= basic | {"attempt"} | observer_files and result == "trial-failed"
+    preflight_only = (files <= basic | {"result", "attempt"} | observer_files and result == "trial-failed"
                       and "Rollback: preflight ended before service changes." in report)
+    interrupted_report = (result is None
+                          and {"development-session", "session-complete", "candidate-start"} <= files
+                          and "Rollback: candidate unit stopped. Checking Klippy process exclusivity." in report
+                          and "Rollback: original unit start completed; checking readiness and measurements." in report)
     ran_candidate = ({"baseline", "rollback-armed"} <= files
-                     and result in {"pass", "session-complete", "trial-failed", "rollback-unconfirmed"}
+                     and (result in {"pass", "session-complete", "trial-failed", "rollback-unconfirmed"}
+                          or interrupted_report)
                      and "Original fenced and stopped. Starting one bounded stationary candidate." in report)
     require(preflight_only or ran_candidate, "Prior trial outcome is not eligible for archival")
     require(not queued(SUPERVISOR) and (property_of(SUPERVISOR, "LoadState") == "not-found"
@@ -1179,6 +1906,7 @@ def submit(payload, attempt, phase4a=False, development=False):
         require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
                 and not metadata.st_mode & 0o077, "Unsafe trial submission lock")
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(not os.path.lexists(NATIVE_MASK), "Native installation owns the staged Klipper tree")
         if development:
             start_supervisor(payload, attempt, phase4a=True, development=True)
         elif phase4a:
@@ -1207,13 +1935,33 @@ def start_supervisor(payload, attempt, phase4a=False, development=False):
     os.chown(log, 0, account.pw_gid)
     python = "/usr/bin/python3"
     if development:
+        # The worker needs its own cooked terminal for menu line editing.
         # PID 1 retains ExecStopPost even if the SSH client or worker exits.
-        subprocess.run(["/usr/bin/systemd-run", "--quiet", "--pipe", "--wait",
-                        f"--unit={SUPERVISOR}", "--property=Type=exec",
-                        "--property=RuntimeMaxSec=20min", "--property=TimeoutStopSec=120s",
-                        "--property=KillMode=control-group",
-                        f"--property=ExecStopPost={python} -I -B {worker} rollback-session",
-                        python, "-I", "-B", str(worker), "development-session"], check=True)
+        # Rollback owns its report file. It must not depend on the interactive relay.
+        stop_post = (f"/bin/sh -c 'exec {python} -I -B {worker} rollback-session "
+                     "</dev/null >/dev/null 2>&1'")
+        args = ["/usr/bin/systemd-run", "--quiet", "--pty", "--wait",
+                f"--unit={SUPERVISOR}", "--property=Type=exec",
+                "--property=RuntimeMaxSec=20min", "--property=TimeoutStopSec=120s",
+                "--property=KillMode=control-group", f"--property=ExecStopPost={stop_post}",
+                python, "-I", "-B", str(worker), "development-session"]
+        with subprocess.Popen(args) as relay:
+            while relay.poll() is None:
+                if (STATE / "result").is_file():
+                    # PID 1 already finished rollback and published its final outcome.
+                    try:
+                        relay.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        print("Rollback result recorded. Closing the terminal relay.", flush=True)
+                        relay.terminate()
+                        try:
+                            relay.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            relay.kill()
+                    break
+                time.sleep(0.25)
+            if relay.returncode and not (STATE / "result").is_file():
+                raise subprocess.CalledProcessError(relay.returncode, args)
         return
     command("/usr/bin/systemd-run", "--quiet", "--no-block", f"--unit={SUPERVISOR}",
             "--property=Type=exec", "--property=RuntimeMaxSec=110s",

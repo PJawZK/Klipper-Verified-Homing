@@ -1,7 +1,7 @@
 """Offline verified homing model. This module has no Klipper command entry point."""
 
 from dataclasses import dataclass
-from math import isfinite
+from math import isfinite, ulp
 
 
 class VerificationError(Exception):
@@ -174,3 +174,123 @@ def _check_capture(kinematics, distances, capture, axis, direction,
             or abs(tail[1 - axis]) > tolerance):
         raise VerificationError("Trigger-to-halt overrun outside authorized limits")
     return tail
+
+
+@dataclass(frozen=True)
+class AdaptiveSpan:
+    """Offline policy only: configured working range never changes."""
+    low: float
+    high: float
+    extension: float
+    tolerance: float
+    learned: float = None
+
+    def __post_init__(self):
+        values = (self.low, self.high, self.extension, self.tolerance)
+        if not all(isfinite(v) for v in values):
+            raise VerificationError("Nonfinite adaptive configuration")
+        if not self.low < self.high or self.extension < 0:
+            raise VerificationError("Invalid working range or extension")
+        if not isfinite(self.ceiling) or self.tolerance < 0:
+            raise VerificationError("Invalid search ceiling or tolerance")
+        if self.learned is not None and (
+                not isfinite(self.learned) or not 0 < self.learned <= self.ceiling + ulp(self.ceiling)):
+            raise VerificationError("Learned span outside authorized envelope")
+
+    @property
+    def span(self):
+        return self.high - self.low
+
+    @property
+    def ceiling(self):
+        return self.span + self.extension
+
+    @property
+    def reference(self):
+        return self.span if self.learned is None else self.learned
+
+    def limit_coincident(self, budget, trigger_distance, guard):
+        # A guard is an explicit diagnostic exclusion, not proof of contact.
+        if (not all(isfinite(v) for v in (budget, trigger_distance, guard))
+                or not 0 < trigger_distance <= budget + 1e-9
+                or not 0 < guard):
+            raise VerificationError("Invalid trigger guard inputs")
+        return budget - trigger_distance <= guard + 1e-9
+
+    def opposite_budget(self, inward_from_trigger):
+        """Debit net inward displacement including first stopping overrun."""
+        if not isfinite(inward_from_trigger) or not 0 < inward_from_trigger < self.ceiling:
+            raise VerificationError("Invalid release displacement")
+        return self.ceiling - inward_from_trigger
+
+    def assess(self, observed, *, complete, cleanup_confirmed,
+               limit_coincident=False):
+        if not complete or not cleanup_confirmed:
+            return "fault"
+        if not isfinite(observed) or not 0 < observed <= self.ceiling + 1e-9:
+            return "fault"
+        if limit_coincident:
+            return "suspect_trigger"
+        if abs(observed - self.reference) > self.tolerance + 1e-9:
+            return "review"
+        return "consistent" if self.learned is not None else "calibration_required"
+
+    def learn(self, observed, *, complete, cleanup_confirmed,
+              limit_coincident=False, inspected=False):
+        """Return a new policy only after separate explicit calibration approval."""
+        verdict = self.assess(observed, complete=complete,
+                              cleanup_confirmed=cleanup_confirmed,
+                              limit_coincident=limit_coincident)
+        if not inspected or verdict in ("fault", "suspect_trigger"):
+            raise VerificationError("Calibration not authorized or evidence invalid")
+        return AdaptiveSpan(self.low, self.high, self.extension,
+                            self.tolerance, observed)
+
+    def propose(self, samples):
+        from statistics import median
+
+        if len(samples) < 2:
+            raise VerificationError("Review at least two observations")
+        if any(not isfinite(span) or not 0 < span <= self.ceiling + ulp(self.ceiling) for span in samples):
+            raise VerificationError("Observation outside the active search envelope")
+        if max(samples) - min(samples) > self.tolerance + 1.e-9:
+            raise VerificationError("Observed spread exceeds the configured comparison tolerance")
+        return self.learn(median(samples), complete=True, cleanup_confirmed=True, inspected=True)
+
+
+def _fits_travel(required, available, step):
+    # An owner-rounded endpoint may denote the same motor target. Reject
+    # ambiguous half steps and any extra commandable step. Never round a move.
+    noise = ulp(required) + ulp(available)
+    if required <= available + noise:
+        return True
+    if not step or required - available + noise >= step / 2:
+        return False
+    target = round(available / step) * step
+    return max(abs(required - target), abs(available - target)) + noise < step / 2
+
+
+def released_position(policy, anchor, anchor_direction, final_direction, span, inward_delta,
+                      *, require_working_fit=False, step_distance=0.):
+    """Locate a held coordinate in the native endstop frame."""
+    if (anchor_direction not in (-1, 1) or final_direction not in (-1, 1)
+            or not all(isfinite(v) for v in (anchor, span, inward_delta))
+            or span <= 0. or final_direction * inward_delta >= 0.):
+        raise VerificationError("Invalid released position evidence")
+    if require_working_fit:
+        if policy.learned is None:
+            raise VerificationError("A learned span is required for working-range acceptance")
+        if not isfinite(step_distance) or step_distance < 0:
+            raise VerificationError("Invalid motor step distance")
+        if anchor != (policy.high if anchor_direction > 0 else policy.low):
+            raise VerificationError("Configured anchor does not match the homing endpoint")
+        for source, available in (("learned", policy.learned), ("measured", span)):
+            if not _fits_travel(policy.span, available, step_distance):
+                raise VerificationError(
+                    f"Configured working range [{policy.low:g}, {policy.high:g}] exceeds the verified contacts "
+                    f"({source} span {available:g} mm)")
+    terminal = anchor if final_direction == anchor_direction else anchor + final_direction * span
+    position = terminal + inward_delta
+    if not policy.low <= position <= policy.high:
+        raise VerificationError("Released position outside the configured working range")
+    return position
