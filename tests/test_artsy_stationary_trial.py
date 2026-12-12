@@ -693,6 +693,22 @@ class StatusGatesTest(unittest.TestCase):
             trial.settled_snapshot(trial.ORIG_SOCK, fresh_rollback=True)
         pause.assert_called_once_with(0.5)
 
+    def test_fresh_native_waits_for_idle_and_stops_on_unsafe_status(self):
+        boot = json.loads(json.dumps(self.status))
+        boot["idle_timeout"]["state"] = "Printing"
+        with (patch.object(trial, "rpc", side_effect=[{"status": boot}, {"status": self.status}]),
+              patch.object(trial.time, "sleep") as pause):
+            trial.settled_snapshot(trial.ORIG_SOCK, True, fresh_observer=True)
+        pause.assert_called_once_with(0.5)
+        with (patch.object(trial, "rpc", return_value={"status": boot}),
+              patch.object(trial.time, "monotonic", side_effect=[0, 4]),
+              self.assertRaisesRegex(trial.TelemetryPending, "Fresh native")):
+            trial.settled_snapshot(trial.ORIG_SOCK, True, fresh_observer=True)
+        boot["virtual_sdcard"]["is_active"] = True
+        with (patch.object(trial, "rpc", return_value={"status": boot}),
+              self.assertRaisesRegex(trial.TrialError, "Stationary status checks failed")):
+            trial.snapshot(trial.ORIG_SOCK, True, fresh_observer=True)
+
     def test_adaptive_repeat_waits_for_motion_timer_and_still_requires_ready(self):
         busy = json.loads(json.dumps(self.status))
         busy["idle_timeout"]["state"] = "Printing"

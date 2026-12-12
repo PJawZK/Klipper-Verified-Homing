@@ -424,7 +424,8 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
     idle_state = field("idle_timeout", "state")
     sd_active = field("virtual_sdcard", "is_active")
     idle_print_state = known(print_state, {"standby", "complete", "cancelled", "error"}) != "UNAVAILABLE"
-    waiting_for_ready = ((fresh_rollback and api == ORIG_SOCK and not candidate)
+    fresh_native = fresh_observer and candidate and api == ORIG_SOCK
+    waiting_for_ready = (fresh_native or (fresh_rollback and api == ORIG_SOCK and not candidate)
                          or (after_adaptive_run and api != ORIG_SOCK and candidate))
     idle_pending = waiting_for_ready and idle_print_state and sd_active is False and idle_state == "Printing"
     if (not idle_print_state or sd_active is not False
@@ -473,7 +474,8 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
     if hbb_pending:
         raise TelemetryPending("Fresh host HBB states still match the initialization default")
     if idle_pending:
-        stage = "After adaptive run" if after_adaptive_run else "Fresh original"
+        stage = ("Fresh native" if fresh_native else
+                 "After adaptive run" if after_adaptive_run else "Fresh original")
         raise TelemetryPending(f"{stage}: no active print, waiting for idle_timeout to settle")
     if pending:
         raise TelemetryPending("MCU statistics still pending: " + ", ".join(pending))

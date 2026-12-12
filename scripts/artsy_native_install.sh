@@ -31,14 +31,14 @@ else
     reviewed="$upstream/99e40be0de0198543c85fcc43eb1989cac70e646"
     curl -fsSLo artsy_native_install.py "$upstream/$worker_rev/scripts/artsy_native_install.py"
     printf '%s  artsy_native_install.py\n' "$worker_hash" | sha256sum -c
-    curl -fsSLo artsy_stationary_trial.py "$reviewed/scripts/artsy_stationary_trial.py"
+    curl -fsSLo artsy_stationary_trial.py "$upstream/$worker_rev/scripts/artsy_stationary_trial.py"
     curl -fsSLo artsy-phase4a-legacy.patch "$reviewed/patches/artsy-phase4a-legacy.patch"
     curl -fsSLo native-verified-homing-legacy.patch "$reviewed/patches/native-verified-homing-legacy.patch"
     curl -fsSLo extra.py "$reviewed/extras/verified_homing.py"
     curl -fsSLo kvh_pair_engine.py "$reviewed/scripts/artsy_phase4a_observer.py"
     curl -fsSLo verified_homing.py "$reviewed/offline/verified_homing.py"
     sha256sum -c <<'HASHES'
-b042147bb159b262653cde40b59a40b8fce77b3eb5fd78f0b6e990a08deb06fe  artsy_stationary_trial.py
+261737b72acfe4398c82012e9501d77addb1ceb095ef7a7bac28fc0b812ec469  artsy_stationary_trial.py
 171fba6a0e8e36065ab19e46006545c25087246815a5227081c2d0cbe9205fea  artsy-phase4a-legacy.patch
 a70c05f7319fd3f3a61c564d07f6fe7d63960c059b59f0430ebc03854bf2339a  native-verified-homing-legacy.patch
 148f637c429540ec762cd2a37a57cfe3020afc5d8ffc9a3b2f7b5656f4e0b5eb  extra.py
