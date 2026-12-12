@@ -30,7 +30,7 @@ else
     printf 'Artsy native %s\nAttempt: %s\n' "$mode" "$attempt" >"$report"
     chmod 600 "$report"
     upstream=https://raw.githubusercontent.com/PJawZK/Klipper-Verified-Homing
-    reviewed="$upstream/99e40be0de0198543c85fcc43eb1989cac70e646"
+    reviewed="$upstream/$worker_rev"
     curl -fsSLo artsy_native_install.py "$upstream/$worker_rev/scripts/artsy_native_install.py"
     printf '%s  artsy_native_install.py\n' "$worker_hash" | sha256sum -c
     curl -fsSLo artsy_stationary_trial.py "$upstream/$worker_rev/scripts/artsy_stationary_trial.py"
@@ -40,12 +40,12 @@ else
     curl -fsSLo kvh_pair_engine.py "$reviewed/scripts/artsy_phase4a_observer.py"
     curl -fsSLo verified_homing.py "$reviewed/offline/verified_homing.py"
     sha256sum -c <<'HASHES'
-b81c7038990d211e809b64e2ac4eee9338c2bdbc856c82c9eaa2ded936716014  artsy_stationary_trial.py
+b4f0718e7846fb7d5a916d42577988b56feacfb9201a7fb1d4f0887853af5590  artsy_stationary_trial.py
 171fba6a0e8e36065ab19e46006545c25087246815a5227081c2d0cbe9205fea  artsy-phase4a-legacy.patch
-770602279bd30297fe0fac05bfa9d6905eacdcde9f9d5f00dfecbf69e676f364  native-verified-homing-legacy.patch
-148f637c429540ec762cd2a37a57cfe3020afc5d8ffc9a3b2f7b5656f4e0b5eb  extra.py
-9ccaa4f39cdc997fc00e11609a8d1f15fbaedb280b8c446fcf45663024ce5eb9  kvh_pair_engine.py
-daabee1d7ac0d91c9c79c2d7fcd744218cc091c87b9a400294364b13cfa6a5dd  verified_homing.py
+75c5d6f1efcf429ce9f6befa479c680628fefba5e3797092182b7430f23aa530  native-verified-homing-legacy.patch
+c28cf04be8403f688e3eeb1329b3a3f7a7e9a78aa8723e6148f5391b635d7dae  extra.py
+cc86f04537e6126d8c67b654dec5575e7d483409ee967a36e44f66b48dc61976  kvh_pair_engine.py
+d23e00c09e3bb83505cddb80f786358b7e170942a3c3204de8433ff400583c3f  verified_homing.py
 HASHES
     tar -czf payload.tar.gz artsy_native_install.py artsy_stationary_trial.py \
         artsy-phase4a-legacy.patch native-verified-homing-legacy.patch extra.py \

@@ -343,7 +343,7 @@ def sd_path(settings):
     return (checks.HOME / path[2:] if path.startswith("~/") else Path(path)).resolve()
 
 
-def verify_frontend(pid, settings, *, restart=False):
+def verify_frontend(pid, settings, *, restart=False, updating=False):
     from urllib.parse import quote
 
     checks.check_moonraker(pid, 25)
@@ -366,13 +366,21 @@ def verify_frontend(pid, settings, *, restart=False):
     checks.command("/usr/bin/test", "-w", str(CONFIG), as_user=True)
     checks.command("/usr/bin/test", "-w", str(CONFIG.parent), as_user=True)
     data = json.loads(http("/printer/objects/query?verified_homing"))["result"]["status"]["verified_homing"]
-    require(data["enabled"] and data["state"] == "configured"
-            and all(data["axes"][axis]["learned_reference_span"] is None for axis in "xy"),
-            "Native calibration status is unavailable or already seeded")
+    require(data["enabled"] and data["state"] == "configured", "Native status unavailable")
+    saved = {}
+    for axis in "xy":
+        status = data["axes"][axis]
+        require(status["staged_reference"] is None, "Unsaved reference pending")
+        if updating:
+            require(status["learned_reference_span"] is not None, "Missing saved reference")
+            saved[axis] = {key: status[key] for key in (
+                "learned_reference_span", "saved_repeatability", "minimum", "maximum", "endstop")}
+        else:
+            require(status["learned_reference_span"] is None, "Native calibration already seeded")
     submitted = time.time()
     http("/printer/gcode/script", json.dumps({"script": "VERIFIED_HOMING_STATUS"}).encode())
     store = json.loads(http("/server/gcode_store?count=20"))["result"]["gcode_store"]
-    require(any(item["time"] >= submitted and '"learned_reference_span": null' in item["message"]
+    require(any(item["time"] >= submitted and '"learned_reference_span":' in item["message"]
                 for item in store),
             "Native status response missing from Moonraker console history")
     print("PASS: normal socket, Moonraker console/status, active config, writable roots and Klipper log", flush=True)
@@ -380,6 +388,7 @@ def verify_frontend(pid, settings, *, restart=False):
         since = time.time()
         http("/printer/restart", b"{}")
         return since
+    return saved
 
 
 def start(src, python, *, native_update=False):
@@ -531,9 +540,9 @@ def rollback(job, automatic=False):
     RECEIPT.unlink()
 
 
-UART = "klippy/extras/tmc_uart.py"
-OLD_NATIVE = "a70c05f7319fd3f3a61c564d07f6fe7d63960c059b59f0430ebc03854bf2339a"
-NEW_UART = "2d3e5ef2571c59a9b16a16f420c8e22cee0fe17a50075e2f3b26e34c785eb6f0"
+HOMING = "klippy/extras/homing.py"
+OLD_NATIVE = "770602279bd30297fe0fac05bfa9d6905eacdcde9f9d5f00dfecbf69e676f364"
+NEW_HOMING = "a1c7e913dc8958aceaf105baf7a5090a2cc0dac063501ef7c3c583c552657c43"
 
 
 def check_installed(original):
@@ -553,31 +562,40 @@ def check_installed(original):
 
 
 def update_files(original):
-    return (checks.NEW_SRC / UART, original / PATCHES[1], original / "source-hashes.json")
+    # Bundle names are distinct even though two installed paths share a basename.
+    files = {name: checks.NEW_SRC / path for name, path in MODULES.items()}
+    files.update({"new-homing": checks.NEW_SRC / HOMING, PATCHES[1]: original / PATCHES[1],
+                  "new-receipt": original / "source-hashes.json"})
+    return files
 
 
 def prepare_update(job, original):
     record = check_installed(original)
-    uart, patch, receipt = update_files(original)
+    patch = original / PATCHES[1]
     replacement = job / patch.name
     require(record["patches"][patch.name] == OLD_NATIVE
-            and record["states"][2][UART] == checks.PHASE4A_CORE[UART]
-            and replacement.read_bytes().startswith(patch.read_bytes()), "Unexpected UART baseline")
+            and record["states"][2][HOMING] == checks.PHASE4A_CORE[HOMING]
+            and replacement.read_bytes().startswith(patch.read_bytes()), "Unexpected native baseline")
     with tempfile.TemporaryDirectory() as directory:
         scratch = Path(directory)
-        target = scratch / UART
+        target = scratch / HOMING
         target.parent.mkdir(parents=True)
-        shutil.copyfile(uart, target)
-        apply_patch(scratch, replacement, owner=False, paths=[UART])
-        require(digest(target) == NEW_UART, "Unexpected UART patch result")
-        atomic(job / "new-uart", target.read_bytes(), 0o600)
-        apply_patch(scratch, replacement, owner=False, reverse=True, paths=[UART])
-        require(digest(target) == checks.PHASE4A_CORE[UART], "UART reversal differs")
-    record["states"][2][UART] = NEW_UART
+        shutil.copyfile(checks.NEW_SRC / HOMING, target)
+        apply_patch(scratch, replacement, owner=False, paths=[HOMING])
+        require(digest(target) == NEW_HOMING, "Unexpected homing patch result")
+        atomic(job / "new-homing", target.read_bytes(), 0o600)
+        apply_patch(scratch, replacement, owner=False, reverse=True, paths=[HOMING])
+        require(digest(target) == checks.PHASE4A_CORE[HOMING], "Homing reversal differs")
+    record["states"][2][HOMING] = NEW_HOMING
     record["patches"][patch.name] = digest(replacement)
+    for name, path in MODULES.items():
+        require(digest(job / name), "Missing module payload")
+        compile((job / name).read_bytes(), path, "exec")
+        record["modules"][path] = digest(job / name)
     atomic(job / "new-receipt", json.dumps(record).encode(), 0o600)
-    for path in (uart, patch, receipt):
-        atomic(job / ("old-" + path.name), path.read_bytes(), 0o600)
+    for name, path in update_files(original).items():
+        atomic(job / ("old-" + name), path.read_bytes(), 0o600)
+    check_installed(original)
 
 
 def stop_native(original):
@@ -587,8 +605,8 @@ def stop_native(original):
 
 
 def replace_update(job, original, reverse=False):
-    for path, new in zip(update_files(original), ("new-uart", PATCHES[1], "new-receipt")):
-        old = job / ("old-" + path.name)
+    for new, path in update_files(original).items():
+        old = job / ("old-" + new)
         replacement = job / new
         allowed = (digest(old), digest(replacement)) if reverse else (digest(old),)
         require(digest(path) in allowed, f"Unexpected update state: {path.name}")
@@ -618,7 +636,8 @@ def update_native(job, recover=False):
         require(gate.is_file(), "Missing launch gate")
         pid = checks.ready(ORIGINAL, checks.NEW_SRC, checks.NEW_PY, CONFIG, SOCKET, 10)
         before, settings, identity = idle_state(development=True)
-        verify_frontend(pid, settings)
+        saved = verify_frontend(pid, settings, updating=True)
+        config_hash = digest(CONFIG)
         prepare_update(job, original)
         require(idle_state(development=True) == (before, settings, identity), "Native state changed")
         atomic(marker, attempt.encode(), 0o600)
@@ -630,10 +649,13 @@ def update_native(job, recover=False):
     config, settings, actual = idle_state(fresh=True, development=True)
     if not recover:
         require(config == before and actual == identity, "Native configuration or MCU identity changed")
-    verify_frontend(pid, settings)
+    observed = verify_frontend(pid, settings, updating=True)
+    if not recover:
+        require(observed == saved and digest(CONFIG) == config_hash, "Saved calibration or config changed")
+        print("PASS: saved references, repeatability, limits and printer.cfg unchanged", flush=True)
     check_installed(original)
     print("PASS: prior native installation restored" if recover else
-          "PASS: native UART updated, rollback hashes verified, stationary and ready", flush=True)
+          "PASS: native reliability update applied, rollback hashes verified, stationary and ready", flush=True)
 
 
 def submit(mode, attempt, payload):

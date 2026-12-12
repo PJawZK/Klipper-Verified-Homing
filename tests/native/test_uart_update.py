@@ -25,7 +25,7 @@ class UpdateTest(unittest.TestCase):
             shutil.copyfile(ROOT / "patches" / legacy, original / legacy)
             shutil.copyfile(ROOT / "patches" / native, job / native)
             (original / native).write_bytes((job / native).read_bytes().split(
-                b"--- a/klippy/extras/tmc_uart.py")[0])
+                b"--- a/klippy/extras/homing.py")[0])
             paths = worker.checks.PHASE4A_CORE
             for path in paths:
                 (source / path).parent.mkdir(parents=True, exist_ok=True)
@@ -39,6 +39,10 @@ class UpdateTest(unittest.TestCase):
             helper = source / "klippy/chelper/c_helper.so"
             helper.parent.mkdir()
             helper.write_bytes(b"unchanged")
+            for name, module in zip(worker.MODULES, ("extras/verified_homing.py",
+                                                     "scripts/artsy_phase4a_observer.py",
+                                                     "offline/verified_homing.py")):
+                shutil.copyfile(ROOT / module, job / name)
             for path in worker.MODULES.values():
                 (source / path).write_bytes(b"installed")
             receipt = original / "source-hashes.json"
@@ -49,15 +53,22 @@ class UpdateTest(unittest.TestCase):
             prior = receipt.read_bytes()
             with patch.object(worker.checks, "NEW_SRC", source), patch.object(worker, "as_owner", worker.action):
                 worker.prepare_update(job, original)
-                uart = source / worker.UART
-                uart.write_bytes(b"unexpected drift")
+                core = source / worker.HOMING
+                core.write_bytes(b"unexpected drift")
                 with self.assertRaises(worker.checks.TrialError):
                     worker.replace_update(job, original)
-                uart.write_bytes((job / "new-uart").read_bytes())
+                core.write_bytes((job / "new-homing").read_bytes())
                 worker.replace_update(job, original, reverse=True)
                 self.assertEqual(receipt.read_bytes(), prior)
                 worker.replace_update(job, original)
-                self.assertEqual(worker.digest(uart), worker.NEW_UART)
+                self.assertEqual(worker.digest(core), worker.NEW_HOMING)
+                for name, path in worker.MODULES.items():
+                    self.assertEqual(worker.digest(source / path), worker.digest(job / name))
+                worker.replace_update(job, original, reverse=True)
+                self.assertEqual(receipt.read_bytes(), prior)
+                for path in worker.MODULES.values():
+                    self.assertEqual((source / path).read_bytes(), b"installed")
+                worker.replace_update(job, original)
                 worker.restore_stage(original)
                 self.assertEqual({p: worker.digest(source / p) for p in paths}, states[0])
 
