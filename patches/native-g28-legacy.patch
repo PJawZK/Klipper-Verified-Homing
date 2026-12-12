@@ -26,7 +26,15 @@
          # Notify of upcoming homing operation
          self.printer.send_event("homing:home_rails_begin", self, rails)
          # Alter kinematics class to think printer is at forcepos
-@@ -388,10 +407,14 @@
+@@ -350,6 +369,7 @@
+ class PrinterHoming:
+     def __init__(self, config):
+         self.printer = config.get_printer()
++        self.supports_verified_g28 = True
+         # Register g-code commands
+         gcode = self.printer.lookup_object('gcode')
+         gcode.register_command('G28', self.cmd_G28)
+@@ -388,10 +408,14 @@
              axes = [0, 1, 2]
          homing_state = Homing(self.printer)
          homing_state.set_axes(axes)

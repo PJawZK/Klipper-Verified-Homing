@@ -237,6 +237,8 @@ class HomingUARTTests(unittest.TestCase):
             host.invoke_shutdown.side_effect = lambda msg: setattr(host.is_shutdown, "return_value", True)
             vh = extra.__new__(extra)
             vh.printer, vh.homing_current, vh.save_eligible = host, None, set()
+            vh._release_parameters = Mock(return_value=(5., 20., 1.))
+            host.lookup_object.return_value.get_kinematics.return_value.rails = [Mock(), Mock()]
             move = HomingMove(host, [], toolhead=Mock())
             endstop = Mock()
             endstop.home_cancel.side_effect = ValueError("disable timeout")

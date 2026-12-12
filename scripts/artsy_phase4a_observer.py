@@ -139,7 +139,7 @@ def observation_context(printer, direction, budget, paired=False, *, adaptive=No
     speed = info.speed if adaptive is not None else SPEED
     if ((not native and (info.positive_dir != (axis == 1) or speed > SPEED))
             or not math.isfinite(speed) or not 0 < speed
-            or toolhead.max_velocity < speed or info.retract_dist != 0
+            or toolhead.max_velocity < speed or (not native and info.retract_dist != 0)
             or info.position_endstop != (hi if info.positive_dir else lo)
             or (adaptive is None and (info.speed != SPEED or (lo, hi) != (0., 238.5)))
             or (adaptive is not None and (lo, hi) != (adaptive.low, adaptive.high))
@@ -208,7 +208,10 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
         fixture=getattr(ref, "verification_pair", False)
         and printer.lookup_object("toolhead").mcu.is_fileoutput(), **({"native": True} if native else {}), **kwargs,
         **({"axis": axis} if axis == 0 else {}))
-    speed = SPEED if adaptive is None else rail.get_homing_info().speed
+    info = rail.get_homing_info()
+    speed = SPEED if adaptive is None else info.speed
+    if native and opposite_leg:
+        speed = info.second_homing_speed
     if adaptive is not None:
         report["speed"] = speed
         report["configured_sgthrs"] = {name: d.fields.get_field("sgthrs") for name, d in drivers.items()}
@@ -346,10 +349,12 @@ def observe(printer, capability, report, budget=BUDGET, *, ref=None,
     report["outcome"] = outcome
 
 
-def _release_pair(printer, ref, leg, motors, kin, distances):
+def _release_pair(printer, ref, leg, motors, kin, distances,
+                  profile=(RELEASE_DISTANCE, RELEASE_SPEED, RELEASE_SETTLE)):
     """Use one private reference and keep motor counters continuous."""
     from verified_homing import xy_displacement
 
+    distance, speed, settle = profile
     toolhead = printer.lookup_object("toolhead")
     enables = printer.lookup_object("stepper_enable")
 
@@ -367,31 +372,31 @@ def _release_pair(printer, ref, leg, motors, kin, distances):
     other = 1 - axis
     direction = leg["direction"]
     tail = leg["commanded_overrun_xy"]
-    if abs(tail[other]) > 1.e-9 or not 0 <= direction * tail[axis] < RELEASE_DISTANCE:
+    if abs(tail[other]) > 1.e-9 or not 0 <= direction * tail[axis] < distance:
         raise printer.command_error("Stop overrun exceeds the inward release allowance")
     start = sample()
     if start != leg["halt"]:
         raise printer.command_error("Counter continuity lost before release")
     ref.observation_release_authorized = True
-    toolhead.release_homing_reference(ref, -direction * RELEASE_DISTANCE, RELEASE_DISTANCE,
-                                      speed=RELEASE_SPEED)
+    toolhead.release_homing_reference(ref, -direction * distance, distance,
+                                      speed=speed)
     toolhead.wait_moves()
-    toolhead.dwell(RELEASE_SETTLE)
+    toolhead.dwell(settle)
     toolhead.wait_moves()
     end = sample()
     delta = xy_displacement(kin, distances, start, end)
     quantization = max(distances.values())
-    if (abs(delta[other]) > 1.e-9 or not 0 < -direction * delta[axis] <= RELEASE_DISTANCE + 1.e-9
-            or RELEASE_DISTANCE + direction * delta[axis] > quantization + 1.e-9
+    if (abs(delta[other]) > 1.e-9 or not 0 < -direction * delta[axis] <= distance + 1.e-9
+            or distance + direction * delta[axis] > quantization + 1.e-9
             or direction * (tail[axis] + delta[axis]) >= 0):
         raise printer.command_error("Commanded release outside the reviewed inward movement")
     return {"start": start, "end": end, "commanded_xy": delta,
-            "speed": RELEASE_SPEED, "settle_seconds": RELEASE_SETTLE}
+            "speed": speed, "settle_seconds": settle}
 
 
 def observe_pair(printer, capability, report, first_budget, second_budget, *, adaptive=None,
                  verification=None, previous=None, publish=False, axis=1, park=None, first_direction=None,
-                 native=False, native_current=None, learning=False):
+                 native=False, native_current=None, learning=False, native_release=None):
     """Observe both endpoints, with optional verified publication."""
     from mcu import MCU_trsync
     from verified_homing import released_position, xy_displacement
@@ -408,6 +413,8 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
             raise printer.command_error("Experimental X requires an admitted observation-only scope")
     elif axis != 1:
         raise printer.command_error("Unsupported observation axis")
+    release_profile = native_release if native else (RELEASE_DISTANCE, RELEASE_SPEED, RELEASE_SETTLE)
+    distance, release_speed, _ = release_profile
     if native:
         rail = printer.lookup_object("toolhead").get_kinematics().rails[axis]
         direction = 1 if rail.get_homing_info().positive_dir else -1
@@ -427,7 +434,7 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
     distances = {name: motor.get_step_dist() for name, motor in motors.items()}
     lo, hi = rail.get_range()
     report.update(expected_span=hi - lo, legs=[], reference_accepted=False,
-                  release_distance=RELEASE_DISTANCE, release_speed=RELEASE_SPEED)
+                  release_distance=distance, release_speed=release_speed)
     origin = toolhead.get_position()[axis]
     report["safe_to_rollback"] = False
     admission = (dict(observation=capability, observation_direction=direction, observation_pair=True)
@@ -435,7 +442,7 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
     if first_direction is not None:
         admission["verification_direction"] = first_direction
     limits = sorted((origin + direction * first_budget,
-                     origin - direction * (RELEASE_DISTANCE + second_budget)))
+                     origin - direction * (distance + second_budget)))
     ref = toolhead.begin_homing_reference(axis, tuple(limits), **admission)
     completed = False
     try:
@@ -466,7 +473,7 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
             completed = True
             return
         report["stage"] = "release"
-        release = report["release"] = _release_pair(printer, ref, first, motors, kin, distances)
+        release = report["release"] = _release_pair(printer, ref, first, motors, kin, distances, release_profile)
         if adaptive is not None:
             inward = -direction * (first["commanded_overrun_xy"][axis] + release["commanded_xy"][axis])
             # Round down to the coarsest motor step to avoid rounding beyond the hard envelope.
@@ -517,7 +524,7 @@ def observe_pair(printer, capability, report, first_budget, second_budget, *, ad
             report["limit_coincident"] = second.get("limit_coincident") is not False
         if not report.get("limit_coincident"):
             report["stage"] = "final_release"
-            report["final_release"] = _release_pair(printer, ref, second, motors, kin, distances)
+            report["final_release"] = _release_pair(printer, ref, second, motors, kin, distances, release_profile)
         report.update(outcome="pair_observed", stage="complete")
         completed = True
         if verification is not None and not learning and (axis == 1 or publish or adaptive.learned is not None):

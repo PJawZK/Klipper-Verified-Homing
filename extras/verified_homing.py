@@ -4,6 +4,7 @@
 import json
 import gc
 import logging
+import math
 import time
 
 
@@ -23,6 +24,12 @@ class VerifiedHoming:
     def __init__(self, config):
         self.printer = config.get_printer()
         self.enabled = config.getboolean("enabled", False)
+        self.g28_mode = config.getchoice("g28_mode", ["stock", "unrestricted", "policy"], "stock")
+        self.g28_axes = config.get("g28_axes", "xy").lower()
+        if not self.g28_axes or any(axis not in "xy" for axis in self.g28_axes) or len(set(self.g28_axes)) != len(self.g28_axes):
+            raise config.error("g28_axes must list X and/or Y once")
+        self.release_settle = config.getfloat("release_settle", 0., minval=0.)
+        self.release_overrides = {}
         self.calibration = {}
         self.axis_options = {}
         self.metadata = {}
@@ -36,6 +43,7 @@ class VerifiedHoming:
         self.section = config.get_name()
         self.homing_current = config.getfloat("homing_current", None, above=0.)
         for axis in "xy":
+            self.release_overrides[axis] = config.getfloat(axis + "_release_distance", None, above=0.)
             span = config.getfloat(axis + "_reference", None, above=0.)
             extension = config.getfloat(axis + "_extension", 0., minval=0.)
             tolerance = config.getfloat(axis + "_tolerance", None, above=0.)
@@ -55,6 +63,10 @@ class VerifiedHoming:
                 except (ValueError, AttributeError):
                     # An unsupported historical record is informational.
                     pass
+        if self.enabled and self.g28_mode != "stock":
+            if any(axis not in self.calibration for axis in self.g28_axes):
+                raise config.error("Verified G28 requires a saved reference and tolerance for each selected axis")
+            self.printer.register_event_handler("klippy:connect", self._check_g28_config)
         self.motion_configured = self.enabled and bool(self.axis_options)
         if self.enabled:
             gcode = self.printer.lookup_object("gcode")
@@ -117,23 +129,50 @@ class VerifiedHoming:
 
         return min(motor.get_step_dist() for motor in context[-2].values())
 
+    def _check_g28_config(self):
+        toolhead = self.printer.lookup_object("toolhead")
+        kin = toolhead.get_kinematics()
+        if (not getattr(self.printer.lookup_object("homing"), "supports_verified_g28", False)
+                or kin.__class__.__module__ != "kinematics.corexy"):
+            raise self.printer.config_error("Verified G28 requires the native CoreXY G28 patch")
+        if self.g28_mode == "policy" and self.printer.lookup_object(
+                "verified_homing_reachability", None) is None:
+            raise self.printer.config_error("Verified G28 policy is missing")
+        for axis in self.g28_axes:
+            self._release_parameters(axis, kin.rails["xy".index(axis)], self.printer.config_error)
+
+    def manages_g28(self, axis):
+        return self.enabled and self.g28_mode != "stock" and axis in self.g28_axes
+
     def handles_g28(self, rails, axes):
-        if not self.motion_configured or len(axes) != 1 or axes[0] not in (0, 1):
-            return False
-        policy = self.printer.lookup_object("verified_homing_reachability", None)
-        if policy is None or "xy"[axes[0]] not in self.axis_options:
+        if len(axes) != 1 or axes[0] not in (0, 1) or not self.manages_g28("xy"[axes[0]]):
             return False
         kin = self.printer.lookup_object("toolhead").get_kinematics()
-        return (kin.__class__.__module__ == "kinematics.corexy"
-                and rails == [kin.rails[axes[0]]])
+        if rails != [kin.rails[axes[0]]]:
+            raise self.printer.command_error("Verified G28 received an unsupported rail")
+        return True
 
     def home_g28_axis(self, gcmd, index):
         kin = self._motion_context(gcmd, require_clearance=False)
-        # This policy must check live geometry for this axis without moving.
-        policy = self.printer.lookup_object("verified_homing_reachability")
-        if not policy.allows_axis(index):
-            raise gcmd.error("Verified G28 axis clearance is unconfirmed")
+        if self.g28_mode == "policy":
+            policy = self.printer.lookup_object("verified_homing_reachability")
+            if not policy.allows_axis(index, gcmd):
+                raise gcmd.error("Verified G28 axis clearance is unconfirmed")
         self._verify_axes(gcmd, kin, "xy"[index])
+
+    def _release_parameters(self, axis, rail, error):
+        info = rail.get_homing_info()
+        distance = self.release_overrides[axis]
+        if distance is None:
+            distance = info.retract_dist
+        if not math.isfinite(distance) or distance <= 0.:
+            raise error("Verified %s requires positive homing_retract_dist or %s_release_distance"
+                        % (axis.upper(), axis))
+        if (not all(math.isfinite(value) for value in (info.speed, info.retract_speed,
+                                                      info.second_homing_speed, self.release_settle))
+                or max(info.retract_speed, info.second_homing_speed) > info.speed):
+            raise error("Verified seek and release speeds must fit the native first-seek speed limit")
+        return distance, info.retract_speed, self.release_settle
 
     def cmd_VERIFIED_HOME(self, gcmd):
         kin = self._motion_context(gcmd)
@@ -147,7 +186,6 @@ class VerifiedHoming:
         if self.failed_axis is not None and axes[0] != self.failed_axis:
             raise gcmd.error("Retry the failed axis before verifying another axis")
 
-        from kvh_pair_engine import RELEASE_DISTANCE
         from verified_homing import AdaptiveSpan, VerificationError, released_position
         # Reject unusable comparisons and unsupported native rails before any seek.
         plans = []
@@ -160,8 +198,9 @@ class VerifiedHoming:
                 policy = AdaptiveSpan(*rail.get_range(), extension, tolerance, span)
                 direction = 1 if info.positive_dir else -1
                 step = self._check_policy(gcmd, index, kin, policy)
+                distance, _, _ = self._release_parameters(axis, rail, gcmd.error)
                 released_position(policy, info.position_endstop, direction, -direction, span,
-                                  direction * RELEASE_DISTANCE, require_working_fit=True,
+                                  direction * distance, require_working_fit=True,
                                   step_distance=step)
                 plans.append((axis, index, policy))
         except (VerificationError, printer.command_error) as error:
@@ -226,6 +265,8 @@ class VerifiedHoming:
         from kvh_pair_engine import observe_pair
 
         printer = self.printer
+        rail = printer.lookup_object("toolhead").get_kinematics().rails[index]
+        release = self._release_parameters(axis, rail, gcmd.error)
         capability = object()
         self._active = (getcurrent(), capability, index)
         printer._kvh_command_active = True
@@ -246,7 +287,7 @@ class VerifiedHoming:
             observe_pair(printer, None, report, policy.ceiling, policy.ceiling,
                          adaptive=policy, verification=capability, publish=not learning,
                          axis=index, native=True, native_current=self.homing_current,
-                         learning=learning)
+                         learning=learning, native_release=release)
             if learning:
                 if not self._valid_pair(report) or report.get("reference_accepted"):
                     raise gcmd.error("Learning requires a complete pair and confirmed release")
@@ -280,7 +321,7 @@ class VerifiedHoming:
                 and "commanded_span" in report)
 
     def _conditions(self, axis, rail):
-        from kvh_pair_engine import RELEASE_DISTANCE, RELEASE_SETTLE, RELEASE_SPEED
+        release = self._release_parameters(axis, rail, self.printer.command_error)
 
         toolhead = self.printer.lookup_object("toolhead")
         info = rail.get_homing_info()
@@ -296,13 +337,17 @@ class VerifiedHoming:
                                             else self.homing_current),
                             "hold_current": status["hold_current"],
                             "sense_resistor": driver.get_status.__self__.current_helper.sense_resistor}
-        return {"version": 1, "working_range": [*rail.get_range(), info.position_endstop],
+        record = {"version": 1, "working_range": [*rail.get_range(), info.position_endstop],
                 "measurement": {"axis": axis, "endstop_pin": self.printer.lookup_object("configfile").get_status(
                                     self.printer.get_reactor().monotonic())["settings"][
                                         "stepper_" + axis]["endstop_pin"],
                                 "positive_dir": info.positive_dir, "speed": info.speed,
                                 "accel": toolhead.max_accel, "motors": motors,
-                                "release": [RELEASE_DISTANCE, RELEASE_SPEED, RELEASE_SETTLE]}}
+                                "release": list(release)}}
+        # Legacy metadata implies both seeks used the first speed.
+        if info.second_homing_speed != info.speed:
+            record["measurement"]["second_speed"] = info.second_homing_speed
+        return record
 
     def cmd_VERIFIED_HOMING_LEARN(self, gcmd):
         from statistics import mean, median
@@ -440,7 +485,8 @@ class VerifiedHoming:
         if self.motion_configured:
             supported = getattr(toolhead, "supports_native_verified_homing", lambda: False)()
             state = "verifying" if self._active is not None else "configured"
-            status.update(state=state if supported else "motion_unavailable", last=self.last)
+            status.update(state=state if supported else "motion_unavailable", last=self.last,
+                          g28_mode=self.g28_mode, g28_axes=self.g28_axes)
             for axis, (extension, tolerance) in self.axis_options.items():
                 record = self.learning.get(axis)
                 if record is not None:

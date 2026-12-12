@@ -154,7 +154,7 @@ def check_native_calibration(printer, toolhead, gcode, extra):
         assert "y" in toolhead.get_status(now())["homed_axes"]
 
 
-def check_native_verified_command(printer, calibration=False):
+def check_native_verified_command(printer, calibration=False, artsy=False):
     # The fixture has received its only input. Avoid debug-file EOF while
     # native motor-enable and transport completions yield to the reactor.
     gcode_io = printer.lookup_object("gcode_io")
@@ -165,7 +165,8 @@ def check_native_verified_command(printer, calibration=False):
     extra = printer.lookup_object("verified_homing")
     sd = printer.lookup_object("virtual_sdcard")
     now = printer.get_reactor().monotonic
-    gcode.run_script_from_command("G28 X Y\nG1 X100 Y100 F600")
+    if not artsy:
+        gcode.run_script_from_command("G28 X Y\nG1 X100 Y100 F600")
     drivers = [printer.lookup_object("tmc2209 stepper_" + axis) for axis in "xy"]
 
     def current():
@@ -190,6 +191,9 @@ def check_native_verified_command(printer, calibration=False):
             logging.info("KVH_NATIVE_PASS")
             printer.request_exit("exit")
             return
+        if artsy:
+            gcode.run_script_from_command("SET_TMC_CURRENT STEPPER=stepper_x CURRENT=1.05 HOLDCURRENT=0.55")
+            gcode.run_script_from_command("SET_TMC_CURRENT STEPPER=stepper_y CURRENT=0.95 HOLDCURRENT=0.45")
         original_current = current()
         start = toolhead.get_position()
         expect_error(printer, "physical clearance",
@@ -215,6 +219,8 @@ def check_native_verified_command(printer, calibration=False):
                 return native_drip(target, *args, **kwargs)
             assert all(run < 0.75 for run, _ in current())
             ref = kwargs["homing_ref"]
+            info = ref.rail.get_homing_info()
+            assert args[0] == (info.second_homing_speed if ref.released else info.speed)
             axis = ref.axis
             if not ref.released:
                 def concurrent():
@@ -231,40 +237,92 @@ def check_native_verified_command(printer, calibration=False):
             captured.append(("xy"[axis], direction))
             return native_drip(recorded, *args, **kwargs)
 
-        with patch.object(gcode, "is_fileinput", False), patch.object(toolhead, "drip_move", side_effect=drip):
-            gcode.run_script_from_command("CHECK_KVH_MOTION_MACRO")
-            expected = []
-            for axis in "yx":
-                rail = toolhead.get_kinematics().rails["xy".index(axis)]
-                direction = 1 if rail.get_homing_info().positive_dir else -1
-                expected.extend([(axis, direction), (axis, -direction)])
-            assert captured == expected
-            assert toolhead.get_status(now())["homed_axes"] == "xy"
-            status = extra.get_status(now())
-            assert status["last"]["result"] == "accepted"
-            assert status["axes"]["x"]["latest_measured_span"] == 288.25
-            assert status["axes"]["x"]["learned_reference_span"] == 288.
-            assert status["axes"]["y"]["latest_measured_span"] == 241.25
-            assert status["axes"]["x"]["measured_minus_configured"] == 4.75
-            output = []
-            gcode.register_output_handler(output.append)
-            gcode.run_script_from_command("VERIFIED_HOMING_STATUS")
-            assert any("X travel vs configured 283.5 mm: learned +4.5 mm" in line for line in output)
-            assert any("measured +4.75 mm" in line for line in output)
-            assert toolhead._homing_reference is None
-            assert current() == original_current
-            gcode.run_script_from_command("G1 X100 Y100 F600")
-            assert toolhead.get_position()[:2] == [100., 100.]
+        if not artsy:
+            rail = toolhead.get_kinematics().rails[1]
+            old = extra._conditions("y", rail)
+            info = rail.get_homing_info()
+            assert old["measurement"].get("second_speed", info.speed) == info.second_homing_speed
+            with (patch.dict(extra.release_overrides, y=None),
+                  patch.object(rail, "get_homing_info", return_value=info._replace(retract_dist=5.))):
+                assert extra._conditions("y", rail) == old
+            with patch.dict(extra.release_overrides, y=None):
+                with patch.object(rail, "get_homing_info", return_value=info._replace(retract_dist=0.)):
+                    expect_error(printer, "requires positive homing_retract_dist",
+                                 lambda: gcode.run_script_from_command("VERIFIED_HOME AXES=Y CLEARANCE=1"))
+            with patch.object(gcode, "is_fileinput", False), patch.object(toolhead, "drip_move", side_effect=drip):
+                gcode.run_script_from_command("CHECK_KVH_MOTION_MACRO")
+                expected = []
+                for axis in "yx":
+                    rail = toolhead.get_kinematics().rails["xy".index(axis)]
+                    direction = 1 if rail.get_homing_info().positive_dir else -1
+                    expected.extend([(axis, direction), (axis, -direction)])
+                assert captured == expected
+                assert toolhead.get_status(now())["homed_axes"] == "xy"
+                status = extra.get_status(now())
+                assert status["last"]["result"] == "accepted"
+                assert status["axes"]["x"]["latest_measured_span"] == 288.25
+                assert status["axes"]["x"]["learned_reference_span"] == 288.
+                assert status["axes"]["y"]["latest_measured_span"] == 241.25
+                assert status["axes"]["x"]["measured_minus_configured"] == 4.75
+                output = []
+                gcode.register_output_handler(output.append)
+                gcode.run_script_from_command("VERIFIED_HOMING_STATUS")
+                assert any("X travel vs configured 283.5 mm: learned +4.5 mm" in line for line in output)
+                assert any("measured +4.75 mm" in line for line in output)
+                assert toolhead._homing_reference is None
+                assert current() == original_current
+                gcode.run_script_from_command("G1 X100 Y100 F600")
+                assert toolhead.get_position()[:2] == [100., 100.]
+        if artsy:
+            original = toolhead.get_position()
+            with patch.object(toolhead, "drip_move", side_effect=drip):
+                expect_error(printer, "confirmed clear start",
+                             lambda: gcode.run_script_from_command("G28 X C1"))
+                expect_error(printer, "confirmed clear start",
+                             lambda: gcode.run_script_from_command("G28"))
+                assert captured == [] and toolhead.get_position() == original
+                assert not toolhead.get_status(now())["homed_axes"]
+                with patch.object(sd, "current_file", object()):
+                    expect_error(printer, "idle virtual SD",
+                                 lambda: gcode.run_script_from_command("G28 C1"))
+                provider = printer.lookup_object("verified_homing_reachability")
+                with patch.object(provider, "_pose", return_value=(toolhead, "x", [-15., 0., 0., 0.])):
+                    expect_error(printer, "confirmed clear start",
+                                 lambda: gcode.run_script_from_command("G28 Y C1"))
+                assert captured == []
+                with patch.object(toolhead, "release_homing_reference",
+                                  wraps=toolhead.release_homing_reference) as releases:
+                    gcode.run_script_from_command("G28 C1")
+                assert len(releases.call_args_list) == 4
+                assert all(abs(call.args[1]) == 5. and call.kwargs["speed"] == 20.
+                           for call in releases.call_args_list)
+                assert [axis for axis, _ in captured] == ["y", "y", "x", "x"]
+                assert toolhead.get_position()[:2] == [118.5, 118.5]
+                assert toolhead.get_status(now())["homed_axes"] == "xyz"
+                assert current() == original_current
+            gcode.run_script_from_command("M112")
+            assert printer.is_shutdown()
+            logging.info("KVH_NATIVE_PASS")
+            printer.request_exit("exit")
+            return
         # Install only a fixture policy. Product code has no autonomous policy.
         from types import SimpleNamespace
         allowed = True
         decisions = []
 
-        def allows_axis(index):
+        def allows_axis(index, command):
             decisions.append(index)
             return allowed
 
+        extra.g28_mode = "policy"
+        try:
+            extra._check_g28_config()
+        except printer.config_error as error:
+            assert "policy is missing" in str(error)
+        else:
+            raise AssertionError("Missing G28 policy was accepted")
         printer.add_object("verified_homing_reachability", SimpleNamespace(allows_axis=allows_axis))
+        extra._check_g28_config()
         with patch.object(toolhead, "drip_move", side_effect=drip):
             for command, axes in (("G28 Y", [1]), ("G28 X", [0]), ("G28 Y X", [0, 1])):
                 decisions.clear()
@@ -281,9 +339,14 @@ def check_native_verified_command(printer, calibration=False):
             with patch.object(sd, "current_file", object()):
                 expect_error(printer, "idle virtual SD",
                              lambda: gcode.run_script_from_command("G28 Y"))
-            allowed = True
+            # Unrestricted mode requires no policy decision.
+            extra.g28_mode = "unrestricted"
+            decisions.clear()
             captured.clear()
             gcode.run_script_from_command("G28")
+            assert decisions == []
+            extra.g28_mode = "policy"
+            allowed = True
             assert [axis for axis, _ in captured] == ["x", "x", "y", "y"]
             assert toolhead.get_status(now())["homed_axes"] == "xyz"
         decisions.clear()
@@ -637,7 +700,7 @@ def main():
     parser.add_argument("--fail-restore", action="store_true")
     parser.add_argument("--verify", nargs=2, metavar=("AXIS", "SCENARIO"))
     parser.add_argument("--readiness", action="store_true")
-    parser.add_argument("--native-kvh", choices=("disabled", "preview", "motion", "motion-safe-z", "motion-override", "motion-reverse", "motion-calibration", "motion-rename"))
+    parser.add_argument("--native-kvh", choices=("disabled", "preview", "motion", "motion-safe-z", "motion-override", "motion-reverse", "motion-calibration", "motion-rename", "motion-artsy"))
     parser.add_argument("--artsy-start-macros", type=Path, help="trusted private Artsy macro export")
     args = parser.parse_args()
     native_motion = (args.native_kvh or "").startswith("motion")
@@ -654,6 +717,7 @@ def main():
                 repo = extra.parents[1]
                 shutil.copy2(repo / "scripts/artsy_phase4a_observer.py", source / "kvh_pair_engine.py")
                 shutil.copy2(repo / "offline/verified_homing.py", source)
+                shutil.copy2(repo / "extras/artsy_verified_homing.py", source / "extras")
         sys.path.insert(0, str(source))
         import klippy
 
@@ -670,7 +734,8 @@ def main():
             else:
                 def check(command):
                     if native_motion:
-                        return check_native_verified_command(printer, args.native_kvh == "motion-calibration")
+                        return check_native_verified_command(printer, args.native_kvh == "motion-calibration",
+                                                             args.native_kvh == "motion-artsy")
                     if args.native_kvh:
                         check_native_kvh(printer, args.native_kvh == "preview")
                     check_host(printer, args.bdsensor, args.expect_cleanup, args.fail_restore)
@@ -690,6 +755,9 @@ def main():
             if native_motion:
                 config_text += """enabled: true
 homing_current: 0.7
+x_release_distance: 5
+y_release_distance: 5
+release_settle: 1
 x_reference: 288
 x_extension: 15
 x_tolerance: 1
@@ -701,9 +769,14 @@ y_tolerance: 1
 gcode:
     VERIFIED_HOME AXES=YX CLEARANCE=1
 """
+            for axis in "xy":
+                section = "[stepper_" + axis + "]"
+                config_text = config_text.replace(
+                    section, section + "\nsecond_homing_speed: 75\nhoming_retract_speed: 20", 1)
             if args.native_kvh == "motion-calibration":
                 config_text = config_text.replace("y_reference: 241\n", "")
             if args.native_kvh == "motion-reverse":
+                config_text = config_text.replace("second_homing_speed: 75", "second_homing_speed: 42")
                 config_text = config_text.replace("position_endstop: -34", "position_endstop: 249.5")
                 config_text = config_text.replace("position_endstop: 238.5", "position_endstop: 0")
             if args.native_kvh == "motion-safe-z":
@@ -715,6 +788,9 @@ axes: xyz
 gcode:
     G28 {rawparams}
 """
+            elif args.native_kvh == "motion-artsy":
+                config_text = config_text.replace("homing_current: 0.7", "homing_current: 0.7\ng28_mode: policy")
+                config_text += "\n" + (repo / "config/artsy-verified-g28.cfg").read_text()
             elif args.native_kvh == "motion-rename":
                 config_text += """
 [gcode_macro G28]

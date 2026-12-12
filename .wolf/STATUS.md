@@ -7,6 +7,7 @@ _Updated 2026-12-12_
 Review the owner-operated stationary reliability update. Investigate host scheduling before autonomous motion. Unhomed virtual SD and restricted recovery remain open.
 
 ## Context
+- Native G28 reuses parsed homing motion and exposes stock, unrestricted and policy admission. Artsy has an attended provider and proposed wrapper migration. Hardware acceptance remains pending.
 - Physical XY passed on 575f17b after stationary acceptance. Y +0.600 mm and X +0.400 mm versus saved references, both within tolerance. Current restoration and G1 positioning passed. See the acceptance record.
 - The second X seek missed its step deadline. The MCU shutdown preceded cleanup errors. GC duration is unknown. See docs/ARTSY_TIMING.md. Range and failure changes are tested off-device only.
 - Persistent UART update passed. Both saved references, XY publication, BDsensor Z, cold START_PRINT and the already-homed cube passed on the normal host. Owner accepted motion qualitatively. See docs/ARTSY_NATIVE_ACCEPTANCE.md for measurements and later expanded limits.
