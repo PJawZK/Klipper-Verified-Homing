@@ -84,3 +84,5 @@ The initial attempts timed out in preflight and the subsequent submission had no
 ## Working travel
 
 The native anchor and working endpoints belong to the owner. Comparison tolerance governs sample agreement and reference comparison only. Preflight checks the learned span. Publication checks both learned and fresh commanded spans independently and the actual inward release must land within the rail. A rounded endpoint such as Y−2.313 at anchor 238.5 represents the same 0.0125 mm motor target as −2.3125. An ambiguous half-step or an extra step is unsupported. This does not enlarge the search envelope or relax release validation. Full-span settings may reject a subsequent shorter measurement even inside comparison tolerance. A range-only edit does not invalidate measurement metadata.
+
+See [native admission review](NATIVE_NEXT.md) and [second X seek timing analysis](ARTSY_TIMING.md) before further motion work.
