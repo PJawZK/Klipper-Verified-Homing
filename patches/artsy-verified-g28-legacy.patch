@@ -1,9 +1,6 @@
 --- a/klippy/extras/homing_override.py
 +++ b/klippy/extras/homing_override.py
-@@ -43,17 +43,22 @@
-             self.prev_G28(gcmd)
-             return
- 
+@@ -46,14 +46,19 @@
 +        policy = self.printer.lookup_object("verified_homing_reachability", None)
 +        before_override = getattr(policy, "before_override", None)
 +        verified = bool(before_override and before_override(gcmd))
