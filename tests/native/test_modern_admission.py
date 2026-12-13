@@ -37,6 +37,15 @@ class AdmissionTests(unittest.TestCase):
         t.commanded_pos = [100., 100., 10., 0.]
         t._homing_reference = None
         t._homing_reference_rejected = False
+        t._rejected_reference_origin = None
+        t.max_velocity = 100.
+        t._move = Mock(side_effect=lambda pos, speed, private=False:
+                       setattr(t, 'commanded_pos', list(pos)))
+        for rail in t.kin.rails:
+            info = rail.get_homing_info.return_value
+            info.speed = 75.
+            info.second_homing_speed = 30.
+            info.retract_speed = 20.
         t.wait_moves = Mock()
         t.flush_step_generation = Mock()
 
@@ -144,6 +153,57 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "callback"):
             line.motor_disable(2.)
         self.assertNotEqual(line.get_enable_provenance(), initial)
+
+
+    def test_private_move_and_rejection_hide_internal_position(self):
+        ref = self.begin()
+        target = [110., 100., 10., 0.]
+        self.th.private_reference_move(ref, target, 10.)
+        self.th._move.assert_called_once_with(target, 10., private=True)
+        self.assertEqual(self.th.get_position(homing_ref=ref), target)
+        self.assertEqual(self.th.get_position(), [100., 100., 10., 0.])
+        self.assertEqual(self.th.kin.limits[0], (1., -1.))
+        self.th.reject_homing_reference(ref)
+        self.assertEqual(self.th.get_position(), [100., 100., 10., 0.])
+
+    def test_private_move_admission_limits(self):
+        ref = self.begin()
+        for token, target, speed in (
+                (object(), [110., 100., 10., 0.], 10.),
+                (ref, [110., 101., 10., 0.], 10.),
+                (ref, [110., 100., 11., 0.], 10.),
+                (ref, [110., 100., 10., 1.], 10.),
+                (ref, [201., 100., 10., 0.], 10.),
+                (ref, [float("nan"), 100., 10., 0.], 10.),
+                (ref, [110., 100., 10., 0.], 21.)):
+            with self.assertRaises(ValueError):
+                self.th.private_reference_move(token, target, speed)
+        self.th._move.assert_not_called()
+
+    def test_private_move_reentrancy_and_failure(self):
+        ref = self.begin()
+        target = [110., 100., 10., 0.]
+        def interrupted(*args, **kwargs):
+            with self.assertRaisesRegex(ValueError, "busy"):
+                self.th.private_reference_move(ref, target, 10.)
+            with self.assertRaisesRegex(ValueError, "busy"):
+                self.th.reject_homing_reference(ref)
+            raise RuntimeError("interrupted")
+        self.th._move.side_effect = interrupted
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.th.private_reference_move(ref, target, 10.)
+        self.assertTrue(ref.failed)
+        self.assertFalse(ref.busy)
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.th.private_reference_move(ref, target, 10.)
+
+    def test_private_move_checks_continuity_after_motion(self):
+        ref = self.begin()
+        self.th._move.side_effect = lambda *a, **k: (
+            setattr(self.enable.get_enable_provenance, "return_value", (1, True)))
+        with self.assertRaisesRegex(ValueError, "enable continuity changed"):
+            self.th.private_reference_move(ref, [110., 100., 10., 0.], 10.)
+        self.assertTrue(ref.failed)
 
 
 if __name__ == "__main__":
