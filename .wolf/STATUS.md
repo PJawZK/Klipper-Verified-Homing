@@ -4,9 +4,10 @@ _Updated 2026-12-12_
 
 ## 🚀 Next quest
 
-Review the owner-operated stationary reliability update. Investigate host scheduling before autonomous motion. Unhomed virtual SD and restricted recovery remain open.
+Validate the rejected-reference idle lifecycle fix before autonomous restricted travel recovery.
 
 ## Context
+- Owner confirmed individual and combined G28 XYZ, parking and current restoration on 4e102f3. Restricted Y measured 104.4125 mm and was rejected. Idle timeout failures and stationary stepper_x OTPW are recorded in docs/ARTSY_NATIVE_ACCEPTANCE.md.
 - Optional reachability, parks and ordering now share symmetric X/Y rules. Independent phase speeds and receipt-backed Artsy update are prepared for off-device review.
 - Native G28 reuses parsed homing motion and exposes stock, unrestricted and policy admission. Artsy has an attended provider and proposed wrapper migration. Hardware acceptance remains pending.
 - Physical XY passed on 575f17b after stationary acceptance. Y +0.600 mm and X +0.400 mm versus saved references, both within tolerance. Current restoration and G1 positioning passed. See the acceptance record.

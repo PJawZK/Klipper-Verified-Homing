@@ -36,3 +36,11 @@ On 2026-12-12, stationary update attempt 71f8e0d2baddf8ff37bb033acb425c15 passed
 Both passed the existing ±1 mm comparison. The deviations were more positive than on earlier runs. Their cause is unknown. The saved references were retained. Both XY drivers reported 1.31 A run and hold before and after the sequence, with no reported shutdown, UART error or restoration discrepancy. At 17:30:35 both saved references, repeatability records and expanded limits were present. Both measurement compatibility flags were false, both working-range change flags were true and the latest X verification was accepted.
 
 Physical full-span configuration and live failure diagnostics remain untested. The intermittent MCU scheduling issue remains open. Do not reproduce it deliberately or tune scheduling from the GC hypothesis alone.
+
+## Physical G28 and rejected-reference idle defect
+
+On the generic reachability source revision 4e102f3, the owner confirmed individual and combined G28 XYZ homing, automatic parks and restored motor current. A Y measurement of 104.4125 mm was rejected against the saved unrestricted reference. This observation does not characterize the restricted endpoints or establish a safe autonomous recovery path.
+
+The owner reported 345 idle-timeout execution failures with "Private homing reference blocks motion", as well as an OTPW warning and t120=1 on stepper_x while stationary. Treat the observed thermal warning as its own evidence. The reported timing does not establish a single thermal cause.
+
+In the pinned Klipper implementation, idle_timeout renders its configured template and dispatches it line by line. The default template contains blank lines, TURN_OFF_HEATERS and M84. All were previously fenced after native rejection. Exceptions return the idle state to Ready and schedule a retry. The native heater handler sets targets to zero. The native M18/M84 handler schedules deactivation and emits stepper_enable:motor_off, which clears CoreXY homed axes. Neither requires bypassing the lower toolhead movement check. The new admission is limited to a closed native rejection and explicitly admits no-op lines, native shutdown and fan commands and read-only diagnostics. Motion, heating, motor enable and print submission remain fenced. An explicit verified retry still follows the normal admission path.

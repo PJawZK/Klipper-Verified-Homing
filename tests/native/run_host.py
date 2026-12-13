@@ -226,6 +226,9 @@ def check_native_verified_command(printer, calibration=False, artsy=False):
                 def concurrent():
                     assert not extra.admits_reference(extra._active[1], axis)
                     expect_error(printer, "blocks motion", lambda: toolhead.move(start, 5.))
+                    for command in ("M84", "TURN_OFF_HEATERS", "M106", "G1", "SDCARD_PRINT_FILE"):
+                        expect_error(printer, "blocks motion",
+                                     lambda: toolhead.check_homing_command(command))
                     toolhead.check_homing_command("M112")
                 greenlet(concurrent).switch()
             assert "xy"[axis] not in toolhead.get_status(now())["homed_axes"]
@@ -386,6 +389,39 @@ def check_native_verified_command(printer, calibration=False, artsy=False):
             gcode.run_script_from_command("VERIFIED_HOME AXES=Y CLEARANCE=1")
             assert toolhead.get_status(now())["homed_axes"] == "xyz"
             gcode.run_script_from_command("G1 X100 Y100 F600")
+        # Reproduce the real idle transition with the rejected fence still set.
+        reject = True
+        with patch.object(toolhead, "drip_move", side_effect=drip):
+            expect_error(printer, "does not match",
+                         lambda: gcode.run_script_from_command("G28 Y"))
+        idle = printer.lookup_object("idle_timeout")
+        enabled = printer.lookup_object("stepper_enable")
+        heaters = printer.lookup_object("heaters")
+        motor_off_events = []
+        printer.register_event_handler("stepper_enable:motor_off", motor_off_events.append)
+        heater = Mock()
+        with (patch.dict(heaters.heaters, fixture=heater),
+              patch.object(gcode, "mutex", printer.get_reactor().mutex()),
+              patch.object(toolhead, "check_busy", return_value=(0., idle.idle_timeout + 1., True))):
+            idle.state = "Ready"
+            assert idle.timeout_handler(now()) == printer.get_reactor().NEVER
+        heater.set_temp.assert_called_once_with(0.)
+        assert idle.state == "Idle"
+        assert len(motor_off_events) == 1
+        assert not any(enabled.get_status(now())["steppers"].values())
+        assert toolhead.get_status(now())["homed_axes"] == ""
+        assert toolhead._homing_reference_rejected
+        for command in ("G1 X100", "G28 Z", "M104 S200", "SDCARD_PRINT_FILE FILENAME=test.gcode",
+                        "SET_STEPPER_ENABLE STEPPER=stepper_x ENABLE=1"):
+            expect_error(printer, "blocks motion", lambda: gcode.run_script_from_command(command))
+        expect_error(printer, "blocks motion", lambda: toolhead.move(start, 5.))
+        gcode.run_script_from_command("M105\nGET_POSITION\nVERIFIED_HOMING_STATUS\nM106 S128\nM107")
+        reject = False
+        with patch.object(toolhead, "drip_move", side_effect=drip):
+            gcode.run_script_from_command("VERIFIED_HOME AXES=Y CLEARANCE=1")
+        assert toolhead.get_status(now())["homed_axes"] == "y"
+        assert not toolhead._homing_reference_rejected
+        assert current() == original_current
         configfile = printer.lookup_object("configfile")
         assert not configfile.get_status(now())["save_config_pending"]
         gcode.run_script_from_command("VERIFIED_HOMING_STAGE_REFERENCE AXIS=X")
@@ -725,6 +761,9 @@ def main():
 
         def read_fixture(printer):
             read_config(printer)
+            if native_motion:
+                config = printer.lookup_object("configfile").read_main_config()
+                printer.load_object(config, "heaters")
             gcode = printer.lookup_object("gcode")
             if args.verify:
                 from private_reference import check_private_reference
@@ -769,6 +808,7 @@ y_tolerance: 1
 gcode:
     VERIFIED_HOME AXES=YX CLEARANCE=1
 """
+            config_text += "\n[fan]\npin: gpio15\n"
             for axis in "xy":
                 section = "[stepper_" + axis + "]"
                 config_text = config_text.replace(

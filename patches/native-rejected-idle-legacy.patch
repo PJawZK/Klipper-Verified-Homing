@@ -1,0 +1,15 @@
+--- a/klippy/toolhead.py
++++ b/klippy/toolhead.py
+@@ -531,6 +531,12 @@
+             if command == "VERIFIED_HOMING_STATUS":
+                 return
+             if self._homing_reference is None and self._homing_reference_rejected:
++                # These native lifecycle handlers do not authorize a move.
++                # Keep the motion fence latched even after motor-off events.
++                if command in ("", "TURN_OFF_HEATERS", "M18", "M84", "M106", "M107",
++                               "M105", "M114", "GET_POSITION", "DUMP_TMC",
++                               "QUERY_ENDSTOPS", "M119", "QUERY_BUTTON"):
++                    return
+                 if command in ("VERIFIED_HOME", "VERIFIED_HOMING_LEARN",
+                                "VERIFIED_HOMING_STAGE_REFERENCE",
+                                "VERIFIED_HOMING_REJECT_REFERENCE"):
