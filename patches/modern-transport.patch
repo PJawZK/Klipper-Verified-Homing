@@ -1,9 +1,9 @@
 --- a/klippy/mcu.py
 +++ b/klippy/mcu.py
 @@ -270,129 +270,222 @@
--    def set_home_end_time(self, home_end_time):
--        self._home_end_clock = self._mcu.print_time_to_clock(home_end_time)
--    def stop(self):
+     def set_home_end_time(self, home_end_time):
+         self._home_end_clock = self._mcu.print_time_to_clock(home_end_time)
+     def stop(self):
 -        self._response_trsync.unregister()
 -        self._response_trsync = None
 -        self._trigger_completion = None
@@ -127,12 +127,6 @@
 -        self._dispatch.wait_end(home_end_time)
 -        self._home_cmd.send([self._oid, 0, 0, 0, 0, 0, 0, 0])
 -        res = self._dispatch.stop()
--        if res >= MCU_trsync.REASON_COMMS_TIMEOUT:
--            cmderr = self._mcu.get_printer().command_error
--            raise cmderr("Communication timeout during homing")
-+    def set_home_end_time(self, home_end_time):
-+        self._home_end_clock = self._mcu.print_time_to_clock(home_end_time)
-+    def stop(self):
 +        response = self._response_trsync
 +        self._response_trsync = None
 +        self._trigger_completion = None
@@ -349,6 +343,6 @@
 +            self.home_cancel()
 +            raise
 +        res = self.home_cancel()
-+        if res >= MCU_trsync.REASON_COMMS_TIMEOUT:
-+            cmderr = self._mcu.get_printer().command_error
-+            raise cmderr("Communication timeout during homing")
+         if res >= MCU_trsync.REASON_COMMS_TIMEOUT:
+             cmderr = self._mcu.get_printer().command_error
+             raise cmderr("Communication timeout during homing")
