@@ -1,3 +1,4 @@
+import inspect
 """Run native Klippy against an MCU command file, with zero device transport."""
 
 import argparse
@@ -506,7 +507,9 @@ def check_host(printer, bdsensor, expect_cleanup, fail_restore):
     printer.register_event_handler("homing:homing_move_end", lambda move: events.append("end"))
 
     def home(target, probe=True):
-        move = HomingMove(printer, rail.get_endstops())
+        kwargs = ({'verified': expect_cleanup} if 'verified' in
+                  inspect.signature(HomingMove).parameters else {})
+        move = HomingMove(printer, rail.get_endstops(), **kwargs)
         pos = toolhead.get_position()
         pos[0] = target
         pos = move.homing_move(pos, x_info.speed, probe_pos=probe)
@@ -684,7 +687,9 @@ def check_two_endstops(printer, toolhead, first, second):
     with (patch.object(two, "home_start", side_effect=lost_second_ack),
           patch.object(one, "home_cancel", side_effect=lambda *args: cancel(one, cancel_one, *args)),
           patch.object(two, "home_cancel", side_effect=lambda *args: cancel(two, cancel_two, *args))):
-        move = HomingMove(printer, endstops)
+        kwargs = ({'verified': True} if 'verified' in
+                  inspect.signature(HomingMove).parameters else {})
+        move = HomingMove(printer, endstops, **kwargs)
         position = toolhead.get_position()
         position[0] -= 1
         expect_error(printer, "lost second arm acknowledgement",
