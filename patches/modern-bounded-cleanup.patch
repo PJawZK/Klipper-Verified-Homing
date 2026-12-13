@@ -1,0 +1,991 @@
+--- a/klippy/mcu.py
++++ b/klippy/mcu.py
+@@ -155,370 +155,401 @@
+                                            self._cmd_queue)
+         except serialhdl.error as e:
+             raise self._error(str(e))
+-    def get_command_tag(self):
+-        return self._msgtag
+-
+-# Wrapper for long-lived serial subscriptions (callbacks via background thread)
+-class AsyncResponseWrapper:
+-    def __init__(self, conn_helper, cfg_helper, callback, msgformat, oid=None):
+-        self._serial = conn_helper.get_serial()
+-        self._callback = callback
+-        self._msgformat = msgformat
+-        self._name = msgformat.split()[0]
+-        self._oid = oid
+-        if cfg_helper.is_config_finalized():
+-            self._register()
+-        else:
+-            self._serial.register_response((lambda p: None), self._name, oid)
+-            cfg_helper.register_post_init_callback(self._register)
+-    def _register(self):
+-        self._serial.get_msgparser().lookup_command(self._msgformat)
+-        self._serial.register_response(self._callback, self._name, self._oid)
+-    def unregister(self):
+-        self._serial.register_response(None, self._name, self._oid)
+-
+-
+-######################################################################
+-# Wrapper classes for MCU pins
+-######################################################################
+-
+-class MCU_trsync:
+-    REASON_ENDSTOP_HIT = 1
+-    REASON_HOST_REQUEST = 2
+-    REASON_PAST_END_TIME = 3
+-    REASON_COMMS_TIMEOUT = 4
+-    def __init__(self, mcu, trdispatch):
+-        self._mcu = mcu
+-        self._trdispatch = trdispatch
+-        self._reactor = mcu.get_printer().get_reactor()
+-        self._steppers = []
+-        self._trdispatch_mcu = None
+-        self._oid = mcu.create_oid()
+-        self._cmd_queue = mcu.alloc_command_queue()
+-        self._response_trsync = None
+-        self._trsync_start_cmd = self._trsync_set_timeout_cmd = None
+-        self._trsync_trigger_cmd = self._trsync_query_cmd = None
+-        self._stepper_stop_cmd = None
+-        self._trigger_completion = None
+-        self._home_end_clock = None
+-        mcu.register_config_callback(self._build_config)
+-        printer = mcu.get_printer()
+-        printer.register_event_handler("klippy:shutdown", self._shutdown)
+-    def get_mcu(self):
+-        return self._mcu
+-    def get_oid(self):
+-        return self._oid
+-    def get_command_queue(self):
+-        return self._cmd_queue
+-    def add_stepper(self, stepper):
+-        if stepper in self._steppers:
+-            return
+-        self._steppers.append(stepper)
+-    def get_steppers(self):
+-        return list(self._steppers)
+-    def _build_config(self):
+-        mcu = self._mcu
+-        # Setup config
+-        mcu.add_config_cmd("config_trsync oid=%d" % (self._oid,))
+-        mcu.add_config_cmd(
+-            "trsync_start oid=%d report_clock=0 report_ticks=0 expire_reason=0"
+-            % (self._oid,), on_restart=True)
+-        # Lookup commands
+-        self._trsync_start_cmd = mcu.lookup_command(
+-            "trsync_start oid=%c report_clock=%u report_ticks=%u"
+-            " expire_reason=%c", cq=self._cmd_queue)
+-        self._trsync_set_timeout_cmd = mcu.lookup_command(
+-            "trsync_set_timeout oid=%c clock=%u", cq=self._cmd_queue)
+-        self._trsync_trigger_cmd = mcu.lookup_command(
+-            "trsync_trigger oid=%c reason=%c", cq=self._cmd_queue)
+-        self._trsync_query_cmd = mcu.lookup_query_command(
+-            "trsync_trigger oid=%c reason=%c",
+-            "trsync_state oid=%c can_trigger=%c trigger_reason=%c clock=%u",
+-            oid=self._oid, cq=self._cmd_queue)
+-        self._stepper_stop_cmd = mcu.lookup_command(
+-            "stepper_stop_on_trigger oid=%c trsync_oid=%c", cq=self._cmd_queue)
+-        # Create trdispatch_mcu object
+-        set_timeout_tag = mcu.lookup_command(
+-            "trsync_set_timeout oid=%c clock=%u").get_command_tag()
+-        trigger_cmd = mcu.lookup_command("trsync_trigger oid=%c reason=%c")
+-        trigger_tag = trigger_cmd.get_command_tag()
+-        state_cmd = mcu.lookup_command(
+-            "trsync_state oid=%c can_trigger=%c trigger_reason=%c clock=%u")
+-        state_tag = state_cmd.get_command_tag()
+-        ffi_main, ffi_lib = chelper.get_ffi()
+-        self._trdispatch_mcu = ffi_main.gc(ffi_lib.trdispatch_mcu_alloc(
+-            self._trdispatch, mcu._serial.get_serialqueue(), # XXX
+-            self._cmd_queue, self._oid, set_timeout_tag, trigger_tag,
+-            state_tag), ffi_lib.free)
+-    def _shutdown(self):
+-        tc = self._trigger_completion
+-        if tc is not None:
+-            self._trigger_completion = None
+-            tc.complete(False)
+-    def _handle_trsync_state(self, params):
+-        if not params['can_trigger']:
+-            tc = self._trigger_completion
+-            if tc is not None:
+-                self._trigger_completion = None
+-                reason = params['trigger_reason']
+-                is_failure = (reason >= self.REASON_COMMS_TIMEOUT)
+-                self._reactor.async_complete(tc, is_failure)
+-        elif self._home_end_clock is not None:
+-            clock = self._mcu.clock32_to_clock64(params['clock'])
+-            if clock >= self._home_end_clock:
+-                self._home_end_clock = None
+-                self._trsync_trigger_cmd.send([self._oid,
+-                                               self.REASON_PAST_END_TIME])
+-    def start(self, print_time, report_offset,
+-              trigger_completion, expire_timeout):
+-        self._trigger_completion = trigger_completion
+-        self._home_end_clock = None
+-        clock = self._mcu.print_time_to_clock(print_time)
+-        expire_ticks = self._mcu.seconds_to_clock(expire_timeout)
+-        expire_clock = clock + expire_ticks
+-        report_ticks = self._mcu.seconds_to_clock(expire_timeout * .3)
+-        report_clock = clock + int(report_ticks * report_offset + .5)
+-        min_extend_ticks = int(report_ticks * .8 + .5)
+-        ffi_main, ffi_lib = chelper.get_ffi()
+-        ffi_lib.trdispatch_mcu_setup(self._trdispatch_mcu, clock, expire_clock,
+-                                     expire_ticks, min_extend_ticks)
+-        self._response_trsync = self._mcu.register_serial_response(
+-            self._handle_trsync_state,
+-            "trsync_state oid=%c can_trigger=%c trigger_reason=%c clock=%u",
+-            self._oid)
+-        self._trsync_start_cmd.send([self._oid, report_clock, report_ticks,
+-                                     self.REASON_COMMS_TIMEOUT], reqclock=clock)
+-        for s in self._steppers:
+-            self._stepper_stop_cmd.send([s.get_oid(), self._oid])
+-        self._trsync_set_timeout_cmd.send([self._oid, expire_clock],
+-                                          reqclock=clock)
+-    def set_home_end_time(self, home_end_time):
+-        self._home_end_clock = self._mcu.print_time_to_clock(home_end_time)
+-    def stop(self):
+-        response = self._response_trsync
+-        self._response_trsync = None
+-        self._trigger_completion = None
+-        self._home_end_clock = None
+-        errors = []
+-        if response is not None:
+-            try:
+-                response.unregister()
+-            except Exception as exc:
+-                errors.append(exc)
+-        reason = self.REASON_ENDSTOP_HIT
+-        if not self._mcu.is_fileoutput():
+-            try:
+-                params = self._trsync_query_cmd.send(
+-                    [self._oid, self.REASON_HOST_REQUEST])
+-                reason = params['trigger_reason']
+-                if (params['can_trigger'] != 0
+-                        or reason not in (self.REASON_ENDSTOP_HIT,
+-                                          self.REASON_HOST_REQUEST,
+-                                          self.REASON_PAST_END_TIME)):
+-                    raise self._mcu.get_printer().command_error(
+-                        "Trigger stop unconfirmed")
+-            except Exception as exc:
+-                errors.append(exc)
+-            else:
+-                for stepper in self._steppers:
+-                    try:
+-                        stepper.note_homing_end()
+-                    except Exception as exc:
+-                        errors.append(exc)
+-        if errors:
+-            for exc in errors:
+-                logging.error("Trigger cleanup: %s", exc)
+-            raise errors[0]
+-        return reason
+-
+-TRSYNC_TIMEOUT = 0.025
+-TRSYNC_SINGLE_MCU_TIMEOUT = 0.250
+-
+-class TriggerDispatch:
+-    def __init__(self, mcu):
+-        self._mcu = mcu
+-        self._trigger_completion = None
+-        ffi_main, ffi_lib = chelper.get_ffi()
+-        self._trdispatch = ffi_main.gc(ffi_lib.trdispatch_alloc(), ffi_lib.free)
+-        self._trsyncs = [MCU_trsync(mcu, self._trdispatch)]
+-        self._started = []
+-        self._stop_unconfirmed = False
+-    def get_oid(self):
+-        return self._trsyncs[0].get_oid()
+-    def get_command_queue(self):
+-        return self._trsyncs[0].get_command_queue()
+-    def add_stepper(self, stepper):
+-        trsyncs = {trsync.get_mcu(): trsync for trsync in self._trsyncs}
+-        trsync = trsyncs.get(stepper.get_mcu())
+-        if trsync is None:
+-            trsync = MCU_trsync(stepper.get_mcu(), self._trdispatch)
+-            self._trsyncs.append(trsync)
+-        trsync.add_stepper(stepper)
+-        # Check for unsupported multi-mcu shared stepper rails
+-        sname = stepper.get_name()
+-        if sname.startswith('stepper_'):
+-            for ot in self._trsyncs:
+-                for s in ot.get_steppers():
+-                    if ot is not trsync and s.get_name().startswith(sname[:9]):
+-                        cerror = self._mcu.get_printer().config_error
+-                        raise cerror("Multi-mcu homing not supported on"
+-                                     " multi-mcu shared axis")
+-    def get_steppers(self):
+-        return [s for trsync in self._trsyncs for s in trsync.get_steppers()]
+-    def start(self, print_time):
+-        if self._started or self._stop_unconfirmed:
+-            raise self._mcu.get_printer().command_error(
+-                "Trigger dispatch not ready")
+-        reactor = self._mcu.get_printer().get_reactor()
+-        self._trigger_completion = reactor.completion()
+-        expire_timeout = TRSYNC_TIMEOUT
+-        if len(self._trsyncs) == 1:
+-            expire_timeout = TRSYNC_SINGLE_MCU_TIMEOUT
+-        for i, trsync in enumerate(self._trsyncs):
+-            report_offset = float(i) / len(self._trsyncs)
+-            # Include a participant even if its arm acknowledgement is lost.
+-            self._started.append(trsync)
+-            trsync.start(print_time, report_offset,
+-                         self._trigger_completion, expire_timeout)
+-        etrsync = self._trsyncs[0]
+-        ffi_main, ffi_lib = chelper.get_ffi()
+-        ffi_lib.trdispatch_start(self._trdispatch, etrsync.REASON_HOST_REQUEST)
+-        return self._trigger_completion
+-    def wait_end(self, end_time):
+-        etrsync = self._trsyncs[0]
+-        etrsync.set_home_end_time(end_time)
+-        if self._mcu.is_fileoutput():
+-            self._trigger_completion.complete(True)
+-        self._trigger_completion.wait()
+-    def stop(self):
+-        ffi_main, ffi_lib = chelper.get_ffi()
+-        if self._stop_unconfirmed:
+-            raise self._mcu.get_printer().command_error(
+-                "Previous trigger stop unconfirmed")
+-        if not self._started:
+-            return MCU_trsync.REASON_HOST_REQUEST
+-        errors, res = [], []
+-        try:
+-            ffi_lib.trdispatch_stop(self._trdispatch)
+-        except Exception as exc:
+-            errors.append(exc)
+-        for trsync in self._started:
+-            try:
+-                reason = trsync.stop()
+-                res.append(reason)
+-                if reason not in (MCU_trsync.REASON_ENDSTOP_HIT,
+-                                  MCU_trsync.REASON_HOST_REQUEST,
+-                                  MCU_trsync.REASON_PAST_END_TIME):
+-                    raise self._mcu.get_printer().command_error(
+-                        "Trigger participant stop unconfirmed")
+-            except Exception as exc:
+-                errors.append(exc)
+-        self._started = []
+-        self._trigger_completion = None
+-        if errors:
+-            self._stop_unconfirmed = True
+-            for exc in errors:
+-                logging.error("Trigger dispatch cleanup: %s", exc)
+-            raise errors[0]
+-        return res[0]
+-
+-class MCU_endstop:
+-    def __init__(self, mcu, pin_params):
+-        self._mcu = mcu
+-        self._pin = pin_params['pin']
+-        self._pullup = pin_params['pullup']
+-        self._invert = pin_params['invert']
+-        self._oid = self._mcu.create_oid()
+-        self._home_cmd = self._query_cmd = None
+-        self._mcu.register_config_callback(self._build_config)
+-        self._rest_ticks = 0
+-        self._dispatch = TriggerDispatch(mcu)
+-        self._home_state = "idle"
+-    def get_mcu(self):
+-        return self._mcu
+-    def add_stepper(self, stepper):
+-        self._dispatch.add_stepper(stepper)
+-    def get_steppers(self):
+-        return self._dispatch.get_steppers()
+-    def _build_config(self):
+-        # Setup config
+-        self._mcu.add_config_cmd("config_endstop oid=%d pin=%s pull_up=%d"
+-                                 % (self._oid, self._pin, self._pullup))
+-        self._mcu.add_config_cmd(
+-            "endstop_home oid=%d clock=0 sample_ticks=0 sample_count=0"
+-            " rest_ticks=0 pin_value=0 trsync_oid=0 trigger_reason=0"
+-            % (self._oid,), on_restart=True)
+-        # Lookup commands
+-        cmd_queue = self._dispatch.get_command_queue()
+-        self._home_cmd = self._mcu.lookup_command(
+-            "endstop_home oid=%c clock=%u sample_ticks=%u sample_count=%c"
+-            " rest_ticks=%u pin_value=%c trsync_oid=%c trigger_reason=%c",
+-            cq=cmd_queue)
+-        self._query_cmd = self._mcu.lookup_query_command(
+-            "endstop_query_state oid=%c",
+-            "endstop_state oid=%c homing=%c next_clock=%u pin_value=%c",
+-            oid=self._oid, cq=cmd_queue)
+-    def home_start(self, print_time, sample_time, sample_count, rest_time,
+-                   triggered=True):
+-        clock = self._mcu.print_time_to_clock(print_time)
+-        rest_ticks = self._mcu.print_time_to_clock(print_time+rest_time) - clock
+-        if self._home_state != "idle":
+-            raise self._mcu.get_printer().command_error(
+-                "Endstop not ready")
+-        self._rest_ticks = rest_ticks
+-        self._home_state = "arming"
+-        trigger_completion = self._dispatch.start(print_time)
+-        self._home_cmd.send(
+-            [self._oid, clock, self._mcu.seconds_to_clock(sample_time),
+-             sample_count, rest_ticks, triggered ^ self._invert,
+-             self._dispatch.get_oid(), MCU_trsync.REASON_ENDSTOP_HIT],
+-            reqclock=clock)
+-        self._home_state = "armed"
+-        return trigger_completion
+-    def home_cancel(self):
+-        if self._home_state == "idle":
+-            return MCU_trsync.REASON_HOST_REQUEST
+-        if self._home_state == "unconfirmed":
+-            raise self._mcu.get_printer().command_error(
+-                "Previous endstop cleanup unconfirmed")
+-        errors = []
+-        try:
+-            self._home_cmd.send_wait_ack([self._oid, 0, 0, 0, 0, 0, 0, 0])
+-        except Exception as exc:
+-            errors.append(exc)
+-        try:
+-            res = self._dispatch.stop()
+-        except Exception as exc:
+-            errors.append(exc)
+-        if not self._mcu.is_fileoutput():
+-            try:
+-                if self._query_cmd.send([self._oid])['homing'] != 0:
+-                    raise self._mcu.get_printer().command_error(
+-                        "Endstop disable unconfirmed")
+-            except Exception as exc:
+-                errors.append(exc)
+-        if errors:
+-            self._home_state = "unconfirmed"
+-            for exc in errors:
+-                logging.error("Endstop cleanup: %s", exc)
+-            raise errors[0]
+-        self._home_state = "idle"
+-        return res
+-    def home_wait(self, home_end_time):
+-        try:
+-            self._dispatch.wait_end(home_end_time)
+-        except Exception:
+-            self.home_cancel()
+-            raise
+-        res = self.home_cancel()
+-        if res >= MCU_trsync.REASON_COMMS_TIMEOUT:
+-            cmderr = self._mcu.get_printer().command_error
+-            raise cmderr("Communication timeout during homing")
+-        if res != MCU_trsync.REASON_ENDSTOP_HIT:
+-            return 0.
+-        if self._mcu.is_fileoutput():
+-            return home_end_time
+-        params = self._query_cmd.send([self._oid])
++    def send_wait_ack_bounded(self, data, deadline):
++        try:
++            self._serial.raw_send_wait_ack(self._cmd.encode(data), 0, 0,
++                                           self._cmd_queue, deadline=deadline)
++        except serialhdl.error as exc:
++            raise self._error(str(exc))
++    def get_command_tag(self):
++        return self._msgtag
++
++# Wrapper for long-lived serial subscriptions (callbacks via background thread)
++class AsyncResponseWrapper:
++    def __init__(self, conn_helper, cfg_helper, callback, msgformat, oid=None):
++        self._serial = conn_helper.get_serial()
++        self._callback = callback
++        self._msgformat = msgformat
++        self._name = msgformat.split()[0]
++        self._oid = oid
++        if cfg_helper.is_config_finalized():
++            self._register()
++        else:
++            self._serial.register_response((lambda p: None), self._name, oid)
++            cfg_helper.register_post_init_callback(self._register)
++    def _register(self):
++        self._serial.get_msgparser().lookup_command(self._msgformat)
++        self._serial.register_response(self._callback, self._name, self._oid)
++    def unregister(self):
++        self._serial.register_response(None, self._name, self._oid)
++
++
++######################################################################
++# Wrapper classes for MCU pins
++######################################################################
++
++class MCU_trsync:
++    REASON_ENDSTOP_HIT = 1
++    REASON_HOST_REQUEST = 2
++    REASON_PAST_END_TIME = 3
++    REASON_COMMS_TIMEOUT = 4
++    def __init__(self, mcu, trdispatch):
++        self._mcu = mcu
++        self._trdispatch = trdispatch
++        self._reactor = mcu.get_printer().get_reactor()
++        self._steppers = []
++        self._trdispatch_mcu = None
++        self._oid = mcu.create_oid()
++        self._cmd_queue = mcu.alloc_command_queue()
++        self._response_trsync = None
++        self._trsync_start_cmd = self._trsync_set_timeout_cmd = None
++        self._trsync_trigger_cmd = self._trsync_query_cmd = None
++        self._stepper_stop_cmd = None
++        self._trigger_completion = None
++        self._home_end_clock = None
++        mcu.register_config_callback(self._build_config)
++        printer = mcu.get_printer()
++        printer.register_event_handler("klippy:shutdown", self._shutdown)
++    def get_mcu(self):
++        return self._mcu
++    def get_oid(self):
++        return self._oid
++    def get_command_queue(self):
++        return self._cmd_queue
++    def add_stepper(self, stepper):
++        if stepper in self._steppers:
++            return
++        self._steppers.append(stepper)
++    def get_steppers(self):
++        return list(self._steppers)
++    def _build_config(self):
++        mcu = self._mcu
++        # Setup config
++        mcu.add_config_cmd("config_trsync oid=%d" % (self._oid,))
++        mcu.add_config_cmd(
++            "trsync_start oid=%d report_clock=0 report_ticks=0 expire_reason=0"
++            % (self._oid,), on_restart=True)
++        # Lookup commands
++        self._trsync_start_cmd = mcu.lookup_command(
++            "trsync_start oid=%c report_clock=%u report_ticks=%u"
++            " expire_reason=%c", cq=self._cmd_queue)
++        self._trsync_set_timeout_cmd = mcu.lookup_command(
++            "trsync_set_timeout oid=%c clock=%u", cq=self._cmd_queue)
++        self._trsync_trigger_cmd = mcu.lookup_command(
++            "trsync_trigger oid=%c reason=%c", cq=self._cmd_queue)
++        self._trsync_query_cmd = mcu.lookup_query_command(
++            "trsync_trigger oid=%c reason=%c",
++            "trsync_state oid=%c can_trigger=%c trigger_reason=%c clock=%u",
++            oid=self._oid, cq=self._cmd_queue)
++        self._stepper_stop_cmd = mcu.lookup_command(
++            "stepper_stop_on_trigger oid=%c trsync_oid=%c", cq=self._cmd_queue)
++        # Create trdispatch_mcu object
++        set_timeout_tag = mcu.lookup_command(
++            "trsync_set_timeout oid=%c clock=%u").get_command_tag()
++        trigger_cmd = mcu.lookup_command("trsync_trigger oid=%c reason=%c")
++        trigger_tag = trigger_cmd.get_command_tag()
++        state_cmd = mcu.lookup_command(
++            "trsync_state oid=%c can_trigger=%c trigger_reason=%c clock=%u")
++        state_tag = state_cmd.get_command_tag()
++        ffi_main, ffi_lib = chelper.get_ffi()
++        self._trdispatch_mcu = ffi_main.gc(ffi_lib.trdispatch_mcu_alloc(
++            self._trdispatch, mcu._serial.get_serialqueue(), # XXX
++            self._cmd_queue, self._oid, set_timeout_tag, trigger_tag,
++            state_tag), ffi_lib.free)
++    def _shutdown(self):
++        tc = self._trigger_completion
++        if tc is not None:
++            self._trigger_completion = None
++            tc.complete(False)
++    def _handle_trsync_state(self, params):
++        if not params['can_trigger']:
++            tc = self._trigger_completion
++            if tc is not None:
++                self._trigger_completion = None
++                reason = params['trigger_reason']
++                is_failure = (reason >= self.REASON_COMMS_TIMEOUT)
++                self._reactor.async_complete(tc, is_failure)
++        elif self._home_end_clock is not None:
++            clock = self._mcu.clock32_to_clock64(params['clock'])
++            if clock >= self._home_end_clock:
++                self._home_end_clock = None
++                self._trsync_trigger_cmd.send([self._oid,
++                                               self.REASON_PAST_END_TIME])
++    def start(self, print_time, report_offset,
++              trigger_completion, expire_timeout):
++        self._trigger_completion = trigger_completion
++        self._home_end_clock = None
++        clock = self._mcu.print_time_to_clock(print_time)
++        expire_ticks = self._mcu.seconds_to_clock(expire_timeout)
++        expire_clock = clock + expire_ticks
++        report_ticks = self._mcu.seconds_to_clock(expire_timeout * .3)
++        report_clock = clock + int(report_ticks * report_offset + .5)
++        min_extend_ticks = int(report_ticks * .8 + .5)
++        ffi_main, ffi_lib = chelper.get_ffi()
++        ffi_lib.trdispatch_mcu_setup(self._trdispatch_mcu, clock, expire_clock,
++                                     expire_ticks, min_extend_ticks)
++        self._response_trsync = self._mcu.register_serial_response(
++            self._handle_trsync_state,
++            "trsync_state oid=%c can_trigger=%c trigger_reason=%c clock=%u",
++            self._oid)
++        self._trsync_start_cmd.send([self._oid, report_clock, report_ticks,
++                                     self.REASON_COMMS_TIMEOUT], reqclock=clock)
++        for s in self._steppers:
++            self._stepper_stop_cmd.send([s.get_oid(), self._oid])
++        self._trsync_set_timeout_cmd.send([self._oid, expire_clock],
++                                          reqclock=clock)
++    def set_home_end_time(self, home_end_time):
++        self._home_end_clock = self._mcu.print_time_to_clock(home_end_time)
++    def stop(self, deadline=None):
++        response = self._response_trsync
++        self._response_trsync = None
++        self._trigger_completion = None
++        self._home_end_clock = None
++        errors = []
++        if response is not None:
++            try:
++                response.unregister()
++            except Exception as exc:
++                errors.append(exc)
++        reason = self.REASON_ENDSTOP_HIT
++        if not self._mcu.is_fileoutput():
++            try:
++                data = [self._oid, self.REASON_HOST_REQUEST]
++                params = (self._trsync_query_cmd.send(data) if deadline is None
++                          else self._trsync_query_cmd.send_bounded(data, deadline))
++                reason = params['trigger_reason']
++                if (params['can_trigger'] != 0
++                        or reason not in (self.REASON_ENDSTOP_HIT,
++                                          self.REASON_HOST_REQUEST,
++                                          self.REASON_PAST_END_TIME)):
++                    raise self._mcu.get_printer().command_error(
++                        "Trigger stop unconfirmed")
++            except Exception as exc:
++                errors.append(exc)
++            else:
++                for stepper in self._steppers:
++                    try:
++                        stepper.note_homing_end()
++                    except Exception as exc:
++                        errors.append(exc)
++        if errors:
++            for exc in errors:
++                logging.error("Trigger cleanup: %s", exc)
++            raise errors[0]
++        return reason
++
++TRSYNC_TIMEOUT = 0.025
++TRSYNC_SINGLE_MCU_TIMEOUT = 0.250
++
++class TriggerDispatch:
++    def __init__(self, mcu):
++        self._mcu = mcu
++        self._trigger_completion = None
++        ffi_main, ffi_lib = chelper.get_ffi()
++        self._trdispatch = ffi_main.gc(ffi_lib.trdispatch_alloc(), ffi_lib.free)
++        self._trsyncs = [MCU_trsync(mcu, self._trdispatch)]
++        self._started = []
++        self._stop_unconfirmed = False
++    def get_oid(self):
++        return self._trsyncs[0].get_oid()
++    def get_command_queue(self):
++        return self._trsyncs[0].get_command_queue()
++    def add_stepper(self, stepper):
++        trsyncs = {trsync.get_mcu(): trsync for trsync in self._trsyncs}
++        trsync = trsyncs.get(stepper.get_mcu())
++        if trsync is None:
++            trsync = MCU_trsync(stepper.get_mcu(), self._trdispatch)
++            self._trsyncs.append(trsync)
++        trsync.add_stepper(stepper)
++        # Check for unsupported multi-mcu shared stepper rails
++        sname = stepper.get_name()
++        if sname.startswith('stepper_'):
++            for ot in self._trsyncs:
++                for s in ot.get_steppers():
++                    if ot is not trsync and s.get_name().startswith(sname[:9]):
++                        cerror = self._mcu.get_printer().config_error
++                        raise cerror("Multi-mcu homing not supported on"
++                                     " multi-mcu shared axis")
++    def get_steppers(self):
++        return [s for trsync in self._trsyncs for s in trsync.get_steppers()]
++    def start(self, print_time):
++        if self._started or self._stop_unconfirmed:
++            raise self._mcu.get_printer().command_error(
++                "Trigger dispatch not ready")
++        reactor = self._mcu.get_printer().get_reactor()
++        self._trigger_completion = reactor.completion()
++        expire_timeout = TRSYNC_TIMEOUT
++        if len(self._trsyncs) == 1:
++            expire_timeout = TRSYNC_SINGLE_MCU_TIMEOUT
++        for i, trsync in enumerate(self._trsyncs):
++            report_offset = float(i) / len(self._trsyncs)
++            # Include a participant even if its arm acknowledgement is lost.
++            self._started.append(trsync)
++            trsync.start(print_time, report_offset,
++                         self._trigger_completion, expire_timeout)
++        etrsync = self._trsyncs[0]
++        ffi_main, ffi_lib = chelper.get_ffi()
++        ffi_lib.trdispatch_start(self._trdispatch, etrsync.REASON_HOST_REQUEST)
++        return self._trigger_completion
++    def wait_end(self, end_time):
++        etrsync = self._trsyncs[0]
++        etrsync.set_home_end_time(end_time)
++        if self._mcu.is_fileoutput():
++            self._trigger_completion.complete(True)
++        self._trigger_completion.wait()
++    def stop(self, deadline=None):
++        ffi_main, ffi_lib = chelper.get_ffi()
++        if self._stop_unconfirmed:
++            raise self._mcu.get_printer().command_error(
++                "Previous trigger stop unconfirmed")
++        if not self._started:
++            return MCU_trsync.REASON_HOST_REQUEST
++        errors, res = [], []
++        try:
++            ffi_lib.trdispatch_stop(self._trdispatch)
++        except Exception as exc:
++            errors.append(exc)
++        for index, trsync in enumerate(self._started):
++            try:
++                if deadline is None:
++                    reason = trsync.stop()
++                else:
++                    now = self._mcu.get_printer().get_reactor().monotonic()
++                    share = max(0., deadline - now) / (len(self._started) - index)
++                    reason = trsync.stop(now + share)
++                res.append(reason)
++                if reason not in (MCU_trsync.REASON_ENDSTOP_HIT,
++                                  MCU_trsync.REASON_HOST_REQUEST,
++                                  MCU_trsync.REASON_PAST_END_TIME):
++                    raise self._mcu.get_printer().command_error(
++                        "Trigger participant stop unconfirmed")
++            except Exception as exc:
++                errors.append(exc)
++        self._started = []
++        self._trigger_completion = None
++        if errors:
++            self._stop_unconfirmed = True
++            for exc in errors:
++                logging.error("Trigger dispatch cleanup: %s", exc)
++            raise errors[0]
++        return res[0]
++
++class MCU_endstop:
++    def __init__(self, mcu, pin_params):
++        self._mcu = mcu
++        self._pin = pin_params['pin']
++        self._pullup = pin_params['pullup']
++        self._invert = pin_params['invert']
++        self._oid = self._mcu.create_oid()
++        self._home_cmd = self._query_cmd = None
++        self._mcu.register_config_callback(self._build_config)
++        self._rest_ticks = 0
++        self._dispatch = TriggerDispatch(mcu)
++        self._home_state = "idle"
++    def get_mcu(self):
++        return self._mcu
++    def add_stepper(self, stepper):
++        self._dispatch.add_stepper(stepper)
++    def get_steppers(self):
++        return self._dispatch.get_steppers()
++    def _build_config(self):
++        # Setup config
++        self._mcu.add_config_cmd("config_endstop oid=%d pin=%s pull_up=%d"
++                                 % (self._oid, self._pin, self._pullup))
++        self._mcu.add_config_cmd(
++            "endstop_home oid=%d clock=0 sample_ticks=0 sample_count=0"
++            " rest_ticks=0 pin_value=0 trsync_oid=0 trigger_reason=0"
++            % (self._oid,), on_restart=True)
++        # Lookup commands
++        cmd_queue = self._dispatch.get_command_queue()
++        self._home_cmd = self._mcu.lookup_command(
++            "endstop_home oid=%c clock=%u sample_ticks=%u sample_count=%c"
++            " rest_ticks=%u pin_value=%c trsync_oid=%c trigger_reason=%c",
++            cq=cmd_queue)
++        self._query_cmd = self._mcu.lookup_query_command(
++            "endstop_query_state oid=%c",
++            "endstop_state oid=%c homing=%c next_clock=%u pin_value=%c",
++            oid=self._oid, cq=cmd_queue)
++    def home_start(self, print_time, sample_time, sample_count, rest_time,
++                   triggered=True):
++        clock = self._mcu.print_time_to_clock(print_time)
++        rest_ticks = self._mcu.print_time_to_clock(print_time+rest_time) - clock
++        if self._home_state != "idle":
++            raise self._mcu.get_printer().command_error(
++                "Endstop not ready")
++        self._rest_ticks = rest_ticks
++        self._home_state = "arming"
++        trigger_completion = self._dispatch.start(print_time)
++        self._home_cmd.send(
++            [self._oid, clock, self._mcu.seconds_to_clock(sample_time),
++             sample_count, rest_ticks, triggered ^ self._invert,
++             self._dispatch.get_oid(), MCU_trsync.REASON_ENDSTOP_HIT],
++            reqclock=clock)
++        self._home_state = "armed"
++        return trigger_completion
++    def home_cancel(self, deadline=None):
++        if self._home_state == "idle":
++            return MCU_trsync.REASON_HOST_REQUEST
++        if self._home_state == "unconfirmed":
++            raise self._mcu.get_printer().command_error(
++                "Previous endstop cleanup unconfirmed")
++        errors = []
++        try:
++            data = [self._oid, 0, 0, 0, 0, 0, 0, 0]
++            if deadline is None or self._mcu.is_fileoutput():
++                self._home_cmd.send_wait_ack(data)
++            else:
++                now = self._mcu.get_printer().get_reactor().monotonic()
++                self._home_cmd.send_wait_ack_bounded(data, now + max(0., deadline-now)/3.)
++        except Exception as exc:
++            errors.append(exc)
++        try:
++            if deadline is None:
++                res = self._dispatch.stop()
++            else:
++                now = self._mcu.get_printer().get_reactor().monotonic()
++                res = self._dispatch.stop(now + max(0., deadline-now)/2.)
++        except Exception as exc:
++            errors.append(exc)
++        if not self._mcu.is_fileoutput():
++            try:
++                params = (self._query_cmd.send([self._oid]) if deadline is None
++                          else self._query_cmd.send_bounded([self._oid], deadline))
++                if params['homing'] != 0:
++                    raise self._mcu.get_printer().command_error(
++                        "Endstop disable unconfirmed")
++            except Exception as exc:
++                errors.append(exc)
++        if errors:
++            self._home_state = "unconfirmed"
++            for exc in errors:
++                logging.error("Endstop cleanup: %s", exc)
++            raise errors[0]
++        self._home_state = "idle"
++        return res
++    def home_wait(self, home_end_time):
++        deadline = getattr(self, '_kvh_cleanup_deadline', None)
++        self._kvh_cleanup_deadline = None
++        return self.home_wait_bounded(home_end_time, deadline)
++    def home_wait_bounded(self, home_end_time, deadline):
++        try:
++            self._dispatch.wait_end(home_end_time)
++        except Exception:
++            try:
++                self.home_cancel(deadline)
++            except Exception:
++                logging.exception("Secondary endstop cancellation failure")
++            raise
++        res = self.home_cancel(deadline)
++        if res >= MCU_trsync.REASON_COMMS_TIMEOUT:
++            cmderr = self._mcu.get_printer().command_error
++            raise cmderr("Communication timeout during homing")
++        if res != MCU_trsync.REASON_ENDSTOP_HIT:
++            return 0.
++        if self._mcu.is_fileoutput():
++            return home_end_time
++        params = (self._query_cmd.send([self._oid]) if deadline is None
++                  else self._query_cmd.send_bounded([self._oid], deadline))
+         next_clock = self._mcu.clock32_to_clock64(params['next_clock'])
+         return self._mcu.clock_to_print_time(next_clock - self._rest_ticks)
+     def query_endstop(self, print_time):
+--- a/klippy/extras/homing.py
++++ b/klippy/extras/homing.py
+@@ -51,108 +51,118 @@
+         self.toolhead = toolhead
+         self.stepper_positions = []
+         self._driver_cleanups = []
+-        self._preparation_deadline = None
+-        self._cleanup_deadline = None
+-        self.driver_cleanup_results = []
+-    def get_mcu_endstops(self):
+-        return [es for es, name in self.endstops]
+-    def _calc_endstop_rate(self, mcu_endstop, movepos, speed):
+-        startpos = self.toolhead.get_position()
+-        axes_d = [mp - sp for mp, sp in zip(movepos, startpos)]
+-        move_d = math.sqrt(sum([d*d for d in axes_d[:3]]))
+-        move_t = move_d / speed
+-        max_steps = max([(abs(s.calc_position_from_coord(startpos)
+-                              - s.calc_position_from_coord(movepos))
+-                          / s.get_step_dist())
+-                         for s in mcu_endstop.get_steppers()])
+-        if max_steps <= 0.:
+-            return .001
+-        return move_t / max_steps
+-    def calc_toolhead_pos(self, kin_spos, offsets):
+-        kin_spos = dict(kin_spos)
+-        kin = self.toolhead.get_kinematics()
+-        for stepper in kin.get_steppers():
+-            sname = stepper.get_name()
+-            kin_spos[sname] += offsets.get(sname, 0) * stepper.get_step_dist()
+-        thpos = self.toolhead.get_position()
+-        cpos = kin.calc_position(kin_spos)
+-        return [cp if cp is not None else tp
+-                for cp, tp in zip(cpos, thpos[:3])] + thpos[3:]
+-    def add_driver_cleanup(self, callback):
+-        self._driver_cleanups.append(callback)
+-    def preparation_deadline(self):
+-        if self._preparation_deadline is None:
+-            self._preparation_deadline = self.printer.get_reactor().monotonic() + 5.
+-        return self._preparation_deadline
+-    def cleanup_deadline(self):
+-        if self._cleanup_deadline is None:
+-            self._cleanup_deadline = self.printer.get_reactor().monotonic() + 5.
+-        return self._cleanup_deadline
+-    def homing_move(self, movepos, speed, probe_pos=False,
+-                    triggered=True, check_triggered=True):
+-        primary = None
+-        try:
+-            return self._homing_move(movepos, speed, probe_pos,
+-                                     triggered, check_triggered)
+-        except Exception as exc:
+-            primary = exc
+-            raise
+-        finally:
+-            failures = []
+-            if primary is not None:
+-                for endstop, name in reversed(self.endstops):
+-                    if not hasattr(endstop, "home_cancel"):
+-                        continue
+-                    try:
+-                        endstop.home_cancel()
+-                    except Exception as exc:
+-                        failures.append(exc)
+-            for callback in reversed(self._driver_cleanups):
+-                try:
+-                    callback()
+-                except Exception as exc:
+-                    failures.append(exc)
+-            self._driver_cleanups.clear()
+-            if failures:
+-                for exc in failures:
+-                    logging.error("Homing secondary cleanup failure: %s", exc)
+-                self.printer.invoke_shutdown("Homing cleanup unconfirmed")
+-                if primary is None:
+-                    raise failures[0]
+-    def _homing_move(self, movepos, speed, probe_pos=False,
+-                     triggered=True, check_triggered=True):
+-        # Notify start of homing/probing move
+-        self.printer.send_event("homing:homing_move_begin", self)
+-        # Note start location
+-        self.toolhead.flush_step_generation()
+-        kin = self.toolhead.get_kinematics()
+-        kin_spos = {s.get_name(): s.get_commanded_position()
+-                    for s in kin.get_steppers()}
+-        self.stepper_positions = [ StepperPosition(s, name)
+-                                   for es, name in self.endstops
+-                                   for s in es.get_steppers() ]
+-        # Start endstop checking
+-        print_time = self.toolhead.get_last_move_time()
+-        endstop_triggers = []
+-        for mcu_endstop, name in self.endstops:
+-            rest_time = self._calc_endstop_rate(mcu_endstop, movepos, speed)
+-            wait = mcu_endstop.home_start(print_time, ENDSTOP_SAMPLE_TIME,
+-                                          ENDSTOP_SAMPLE_COUNT, rest_time,
+-                                          triggered=triggered)
+-            endstop_triggers.append(wait)
+-        all_endstop_trigger = multi_complete(self.printer, endstop_triggers)
+-        self.toolhead.dwell(HOMING_START_DELAY)
+-        # Issue move
+-        error = None
+-        try:
+-            self.toolhead.drip_move(movepos, speed, all_endstop_trigger)
+-        except self.printer.command_error as e:
+-            error = "Error during homing move: %s" % (str(e),)
+-        # Wait for endstops to trigger
+-        trigger_times = {}
+-        move_end_print_time = self.toolhead.get_last_move_time()
+-        for mcu_endstop, name in self.endstops:
+-            try:
++        self._attempted_endstops = []
++        self._preparation_deadline = None
++        self._cleanup_deadline = None
++        self.driver_cleanup_results = []
++    def get_mcu_endstops(self):
++        return [es for es, name in self.endstops]
++    def _calc_endstop_rate(self, mcu_endstop, movepos, speed):
++        startpos = self.toolhead.get_position()
++        axes_d = [mp - sp for mp, sp in zip(movepos, startpos)]
++        move_d = math.sqrt(sum([d*d for d in axes_d[:3]]))
++        move_t = move_d / speed
++        max_steps = max([(abs(s.calc_position_from_coord(startpos)
++                              - s.calc_position_from_coord(movepos))
++                          / s.get_step_dist())
++                         for s in mcu_endstop.get_steppers()])
++        if max_steps <= 0.:
++            return .001
++        return move_t / max_steps
++    def calc_toolhead_pos(self, kin_spos, offsets):
++        kin_spos = dict(kin_spos)
++        kin = self.toolhead.get_kinematics()
++        for stepper in kin.get_steppers():
++            sname = stepper.get_name()
++            kin_spos[sname] += offsets.get(sname, 0) * stepper.get_step_dist()
++        thpos = self.toolhead.get_position()
++        cpos = kin.calc_position(kin_spos)
++        return [cp if cp is not None else tp
++                for cp, tp in zip(cpos, thpos[:3])] + thpos[3:]
++    def add_driver_cleanup(self, callback):
++        self._driver_cleanups.append(callback)
++    def preparation_deadline(self):
++        if self._preparation_deadline is None:
++            self._preparation_deadline = self.printer.get_reactor().monotonic() + 5.
++        return self._preparation_deadline
++    def cleanup_deadline(self):
++        if self._cleanup_deadline is None:
++            self._cleanup_deadline = self.printer.get_reactor().monotonic() + 5.
++        return self._cleanup_deadline
++    def endstop_cleanup_deadline(self, remaining=1):
++        now = self.printer.get_reactor().monotonic()
++        limit = self.cleanup_deadline() - 2.5
++        return now + max(0., limit - now) / remaining
++    def homing_move(self, movepos, speed, probe_pos=False,
++                    triggered=True, check_triggered=True):
++        primary = None
++        try:
++            return self._homing_move(movepos, speed, probe_pos,
++                                     triggered, check_triggered)
++        except Exception as exc:
++            primary = exc
++            raise
++        finally:
++            failures = []
++            if primary is not None:
++                for index, endstop in enumerate(reversed(self._attempted_endstops)):
++                    if not hasattr(endstop, "home_cancel"):
++                        continue
++                    try:
++                        endstop.home_cancel(self.endstop_cleanup_deadline(
++                            len(self._attempted_endstops) - index))
++                    except Exception as exc:
++                        failures.append(exc)
++            for callback in reversed(self._driver_cleanups):
++                try:
++                    callback()
++                except Exception as exc:
++                    failures.append(exc)
++            self._driver_cleanups.clear()
++            if failures:
++                for exc in failures:
++                    logging.error("Homing secondary cleanup failure: %s", exc)
++                self.printer.invoke_shutdown("Homing cleanup unconfirmed")
++                if primary is None:
++                    raise failures[0]
++    def _homing_move(self, movepos, speed, probe_pos=False,
++                     triggered=True, check_triggered=True):
++        # Notify start of homing/probing move
++        self.printer.send_event("homing:homing_move_begin", self)
++        # Note start location
++        self.toolhead.flush_step_generation()
++        kin = self.toolhead.get_kinematics()
++        kin_spos = {s.get_name(): s.get_commanded_position()
++                    for s in kin.get_steppers()}
++        self.stepper_positions = [ StepperPosition(s, name)
++                                   for es, name in self.endstops
++                                   for s in es.get_steppers() ]
++        # Start endstop checking
++        print_time = self.toolhead.get_last_move_time()
++        endstop_triggers = []
++        for mcu_endstop, name in self.endstops:
++            rest_time = self._calc_endstop_rate(mcu_endstop, movepos, speed)
++            self._attempted_endstops.append(mcu_endstop)
++            wait = mcu_endstop.home_start(print_time, ENDSTOP_SAMPLE_TIME,
++                                          ENDSTOP_SAMPLE_COUNT, rest_time,
++                                          triggered=triggered)
++            endstop_triggers.append(wait)
++        all_endstop_trigger = multi_complete(self.printer, endstop_triggers)
++        self.toolhead.dwell(HOMING_START_DELAY)
++        # Issue move
++        error = None
++        try:
++            self.toolhead.drip_move(movepos, speed, all_endstop_trigger)
++        except self.printer.command_error as e:
++            error = "Error during homing move: %s" % (str(e),)
++        # Wait for endstops to trigger
++        trigger_times = {}
++        move_end_print_time = self.toolhead.get_last_move_time()
++        for index, (mcu_endstop, name) in enumerate(self.endstops):
++            try:
++                if hasattr(mcu_endstop, 'home_wait_bounded'):
++                    mcu_endstop._kvh_cleanup_deadline = self.endstop_cleanup_deadline(
++                        len(self.endstops) - index)
+                 trigger_time = mcu_endstop.home_wait(move_end_print_time)
+             except self.printer.command_error as e:
+                 if error is None:
