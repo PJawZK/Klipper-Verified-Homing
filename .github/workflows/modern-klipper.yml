@@ -1,0 +1,82 @@
+name: Modern Klipper compatibility
+on:
+  push:
+    branches: [chatgpt/modern-klipper-compatibility]
+  pull_request:
+    paths:
+      - 'installer/**'
+      - 'extras/**'
+      - 'offline/**'
+      - 'tests/**'
+      - '.github/workflows/modern-klipper.yml'
+permissions:
+  contents: read
+jobs:
+  source-and-offline:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node .wolf/tools/bootstrap.js
+      - run: node .wolf/tools/wolf_guard.js
+      - run: node --test .wolf/tools/wolf_bug.test.js .wolf/hooks/*.test.js
+      - run: python -B -m unittest discover -s tests -v
+      - uses: actions/checkout@v4
+        with:
+          repository: Klipper3d/klipper
+          ref: c9559fa04ec6b11fb1a9a1610903546319fcf310
+          path: klipper-modern
+          persist-credentials: false
+      - name: Recognize the pinned unmodified modern source
+        run: |
+          python -B installer/check_compatibility.py --source klipper-modern > compatibility.json
+          cat compatibility.json
+          python -B -c 'import json; r=json.load(open("compatibility.json")); assert r["recognized_baseline"] and not r["install_supported"]; assert not r["working_tree_changes"]'
+      - name: Detect a changed native source without modifying it
+        run: |
+          printf '\n# compatibility test\n' >> klipper-modern/klippy/toolhead.py
+          before=$(sha256sum klipper-modern/klippy/toolhead.py)
+          status=0
+          python -B installer/check_compatibility.py --source klipper-modern > changed.json || status=$?
+          test "$status" = 1
+          python -B -c 'import json; r=json.load(open("changed.json")); assert not r["recognized_baseline"]; assert not r["reviewed_files"]["klippy/toolhead.py"]["matches"]'
+          test "$before" = "$(sha256sum klipper-modern/klippy/toolhead.py)"
+  native-stock-host:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Klipper3d/klipper
+          ref: c9559fa04ec6b11fb1a9a1610903546319fcf310
+          path: klipper-modern
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install Jinja2==3.1.6 greenlet==3.2.4 cffi==1.17.1 pyserial==3.5
+      - name: Build Linux MCU file-output dictionary
+        working-directory: klipper-modern
+        run: |
+          config="$RUNNER_TEMP/kvh-mcu.config"
+          out="$RUNNER_TEMP/kvh-mcu/"
+          test "$(git rev-parse HEAD)" = c9559fa04ec6b11fb1a9a1610903546319fcf310
+          printf 'CONFIG_MACH_LINUX=y\n' > "$config"
+          make KCONFIG_CONFIG="$config" OUT="$out" olddefconfig
+          make -j2 KCONFIG_CONFIG="$config" OUT="$out"
+      - name: Stock host and disabled/read-only extra (no hardware)
+        run: |
+          dictionary="$RUNNER_TEMP/kvh-mcu/klipper.dict"
+          timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary"
+          for mode in disabled preview; do
+            timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary" --native-kvh "$mode"
+          done
