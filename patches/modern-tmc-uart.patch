@@ -1,0 +1,736 @@
+--- a/klippy/serialhdl.py
++++ b/klippy/serialhdl.py
+@@ -51,224 +51,234 @@
+             if response.notify_id:
+                 params = {'#sent_time': response.sent_time,
+                           '#receive_time': response.receive_time}
+-                completion = self.pending_notifications.pop(response.notify_id)
+-                self.reactor.async_complete(completion, params)
+-                continue
+-            params = self.msgparser.parse(response.msg[0:count])
+-            params['#sent_time'] = response.sent_time
+-            params['#receive_time'] = response.receive_time
+-            hdl = (params['#name'], params.get('oid'))
+-            try:
+-                with self.lock:
+-                    hdl = self.handlers.get(hdl, self.handle_default)
+-                    hdl(params)
+-            except:
+-                logging.exception("%sException in serial callback",
+-                                  self.warn_prefix)
+-    def _error(self, msg, *params):
+-        raise error(self.warn_prefix + (msg % params))
+-    def _get_identify_data(self, eventtime):
+-        # Query the "data dictionary" from the micro-controller
+-        identify_data = b""
+-        while 1:
+-            msg = "identify offset=%d count=%d" % (len(identify_data), 40)
+-            try:
+-                params = self.send_with_response(msg, 'identify_response')
+-            except error as e:
+-                logging.exception("%sWait for identify_response",
+-                                  self.warn_prefix)
+-                return None
+-            if params['offset'] == len(identify_data):
+-                msgdata = params['data']
+-                if not msgdata:
+-                    # Done
+-                    return identify_data
+-                identify_data += msgdata
+-    def _start_session(self, serial_dev, serial_fd_type=b'u', client_id=0):
+-        self.serial_dev = serial_dev
+-        self.serialqueue = self.ffi_main.gc(
+-            self.ffi_lib.serialqueue_alloc(serial_dev.fileno(),
+-                                           serial_fd_type, client_id,
+-                                           self.sq_name),
+-            self.ffi_lib.serialqueue_free)
+-        self.background_thread = threading.Thread(target=self._bg_thread)
+-        self.background_thread.start()
+-        # Obtain and load the data dictionary from the firmware
+-        completion = self.reactor.register_callback(self._get_identify_data)
+-        identify_data = completion.wait(self.reactor.monotonic() + 5.)
+-        if identify_data is None:
+-            logging.info("%sTimeout on connect", self.warn_prefix)
+-            self.disconnect()
+-            return False
+-        msgparser = msgproto.MessageParser(warn_prefix=self.warn_prefix)
+-        msgparser.process_identify(identify_data)
+-        self.msgparser = msgparser
+-        self.register_response(self.handle_unknown, '#unknown')
+-        # Setup baud adjust
+-        if serial_fd_type == b'c':
+-            wire_freq = msgparser.get_constant_float('CANBUS_FREQUENCY', None)
+-        else:
+-            wire_freq = msgparser.get_constant_float('SERIAL_BAUD', None)
+-        if wire_freq is not None:
+-            self.ffi_lib.serialqueue_set_wire_frequency(self.serialqueue,
+-                                                        wire_freq)
+-        receive_window = msgparser.get_constant_int('RECEIVE_WINDOW', None)
+-        if receive_window is not None:
+-            self.ffi_lib.serialqueue_set_receive_window(
+-                self.serialqueue, receive_window)
+-        return True
+-    def connect_canbus(self, canbus_uuid, canbus_nodeid, canbus_iface="can0"):
+-        import can # XXX
+-        txid = canbus_nodeid * 2 + 256
+-        filters = [{"can_id": txid+1, "can_mask": 0x7ff, "extended": False}]
+-        # Prep for SET_NODEID command
+-        try:
+-            uuid = int(canbus_uuid, 16)
+-        except ValueError:
+-            uuid = -1
+-        if uuid < 0 or uuid > 0xffffffffffff:
+-            self._error("Invalid CAN uuid")
+-        uuid = [(uuid >> (40 - i*8)) & 0xff for i in range(6)]
+-        CANBUS_ID_ADMIN = 0x3f0
+-        CMD_SET_NODEID = 0x01
+-        set_id_cmd = [CMD_SET_NODEID] + uuid + [canbus_nodeid]
+-        set_id_msg = can.Message(arbitration_id=CANBUS_ID_ADMIN,
+-                                 data=set_id_cmd, is_extended_id=False)
+-        # Start connection attempt
+-        logging.info("%sStarting CAN connect", self.warn_prefix)
+-        start_time = self.reactor.monotonic()
+-        while 1:
+-            if self.reactor.monotonic() > start_time + 90.:
+-                self._error("Unable to connect")
+-            try:
+-                bus = can.interface.Bus(channel=canbus_iface,
+-                                        can_filters=filters,
+-                                        bustype='socketcan')
+-                bus.send(set_id_msg)
+-            except (can.CanError, os.error, IOError) as e:
+-                logging.warning("%sUnable to open CAN port: %s",
+-                                self.warn_prefix, e)
+-                self.reactor.pause(self.reactor.monotonic() + 5.)
+-                continue
+-            bus.close = bus.shutdown # XXX
+-            ret = self._start_session(bus, b'c', txid)
+-            if not ret:
+-                continue
+-            # Verify correct canbus_nodeid to canbus_uuid mapping
+-            try:
+-                params = self.send_with_response('get_canbus_id', 'canbus_id')
+-                got_uuid = bytearray(params['canbus_uuid'])
+-                if got_uuid == bytearray(uuid):
+-                    break
+-            except:
+-                logging.exception("%sError in canbus_uuid check",
+-                                  self.warn_prefix)
+-            logging.info("%sFailed to match canbus_uuid - retrying..",
+-                         self.warn_prefix)
+-            self.disconnect()
+-    def connect_pipe(self, filename):
+-        logging.info("%sStarting connect", self.warn_prefix)
+-        start_time = self.reactor.monotonic()
+-        while 1:
+-            if self.reactor.monotonic() > start_time + 90.:
+-                self._error("Unable to connect")
+-            try:
+-                fd = os.open(filename, os.O_RDWR | os.O_NOCTTY)
+-            except OSError as e:
+-                logging.warning("%sUnable to open port: %s",
+-                                self.warn_prefix, e)
+-                self.reactor.pause(self.reactor.monotonic() + 5.)
+-                continue
+-            serial_dev = os.fdopen(fd, 'rb+', 0)
+-            ret = self._start_session(serial_dev)
+-            if ret:
+-                break
+-    def connect_uart(self, serialport, baud, rts=True):
+-        # Initial connection
+-        logging.info("%sStarting serial connect", self.warn_prefix)
+-        start_time = self.reactor.monotonic()
+-        while 1:
+-            if self.reactor.monotonic() > start_time + 90.:
+-                self._error("Unable to connect")
+-            try:
+-                serial_dev = serial.Serial(baudrate=baud, timeout=0,
+-                                           exclusive=True)
+-                serial_dev.port = serialport
+-                serial_dev.rts = rts
+-                serial_dev.open()
+-            except (OSError, IOError, serial.SerialException) as e:
+-                logging.warning("%sUnable to open serial port: %s",
+-                             self.warn_prefix, e)
+-                self.reactor.pause(self.reactor.monotonic() + 5.)
+-                continue
+-            stk500v2_leave(serial_dev, self.reactor)
+-            ret = self._start_session(serial_dev)
+-            if ret:
+-                break
+-    def connect_file(self, debugoutput, dictionary, pace=False):
+-        self.serial_dev = debugoutput
+-        self.msgparser.process_identify(dictionary, decompress=False)
+-        self.serialqueue = self.ffi_main.gc(
+-            self.ffi_lib.serialqueue_alloc(self.serial_dev.fileno(), b'f', 0,
+-                                           self.sq_name),
+-            self.ffi_lib.serialqueue_free)
+-    def set_clock_est(self, freq, conv_time, conv_clock):
+-        self.ffi_lib.serialqueue_set_clock_est(
+-            self.serialqueue, freq, conv_time, conv_clock)
+-    def abort_wait_acks(self):
+-        self.can_wait_acks = False
+-        # Background thread may be running, so work on copy
+-        pending_notifications = self.pending_notifications.copy()
+-        for pn in pending_notifications.values():
+-            pn.complete(None)
+-    def disconnect(self):
+-        if self.serialqueue is not None:
+-            self.ffi_lib.serialqueue_exit(self.serialqueue)
+-            if self.background_thread is not None:
+-                self.background_thread.join()
+-            self.background_thread = self.serialqueue = None
+-        if self.serial_dev is not None:
+-            self.serial_dev.close()
+-            self.serial_dev = None
+-        # Abort any waiting commands and then restore ability to wait
+-        self.abort_wait_acks()
+-        self.pending_notifications.clear()
+-        self.can_wait_acks = True
+-    def stats(self, eventtime):
+-        if self.serialqueue is None:
+-            return ""
+-        self.ffi_lib.serialqueue_get_stats(self.serialqueue,
+-                                           self.stats_buf, len(self.stats_buf))
+-        return str(self.ffi_main.string(self.stats_buf).decode())
+-    def get_reactor(self):
+-        return self.reactor
+-    def get_msgparser(self):
+-        return self.msgparser
+-    def get_serialqueue(self):
+-        return self.serialqueue
+-    def get_default_command_queue(self):
+-        return self.default_cmd_queue
+-    # Serial response callbacks
+-    def register_response(self, callback, name, oid=None):
+-        with self.lock:
+-            if callback is None:
+-                del self.handlers[name, oid]
+-            else:
+-                self.handlers[name, oid] = callback
+-    # Command sending
+-    def raw_send(self, cmd, minclock, reqclock, cmd_queue):
+-        self.ffi_lib.serialqueue_send(self.serialqueue, cmd_queue,
+-                                      cmd, len(cmd), minclock, reqclock, 0)
+-    def raw_send_wait_ack(self, cmd, minclock, reqclock, cmd_queue):
+-        if not self.can_wait_acks:
+-            self._error("No communication with MCU")
+-        self.last_notify_id += 1
+-        nid = self.last_notify_id
+-        completion = self.reactor.completion()
+-        self.pending_notifications[nid] = completion
+-        self.ffi_lib.serialqueue_send(self.serialqueue, cmd_queue,
+-                                      cmd, len(cmd), minclock, reqclock, nid)
+-        params = completion.wait()
++                completion = self.pending_notifications.pop(response.notify_id, None)
++                if completion is not None:
++                    self.reactor.async_complete(completion, params)
++                continue
++            params = self.msgparser.parse(response.msg[0:count])
++            params['#sent_time'] = response.sent_time
++            params['#receive_time'] = response.receive_time
++            hdl = (params['#name'], params.get('oid'))
++            try:
++                with self.lock:
++                    hdl = self.handlers.get(hdl, self.handle_default)
++                    hdl(params)
++            except:
++                logging.exception("%sException in serial callback",
++                                  self.warn_prefix)
++    def _error(self, msg, *params):
++        raise error(self.warn_prefix + (msg % params))
++    def _get_identify_data(self, eventtime):
++        # Query the "data dictionary" from the micro-controller
++        identify_data = b""
++        while 1:
++            msg = "identify offset=%d count=%d" % (len(identify_data), 40)
++            try:
++                params = self.send_with_response(msg, 'identify_response')
++            except error as e:
++                logging.exception("%sWait for identify_response",
++                                  self.warn_prefix)
++                return None
++            if params['offset'] == len(identify_data):
++                msgdata = params['data']
++                if not msgdata:
++                    # Done
++                    return identify_data
++                identify_data += msgdata
++    def _start_session(self, serial_dev, serial_fd_type=b'u', client_id=0):
++        self.serial_dev = serial_dev
++        self.serialqueue = self.ffi_main.gc(
++            self.ffi_lib.serialqueue_alloc(serial_dev.fileno(),
++                                           serial_fd_type, client_id,
++                                           self.sq_name),
++            self.ffi_lib.serialqueue_free)
++        self.background_thread = threading.Thread(target=self._bg_thread)
++        self.background_thread.start()
++        # Obtain and load the data dictionary from the firmware
++        completion = self.reactor.register_callback(self._get_identify_data)
++        identify_data = completion.wait(self.reactor.monotonic() + 5.)
++        if identify_data is None:
++            logging.info("%sTimeout on connect", self.warn_prefix)
++            self.disconnect()
++            return False
++        msgparser = msgproto.MessageParser(warn_prefix=self.warn_prefix)
++        msgparser.process_identify(identify_data)
++        self.msgparser = msgparser
++        self.register_response(self.handle_unknown, '#unknown')
++        # Setup baud adjust
++        if serial_fd_type == b'c':
++            wire_freq = msgparser.get_constant_float('CANBUS_FREQUENCY', None)
++        else:
++            wire_freq = msgparser.get_constant_float('SERIAL_BAUD', None)
++        if wire_freq is not None:
++            self.ffi_lib.serialqueue_set_wire_frequency(self.serialqueue,
++                                                        wire_freq)
++        receive_window = msgparser.get_constant_int('RECEIVE_WINDOW', None)
++        if receive_window is not None:
++            self.ffi_lib.serialqueue_set_receive_window(
++                self.serialqueue, receive_window)
++        return True
++    def connect_canbus(self, canbus_uuid, canbus_nodeid, canbus_iface="can0"):
++        import can # XXX
++        txid = canbus_nodeid * 2 + 256
++        filters = [{"can_id": txid+1, "can_mask": 0x7ff, "extended": False}]
++        # Prep for SET_NODEID command
++        try:
++            uuid = int(canbus_uuid, 16)
++        except ValueError:
++            uuid = -1
++        if uuid < 0 or uuid > 0xffffffffffff:
++            self._error("Invalid CAN uuid")
++        uuid = [(uuid >> (40 - i*8)) & 0xff for i in range(6)]
++        CANBUS_ID_ADMIN = 0x3f0
++        CMD_SET_NODEID = 0x01
++        set_id_cmd = [CMD_SET_NODEID] + uuid + [canbus_nodeid]
++        set_id_msg = can.Message(arbitration_id=CANBUS_ID_ADMIN,
++                                 data=set_id_cmd, is_extended_id=False)
++        # Start connection attempt
++        logging.info("%sStarting CAN connect", self.warn_prefix)
++        start_time = self.reactor.monotonic()
++        while 1:
++            if self.reactor.monotonic() > start_time + 90.:
++                self._error("Unable to connect")
++            try:
++                bus = can.interface.Bus(channel=canbus_iface,
++                                        can_filters=filters,
++                                        bustype='socketcan')
++                bus.send(set_id_msg)
++            except (can.CanError, os.error, IOError) as e:
++                logging.warning("%sUnable to open CAN port: %s",
++                                self.warn_prefix, e)
++                self.reactor.pause(self.reactor.monotonic() + 5.)
++                continue
++            bus.close = bus.shutdown # XXX
++            ret = self._start_session(bus, b'c', txid)
++            if not ret:
++                continue
++            # Verify correct canbus_nodeid to canbus_uuid mapping
++            try:
++                params = self.send_with_response('get_canbus_id', 'canbus_id')
++                got_uuid = bytearray(params['canbus_uuid'])
++                if got_uuid == bytearray(uuid):
++                    break
++            except:
++                logging.exception("%sError in canbus_uuid check",
++                                  self.warn_prefix)
++            logging.info("%sFailed to match canbus_uuid - retrying..",
++                         self.warn_prefix)
++            self.disconnect()
++    def connect_pipe(self, filename):
++        logging.info("%sStarting connect", self.warn_prefix)
++        start_time = self.reactor.monotonic()
++        while 1:
++            if self.reactor.monotonic() > start_time + 90.:
++                self._error("Unable to connect")
++            try:
++                fd = os.open(filename, os.O_RDWR | os.O_NOCTTY)
++            except OSError as e:
++                logging.warning("%sUnable to open port: %s",
++                                self.warn_prefix, e)
++                self.reactor.pause(self.reactor.monotonic() + 5.)
++                continue
++            serial_dev = os.fdopen(fd, 'rb+', 0)
++            ret = self._start_session(serial_dev)
++            if ret:
++                break
++    def connect_uart(self, serialport, baud, rts=True):
++        # Initial connection
++        logging.info("%sStarting serial connect", self.warn_prefix)
++        start_time = self.reactor.monotonic()
++        while 1:
++            if self.reactor.monotonic() > start_time + 90.:
++                self._error("Unable to connect")
++            try:
++                serial_dev = serial.Serial(baudrate=baud, timeout=0,
++                                           exclusive=True)
++                serial_dev.port = serialport
++                serial_dev.rts = rts
++                serial_dev.open()
++            except (OSError, IOError, serial.SerialException) as e:
++                logging.warning("%sUnable to open serial port: %s",
++                             self.warn_prefix, e)
++                self.reactor.pause(self.reactor.monotonic() + 5.)
++                continue
++            stk500v2_leave(serial_dev, self.reactor)
++            ret = self._start_session(serial_dev)
++            if ret:
++                break
++    def connect_file(self, debugoutput, dictionary, pace=False):
++        self.serial_dev = debugoutput
++        self.msgparser.process_identify(dictionary, decompress=False)
++        self.serialqueue = self.ffi_main.gc(
++            self.ffi_lib.serialqueue_alloc(self.serial_dev.fileno(), b'f', 0,
++                                           self.sq_name),
++            self.ffi_lib.serialqueue_free)
++    def set_clock_est(self, freq, conv_time, conv_clock):
++        self.ffi_lib.serialqueue_set_clock_est(
++            self.serialqueue, freq, conv_time, conv_clock)
++    def abort_wait_acks(self):
++        self.can_wait_acks = False
++        # Background thread may be running, so work on copy
++        pending_notifications = self.pending_notifications.copy()
++        for pn in pending_notifications.values():
++            pn.complete(None)
++    def disconnect(self):
++        if self.serialqueue is not None:
++            self.ffi_lib.serialqueue_exit(self.serialqueue)
++            if self.background_thread is not None:
++                self.background_thread.join()
++            self.background_thread = self.serialqueue = None
++        if self.serial_dev is not None:
++            self.serial_dev.close()
++            self.serial_dev = None
++        # Abort any waiting commands and then restore ability to wait
++        self.abort_wait_acks()
++        self.pending_notifications.clear()
++        self.can_wait_acks = True
++    def stats(self, eventtime):
++        if self.serialqueue is None:
++            return ""
++        self.ffi_lib.serialqueue_get_stats(self.serialqueue,
++                                           self.stats_buf, len(self.stats_buf))
++        return str(self.ffi_main.string(self.stats_buf).decode())
++    def get_reactor(self):
++        return self.reactor
++    def get_msgparser(self):
++        return self.msgparser
++    def get_serialqueue(self):
++        return self.serialqueue
++    def get_default_command_queue(self):
++        return self.default_cmd_queue
++    # Serial response callbacks
++    def register_response(self, callback, name, oid=None):
++        with self.lock:
++            if callback is None:
++                del self.handlers[name, oid]
++            else:
++                self.handlers[name, oid] = callback
++    # Command sending
++    def raw_send(self, cmd, minclock, reqclock, cmd_queue):
++        self.ffi_lib.serialqueue_send(self.serialqueue, cmd_queue,
++                                      cmd, len(cmd), minclock, reqclock, 0)
++    def raw_send_wait_ack(self, cmd, minclock, reqclock, cmd_queue,
++                          deadline=None):
++        if deadline is not None and self.reactor.monotonic() >= deadline:
++            self._error("MCU acknowledgement deadline expired")
++        if not self.can_wait_acks:
++            self._error("No communication with MCU")
++        self.last_notify_id += 1
++        nid = self.last_notify_id
++        completion = self.reactor.completion()
++        self.pending_notifications[nid] = completion
++        self.ffi_lib.serialqueue_send(self.serialqueue, cmd_queue,
++                                      cmd, len(cmd), minclock, reqclock, nid)
++        try:
++            params = (completion.wait() if deadline is None
++                      else completion.wait(deadline))
++        finally:
++            self.pending_notifications.pop(nid, None)
++        if deadline is not None and self.reactor.monotonic() >= deadline:
++            self._error("MCU acknowledgement deadline expired")
+         if params is None:
+             self._error("No communication with MCU")
+         return params
+--- a/klippy/mcu.py
++++ b/klippy/mcu.py
+@@ -101,6 +101,31 @@
+     def send(self, data=(), minclock=0, reqclock=0, retry=True):
+         return self._do_send([self._cmd.encode(data)], minclock, reqclock,
+                              retry)
++    def send_bounded(self, data, deadline, minclock=0, reqclock=0):
++        # One submission only. A timeout does not prove remote cancellation.
++        serial = self._serial
++        reactor = serial.get_reactor()
++        start = reactor.monotonic()
++        if start >= deadline:
++            raise self._error("MCU query deadline expired")
++        completion = reactor.completion()
++        def callback(params):
++            if (start <= params['#sent_time']
++                    and params['#receive_time'] <= deadline):
++                reactor.async_complete(completion, params)
++        serial.register_response(callback, self._response, self._oid)
++        try:
++            serial.raw_send_wait_ack(self._cmd.encode(data), minclock,
++                                     max(minclock, reqclock), self._cmd_queue,
++                                     deadline=deadline)
++            params = completion.wait(deadline)
++            if params is None or reactor.monotonic() >= deadline:
++                raise self._error("MCU query deadline expired")
++            return params
++        except serialhdl.error as exc:
++            raise self._error(str(exc))
++        finally:
++            serial.register_response(None, self._response, self._oid)
+     def send_with_preface(self, preface_cmd, preface_data=(), data=(),
+                           minclock=0, reqclock=0, retry=True):
+         cmds = [preface_cmd._cmd.encode(preface_data), self._cmd.encode(data)]
+--- a/klippy/extras/tmc_uart.py
++++ b/klippy/extras/tmc_uart.py
+@@ -170,97 +170,153 @@
+         if data != encoded_data:
+             return None
+         return val
+-    def reg_read(self, instance_id, addr, reg):
+-        if self.analog_mux is not None:
+-            self.analog_mux.activate(instance_id)
+-        msg = self._encode_read(0xf5, addr, reg)
+-        params = self.tmcuart_send_cmd.send([self.oid, msg, 10])
+-        return {
+-            'data': self._decode_read(reg, params['read']),
+-            '#receive_time': params['#receive_time']
+-        }
+-    def reg_write(self, instance_id, addr, reg, val, print_time=None):
+-        minclock = 0
+-        if print_time is not None:
+-            minclock = self.mcu.print_time_to_clock(print_time)
+-        if self.analog_mux is not None:
+-            self.analog_mux.activate(instance_id)
+-        msg = self._encode_write(0xf5, addr, reg | 0x80, val)
+-        self.tmcuart_send_cmd.send([self.oid, msg, 0], minclock=minclock)
+-    def get_mcu(self):
+-        return self.mcu
+-
+-# Lookup a (possibly shared) tmc uart
+-def lookup_tmc_uart_bitbang(config, max_addr):
+-    ppins = config.get_printer().lookup_object("pins")
+-    rx_pin_params = ppins.lookup_pin(config.get('uart_pin'), can_pullup=True,
+-                                     share_type="tmc_uart_rx")
+-    tx_pin_desc = config.get('tx_pin', None)
+-    if tx_pin_desc is None:
+-        tx_pin_params = rx_pin_params
+-    else:
+-        tx_pin_params = ppins.lookup_pin(tx_pin_desc, share_type="tmc_uart_tx")
+-    if rx_pin_params['chip'] is not tx_pin_params['chip']:
+-        raise ppins.error("TMC uart rx and tx pins must be on the same mcu")
+-    select_pins_desc = config.getlist('select_pins', None)
+-    addr = config.getint('uart_address', 0, minval=0, maxval=max_addr)
+-    mcu_uart = rx_pin_params.get('class')
+-    if mcu_uart is None:
+-        mcu_uart = MCU_TMC_uart_bitbang(rx_pin_params, tx_pin_params,
+-                                        select_pins_desc)
+-        rx_pin_params['class'] = mcu_uart
+-    instance_id = mcu_uart.register_instance(rx_pin_params, tx_pin_params,
+-                                             select_pins_desc, addr)
+-    return instance_id, addr, mcu_uart
+-
+-# Helper code for communicating via TMC uart
+-class MCU_TMC_uart:
+-    def __init__(self, config, name_to_reg, fields, max_addr, tmc_frequency):
+-        self.printer = config.get_printer()
+-        self.name = config.get_name().split()[-1]
+-        self.name_to_reg = name_to_reg
+-        self.fields = fields
+-        self.ifcnt = None
+-        self.instance_id, self.addr, self.mcu_uart = lookup_tmc_uart_bitbang(
+-            config, max_addr)
+-        self.mutex = self.mcu_uart.mutex
+-        self.tmc_frequency = tmc_frequency
+-    def get_fields(self):
+-        return self.fields
+-    def _do_get_register(self, reg_name):
+-        reg = self.name_to_reg[reg_name]
+-        if self.printer.get_start_args().get('debugoutput') is not None:
+-            return {
+-                'data': 0,
+-                '#receive_time': 0.
+-            }
+-        for retry in range(5):
+-            val = self.mcu_uart.reg_read(self.instance_id, self.addr, reg)
+-            if val['data'] is not None:
+-                return val
+-        raise self.printer.command_error(
+-            "Unable to read tmc uart '%s' register %s" % (self.name, reg_name))
+-    def get_register_raw(self, reg_name):
+-        with self.mutex:
+-            return self._do_get_register(reg_name)
+-    def get_register(self, reg_name):
+-        return self.get_register_raw(reg_name)['data']
+-    def set_register(self, reg_name, val, print_time=None):
+-        reg = self.name_to_reg[reg_name]
+-        if self.printer.get_start_args().get('debugoutput') is not None:
+-            return
+-        with self.mutex:
+-            for retry in range(5):
+-                ifcnt = self.ifcnt
+-                if ifcnt is None:
+-                    self.ifcnt = ifcnt = self._do_get_register("IFCNT")['data']
+-                self.mcu_uart.reg_write(self.instance_id, self.addr, reg, val,
+-                                        print_time)
+-                self.ifcnt = self._do_get_register("IFCNT")['data']
+-                if self.ifcnt == (ifcnt + 1) & 0xff:
+-                    return
+-        raise self.printer.command_error(
+-            "Unable to write tmc uart '%s' register %s" % (self.name, reg_name))
++    def reg_read(self, instance_id, addr, reg, deadline=None):
++        if self.analog_mux is not None:
++            self.analog_mux.activate(instance_id)
++        msg = self._encode_read(0xf5, addr, reg)
++        data = [self.oid, msg, 10]
++        params = (self.tmcuart_send_cmd.send(data) if deadline is None else
++                  self.tmcuart_send_cmd.send_bounded(data, deadline))
++        return {
++            'data': self._decode_read(reg, params['read']),
++            '#receive_time': params['#receive_time']
++        }
++    def reg_write(self, instance_id, addr, reg, val, print_time=None,
++                  deadline=None):
++        minclock = 0
++        if print_time is not None:
++            minclock = self.mcu.print_time_to_clock(print_time)
++        if self.analog_mux is not None:
++            self.analog_mux.activate(instance_id)
++        msg = self._encode_write(0xf5, addr, reg | 0x80, val)
++        data = [self.oid, msg, 0]
++        if deadline is None:
++            self.tmcuart_send_cmd.send(data, minclock=minclock)
++        else:
++            self.tmcuart_send_cmd.send_bounded(data, deadline, minclock=minclock)
++    def get_mcu(self):
++        return self.mcu
++
++# Lookup a (possibly shared) tmc uart
++def lookup_tmc_uart_bitbang(config, max_addr):
++    ppins = config.get_printer().lookup_object("pins")
++    rx_pin_params = ppins.lookup_pin(config.get('uart_pin'), can_pullup=True,
++                                     share_type="tmc_uart_rx")
++    tx_pin_desc = config.get('tx_pin', None)
++    if tx_pin_desc is None:
++        tx_pin_params = rx_pin_params
++    else:
++        tx_pin_params = ppins.lookup_pin(tx_pin_desc, share_type="tmc_uart_tx")
++    if rx_pin_params['chip'] is not tx_pin_params['chip']:
++        raise ppins.error("TMC uart rx and tx pins must be on the same mcu")
++    select_pins_desc = config.getlist('select_pins', None)
++    addr = config.getint('uart_address', 0, minval=0, maxval=max_addr)
++    mcu_uart = rx_pin_params.get('class')
++    if mcu_uart is None:
++        mcu_uart = MCU_TMC_uart_bitbang(rx_pin_params, tx_pin_params,
++                                        select_pins_desc)
++        rx_pin_params['class'] = mcu_uart
++    instance_id = mcu_uart.register_instance(rx_pin_params, tx_pin_params,
++                                             select_pins_desc, addr)
++    return instance_id, addr, mcu_uart
++
++# Helper code for communicating via TMC uart
++class MCU_TMC_uart:
++    def __init__(self, config, name_to_reg, fields, max_addr, tmc_frequency):
++        self.printer = config.get_printer()
++        self.name = config.get_name().split()[-1]
++        self.name_to_reg = name_to_reg
++        self.fields = fields
++        self.ifcnt = None
++        self.instance_id, self.addr, self.mcu_uart = lookup_tmc_uart_bitbang(
++            config, max_addr)
++        self.mutex = self.mcu_uart.mutex
++        self.tmc_frequency = tmc_frequency
++    def get_fields(self):
++        return self.fields
++    def _do_get_register(self, reg_name):
++        reg = self.name_to_reg[reg_name]
++        if self.printer.get_start_args().get('debugoutput') is not None:
++            return {
++                'data': 0,
++                '#receive_time': 0.
++            }
++        for retry in range(5):
++            val = self.mcu_uart.reg_read(self.instance_id, self.addr, reg)
++            if val['data'] is not None:
++                return val
++        raise self.printer.command_error(
++            "Unable to read tmc uart '%s' register %s" % (self.name, reg_name))
++    def get_register_raw(self, reg_name):
++        with self.mutex:
++            return self._do_get_register(reg_name)
++    def get_register(self, reg_name):
++        return self.get_register_raw(reg_name)['data']
++    def set_register(self, reg_name, val, print_time=None):
++        reg = self.name_to_reg[reg_name]
++        if self.printer.get_start_args().get('debugoutput') is not None:
++            return
++        with self.mutex:
++            for retry in range(5):
++                ifcnt = self.ifcnt
++                if ifcnt is None:
++                    self.ifcnt = ifcnt = self._do_get_register("IFCNT")['data']
++                self.mcu_uart.reg_write(self.instance_id, self.addr, reg, val,
++                                        print_time)
++                self.ifcnt = self._do_get_register("IFCNT")['data']
++                if self.ifcnt == (ifcnt + 1) & 0xff:
++                    return
++        raise self.printer.command_error(
++            "Unable to write tmc uart '%s' register %s" % (self.name, reg_name))
++    def _await_homing_bus(self, deadline):
++        reactor = self.printer.get_reactor()
++        while True:
++            if getattr(self.mcu_uart, "homing_unconfirmed", False):
++                raise self.printer.command_error("TMC homing UART quarantined")
++            now = reactor.monotonic()
++            if now >= deadline:
++                raise self.printer.command_error("TMC UART admission deadline expired")
++            if not self.mutex.test():
++                return
++            reactor.pause(min(deadline, now + .010))
++    def _homing_read(self, reg_name, deadline):
++        reply = self.mcu_uart.reg_read(self.instance_id, self.addr,
++                                      self.name_to_reg[reg_name], deadline)
++        if reply['data'] is None:
++            raise self.printer.command_error("Invalid TMC homing UART response")
++        return reply['data']
++    def read_homing_register(self, reg_name, deadline):
++        if self.printer.get_start_args().get("debugoutput") is not None:
++            return None
++        self._await_homing_bus(deadline)
++        with self.mutex:
++            try:
++                return self._homing_read(reg_name, deadline)
++            except Exception:
++                self.mcu_uart.homing_unconfirmed = True
++                self.ifcnt = None
++                raise
++    def write_homing_register(self, reg_name, value, deadline, mask=0):
++        if self.printer.get_start_args().get("debugoutput") is not None:
++            return "file_output"
++        self._await_homing_bus(deadline)
++        with self.mutex:
++            try:
++                before = self._homing_read("IFCNT", deadline)
++                self.mcu_uart.reg_write(self.instance_id, self.addr,
++                                        self.name_to_reg[reg_name], value,
++                                        deadline=deadline)
++                self.ifcnt = self._homing_read("IFCNT", deadline)
++                if self.ifcnt != (before + 1) & 0xff:
++                    raise self.printer.command_error("TMC UART write unconfirmed")
++                actual = self._homing_read(reg_name, deadline) if mask else 0
++            except Exception:
++                self.mcu_uart.homing_unconfirmed = True
++                self.ifcnt = None
++                raise
++        if (actual ^ value) & mask:
++            raise self.printer.command_error("TMC homing register readback mismatch")
++        return "readback_verified" if mask else "write_acknowledged"
+     def get_tmc_frequency(self):
+         return self.tmc_frequency
+     def get_mcu(self):
