@@ -206,5 +206,48 @@ class AdmissionTests(unittest.TestCase):
         self.assertTrue(ref.failed)
 
 
+    def test_seek_release_sequence(self):
+        from unittest.mock import patch
+        ref = self.begin()
+        self.motor.get_name.return_value = "stepper_x"
+        rail = self.th.kin.rails[0]
+        rail.get_homing_info.return_value.retract_dist = 5.
+        def seek_move(*args, **kwargs):
+            m = Mock()
+            m.endstops = rail.get_endstops.return_value
+            m.confirmed_triggers = frozenset(["fixture"])
+            sp = Mock(stepper_name="stepper_x", start_pos=100,
+                      trig_pos=200, halt_pos=200)
+            m.stepper_positions = [sp]
+            m.homing_move.side_effect = lambda pos, speed, **kw: (
+                setattr(self.th, "commanded_pos", list(pos)))
+            return m
+        with patch("extras.homing.HomingMove", side_effect=seek_move):
+            first = self.th.seek_homing_reference(ref, 200., 70.)
+            self.assertEqual(first["stepper_x"], (100, 200, 200))
+            with self.assertRaisesRegex(ValueError, "sequence"):
+                self.th.seek_homing_reference(ref, 0., 20.)
+            with self.assertRaisesRegex(ValueError, "release"):
+                self.th.release_homing_reference(ref, 2.)
+            self.th.release_homing_reference(ref, -3.)
+            self.th.seek_homing_reference(ref, 0., 25.)
+            self.assertEqual(ref.seek_count, 2)
+            self.assertEqual(len(ref.captures), 2)
+            self.assertEqual(self.th.get_position(), [100., 100., 10., 0.])
+
+    def test_seek_requires_confirmed_trigger(self):
+        from unittest.mock import patch
+        ref = self.begin()
+        with patch("extras.homing.HomingMove") as factory:
+            move = factory.return_value
+            move.endstops = [(Mock(), "fixture")]
+            move.confirmed_triggers = frozenset()
+            with self.assertRaisesRegex(ValueError, "trigger unconfirmed"):
+                self.th.seek_homing_reference(ref, 200., 50.)
+        self.assertTrue(ref.failed)
+        self.assertFalse(ref.busy)
+        self.assertEqual(ref.seek_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
