@@ -102,5 +102,5 @@ jobs:
           timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary" --expect-cleanup
           timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary" --expect-cleanup --fail-restore
           for mode in disabled preview; do
-            timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary" --native-kvh "$mode"
+            timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary" --native-kvh "$mode" --expect-cleanup
           done
