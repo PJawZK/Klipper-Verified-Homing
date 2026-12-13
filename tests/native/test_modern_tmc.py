@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock, MagicMock
 
 sys.path.insert(0, sys.argv.pop(1) + "/klippy")
-from extras import tmc_uart, homing
+from extras import tmc_uart, homing, tmc, tmc2130, tmc2209
 
 
 class UARTTests(unittest.TestCase):
@@ -95,6 +95,73 @@ class CleanupTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "restore"):
             move.homing_move([0., 0., 0., 0.], 10.)
         printer.invoke_shutdown.assert_called_once()
+
+
+class CurrentTests(unittest.TestCase):
+    def setUp(self):
+        self.helper = c = tmc2130.TMCCurrentHelper.__new__(tmc2130.TMCCurrentHelper)
+        c.printer = Mock()
+        c.printer.command_error = ValueError
+        c.sense_resistor = .110
+        c.fields = tmc.FieldHelper(tmc2209.Fields)
+        c.mcu_tmc = Mock()
+        c.mcu_tmc.read_homing_register.return_value = None
+        c.mcu_tmc.write_homing_register.return_value = "write_acknowledged"
+        c.req_hold_current = .45
+        vsense, irun, ihold = c._calc_current(1.3, .45)
+        for field, value in (("vsense", vsense), ("irun", irun),
+                             ("ihold", ihold), ("iholddelay", 8)):
+            c.fields.set_field(field, value)
+        self.original = dict(c.fields.registers)
+        self.current = c.get_current()
+        self.move = homing.HomingMove(c.printer, [], Mock())
+        self.move.preparation_deadline = Mock(return_value=1.)
+        self.move.cleanup_deadline = Mock(return_value=2.)
+
+    def run_move(self, action):
+        self.move._homing_move = Mock(side_effect=action)
+        return self.move.homing_move([0., 0., 0., 0.], 10.)
+
+    def assert_restored(self):
+        self.assertEqual(dict(self.helper.fields.registers), self.original)
+        self.assertEqual(self.helper.get_current(), self.current)
+
+    def test_exact_unequal_current_restore(self):
+        def action(*args):
+            self.helper.prepare_homing_current(self.move, .7, .7)
+            self.assertNotEqual(self.helper.get_current(), self.current)
+        self.run_move(action)
+        self.assert_restored()
+        calls = self.helper.mcu_tmc.write_homing_register.call_args_list
+        self.assertEqual([c.args[0] for c in calls],
+                         ["CHOPCONF", "IHOLD_IRUN", "IHOLD_IRUN", "CHOPCONF"])
+        self.assertEqual([c.args[2] for c in calls], [1., 1., 2., 2.])
+
+    def test_partial_current_write_restores_both(self):
+        self.helper.mcu_tmc.write_homing_register.side_effect = [
+            "ok", ValueError("partial current"), "ok", "ok"]
+        with self.assertRaisesRegex(ValueError, "partial current"):
+            self.run_move(lambda *a: self.helper.prepare_homing_current(
+                self.move, .7, .7))
+        self.assert_restored()
+        self.assertEqual(self.helper.mcu_tmc.write_homing_register.call_count, 4)
+
+    def test_failed_current_restore_still_attempts_other_register(self):
+        self.helper.mcu_tmc.write_homing_register.side_effect = [
+            "ok", "ok", ValueError("restore"), "ok"]
+        with self.assertRaisesRegex(ValueError, "restore"):
+            self.run_move(lambda *a: self.helper.prepare_homing_current(
+                self.move, .7, .7))
+        self.assert_restored()
+        self.assertEqual(self.helper.mcu_tmc.write_homing_register.call_count, 4)
+        self.helper.printer.invoke_shutdown.assert_called_once()
+
+    def test_no_change_does_not_write(self):
+        # Use the exact native current request, not rounded status values.
+        self.run_move(lambda *a: self.helper.prepare_homing_current(
+            self.move, 1.3, .45))
+        self.assert_restored()
+        self.helper.mcu_tmc.write_homing_register.assert_not_called()
 
 
 if __name__ == "__main__":
