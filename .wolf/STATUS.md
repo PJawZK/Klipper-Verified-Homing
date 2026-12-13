@@ -4,7 +4,7 @@ _Updated 2026-12-13_
 
 ## 🚀 Next quest
 
-Modern branch: port bounded TMC UART admission and driver restoration against pinned Klipper v0.14.0. Transport patch is CI-validated. Read docs/DEVELOPMENT_HANDOFF_2026-12-13.md before work.
+Modern branch: validate the new bounded UART and virtual-pin restoration patches in CI, then integrate temporary current restoration. Read docs/DEVELOPMENT_HANDOFF_2026-12-13.md before work.
 
 ## Context
 - Modern code checkpoint f401253; both CI jobs passed in run 49128605041, including patched transport and stock/disabled/preview host reruns. Modern runtime is not deployable yet.
@@ -72,3 +72,8 @@ Modern branch: port bounded TMC UART admission and driver restoration against pi
 - Candidate passed stationary checks with owner observation. Original-host recovery was independently confirmed. Repeat stationary validation is unnecessary.
 - The owner selected positive Y and plans visual recentering only between independent runs. The combined bidirectional run must need no manual repositioning between seeks.
 - The 75 mm/s, SGTHRS 130 and 0.7 A settings remain the reviewed references. A longer seek needs separate physical containment evidence and execution approval.
+
+## Modern TMC checkpoint — 2026-12-13
+- 8dae9a1 adds bounded serial acknowledgement, one-shot query, UART admission, IFCNT and masked readback; 813f980 adds TMC2209 virtual-pin partial preparation and independent restoration callbacks; 8d0d14a adds eight fault-injection tests; 862c11d wires modern CI.
+- Validation pending: no local bootstrap, guard, Node or Python tests executed in connector-only session. Check exact CI run and fix failures before accepting the port. No hardware authorization or deployment.
+- Remaining: integrate bounded temporary run/hold current changes with exact prior raw register and requested hold state restoration; test partial current preparation, unequal run/hold and shared deadline. Modern MCU endstop cleanup still uses native unbounded acknowledgement; do not claim a globally bounded unwind. Native verified motion remains gated.
