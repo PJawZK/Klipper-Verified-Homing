@@ -127,6 +127,31 @@ class NativeRollbackTest(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(), original)
                 self.assertEqual(self.receipt.read_text(), self.job.name)
 
+    def test_update_startup_failure_uses_persisted_policy_and_calibration_on_rollback(self):
+        (self.job / "installed").touch()
+        job = self.job.parent / ("e" * 32)
+        job.mkdir()
+        original = self.config.read_bytes()
+        policy = {"homing_order": "yx", "require_clearance": True}
+        state = ({"verified_homing_reachability": policy},
+                 {"verified_homing_reachability": policy}, {"mcu": ["version", "build", {}]})
+        saved = {"g28": {"g28_mode": "policy", "g28_axes": "xy"}, "x": 273.425, "y": 240.8125}
+        with (patch.object(installer.checks, "ready", return_value=15),
+              patch.object(installer.checks, "stopped", return_value=True),
+              patch.object(installer, "idle_state", return_value=state),
+              patch.object(installer, "verify_frontend", return_value=saved) as frontend,
+              patch.object(installer, "prepare_update"), patch.object(installer, "stop_native"),
+              patch.object(installer, "replace_update") as replace,
+              patch.object(installer, "check_installed"),
+              patch.object(installer, "start", side_effect=[installer.checks.TrialError("startup failed"), 16])):
+            with self.assertRaisesRegex(installer.checks.TrialError, "startup failed"):
+                installer.update_native(job)
+            installer.update_native(job, recover=True)
+        self.assertEqual([call.kwargs["reverse"] for call in replace.call_args_list], [False, True])
+        self.assertEqual([call.args[0] for call in frontend.call_args_list], [15, 16])
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(self.receipt.read_text(), self.job.name)
+
     def test_failed_install_restores_live_file_only_after_candidate_stops(self):
         changes = []
 

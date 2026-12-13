@@ -133,6 +133,29 @@ class UpdateTest(unittest.TestCase):
                 self.assertFalse(new_module.exists())
                 self.assertEqual(receipt.read_bytes(), prior)
                 worker.replace_update(job, original)
+                accepted_receipt = receipt.read_bytes()
+                accepted = {path: worker.digest(source / path)
+                            for path in [*paths, *worker.G28_MODULES.values()]}
+                idle_job = Path(directory, "idle-job")
+                idle_job.mkdir()
+                shutil.copyfile(ROOT / "patches" / worker.IDLE_PATCH, idle_job / worker.IDLE_PATCH)
+                for name in worker.G28_MODULES:
+                    shutil.copyfile(job / name, idle_job / name)
+                worker.prepare_update(idle_job, original)
+                # Rehearse a stop after replacing only toolhead.py.
+                toolhead = source / worker.TOOLHEAD
+                toolhead.write_bytes((idle_job / "new-toolhead.py").read_bytes())
+                worker.replace_update(idle_job, original, reverse=True)
+                self.assertEqual(receipt.read_bytes(), accepted_receipt)
+                self.assertEqual({path: worker.digest(source / path) for path in accepted}, accepted)
+                worker.replace_update(idle_job, original)
+                self.assertEqual(worker.digest(toolhead), worker.IDLE_TOOLHEAD)
+                worker.replace_update(idle_job, original, reverse=True)
+                self.assertEqual(receipt.read_bytes(), accepted_receipt)
+                self.assertEqual({path: worker.digest(source / path) for path in accepted}, accepted)
+                worker.replace_update(idle_job, original)
+                self.assertEqual({path: worker.digest(source / path) for path in accepted},
+                                 {**accepted, worker.TOOLHEAD: worker.IDLE_TOOLHEAD})
                 worker.restore_stage(original)
                 self.assertFalse(new_module.exists())
                 self.assertEqual({p: worker.digest(source / p) for p in paths}, base)

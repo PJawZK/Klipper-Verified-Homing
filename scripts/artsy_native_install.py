@@ -52,6 +52,11 @@ REACHABILITY = "verified_homing_reachability.py"
 G28_MODULES = {**MODULES, REACHABILITY: "klippy/extras/" + REACHABILITY}
 G28_MANIFEST = MANIFEST + G28_PATCHES + (REACHABILITY,)
 
+IDLE_PATCH = "native-rejected-idle-legacy.patch"
+IDLE_MANIFEST = MANIFEST + (IDLE_PATCH, REACHABILITY)
+TOOLHEAD = "klippy/toolhead.py"
+IDLE_TOOLHEAD = "8bee4ef773220b27f7451243da1e4b33f920989220405961e5267a04a5a2ebbe"
+
 OPTIONS = {
     "enabled": "true", "x_extension": "19", "x_tolerance": "1",
     "y_extension": "5", "y_tolerance": "1", "homing_current": "0.7",
@@ -407,6 +412,8 @@ def verify_frontend(pid, settings, *, restart=False, updating=False):
     data = json.loads(http("/printer/objects/query?verified_homing"))["result"]["status"]["verified_homing"]
     require(data["enabled"] and data["state"] == "configured", "Native status unavailable")
     saved = {}
+    if updating:
+        saved["g28"] = {key: data.get(key) for key in ("g28_mode", "g28_axes")}
     for axis in "xy":
         status = data["axes"][axis]
         require(status["staged_reference"] is None, "Unsaved reference pending")
@@ -630,6 +637,24 @@ def g28_update_files(original):
     return files
 
 
+def prepare_combined_patch(scratch, job, record, final):
+    combined = job / "new-rollback-patch"
+    patch_lines = []
+    for path, expected in record["states"][1].items():
+        require(digest(scratch / path) == expected, f"Native baseline reversal differs: {path}")
+        patch_lines.extend(difflib.diff_bytes(
+            difflib.unified_diff, (scratch / path).read_bytes().splitlines(keepends=True),
+            final[path].splitlines(keepends=True), ("a/" + path).encode(), ("b/" + path).encode()))
+    atomic(combined, b"".join(patch_lines), 0o600)
+    apply_patch(scratch, combined, owner=False)
+    require(all(digest(scratch / path) == expected for path, expected in record["states"][2].items()),
+            "Combined native rollback patch does not reproduce the reviewed source")
+    apply_patch(scratch, combined, owner=False, reverse=True)
+    require(all(digest(scratch / path) == expected for path, expected in record["states"][1].items()),
+            "Combined native reverse patch does not restore the reviewed source")
+    record["patches"][PATCHES[1]] = digest(combined)
+
+
 def prepare_g28_update(job, original, record):
     source = checks.NEW_SRC
     require(record["patches"][PATCHES[1]] == ACTIVE_NATIVE
@@ -656,22 +681,8 @@ def prepare_g28_update(job, original, record):
         for name in reversed(G28_PATCHES):
             apply_patch(scratch, job / name, owner=False, reverse=True)
         apply_patch(scratch, original / PATCHES[1], owner=False, reverse=True)
-        combined = job / "new-rollback-patch"
-        patch_lines = []
-        for path, expected in record["states"][1].items():
-            require(digest(scratch / path) == expected, f"G28 baseline reversal differs: {path}")
-            patch_lines.extend(difflib.diff_bytes(
-                difflib.unified_diff, (scratch / path).read_bytes().splitlines(keepends=True),
-                final[path].splitlines(keepends=True), ("a/" + path).encode(), ("b/" + path).encode()))
-        atomic(combined, b"".join(patch_lines), 0o600)
-        apply_patch(scratch, combined, owner=False)
         record["states"][2].update(G28_HASHES)
-        require(all(digest(scratch / path) == expected for path, expected in record["states"][2].items()),
-                "Combined G28 rollback patch does not reproduce the reviewed source")
-        apply_patch(scratch, combined, owner=False, reverse=True)
-        require(all(digest(scratch / path) == expected for path, expected in record["states"][1].items()),
-                "Combined G28 reverse patch does not restore the reviewed source")
-        record["patches"][PATCHES[1]] = digest(combined)
+        prepare_combined_patch(scratch, job, record, final)
     for name, path in G28_MODULES.items():
         compile((job / name).read_bytes(), path, "exec")
         record["modules"][path] = digest(job / name)
@@ -682,8 +693,44 @@ def prepare_g28_update(job, original, record):
     check_installed(original)
 
 
+def idle_update_files(original):
+    return {"new-toolhead.py": checks.NEW_SRC / TOOLHEAD,
+            "new-rollback-patch": original / PATCHES[1],
+            "new-receipt": original / "source-hashes.json"}
+
+
+def prepare_idle_update(job, original, record):
+    require(all(record["states"][2].get(path) == expected
+                for path, expected in G28_HASHES.items())
+            and record["modules"] == {path: digest(job / name) for name, path in G28_MODULES.items()},
+            "Expected the accepted generic G28 installation at 4e102f3")
+    with tempfile.TemporaryDirectory() as directory:
+        scratch = Path(directory)
+        for path in record["states"][2]:
+            target = scratch / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(checks.NEW_SRC / path, target)
+        fix = job / IDLE_PATCH
+        apply_patch(scratch, fix, owner=False)
+        require(digest(scratch / TOOLHEAD) == IDLE_TOOLHEAD, "Idle patch result differs")
+        final = {path: (scratch / path).read_bytes() for path in record["states"][2]}
+        atomic(job / "new-toolhead.py", final[TOOLHEAD], 0o600)
+        apply_patch(scratch, fix, owner=False, reverse=True)
+        require(digest(scratch / TOOLHEAD) == G28_HASHES[TOOLHEAD], "Idle patch reversal differs")
+        apply_patch(scratch, original / PATCHES[1], owner=False, reverse=True)
+        record["states"][2][TOOLHEAD] = IDLE_TOOLHEAD
+        prepare_combined_patch(scratch, job, record, final)
+    atomic(job / "new-receipt", json.dumps(record).encode(), 0o600)
+    for name, path in idle_update_files(original).items():
+        atomic(job / ("old-" + name), path.read_bytes(), 0o600)
+    check_installed(original)
+
+
 def prepare_update(job, original):
     record = check_installed(original)
+    if (job / IDLE_PATCH).exists():
+        prepare_idle_update(job, original, record)
+        return
     if (job / REACHABILITY).exists():
         prepare_g28_update(job, original, record)
         return
@@ -721,7 +768,12 @@ def stop_native(original):
 
 
 def replace_update(job, original, reverse=False):
-    files = g28_update_files(original) if (job / REACHABILITY).exists() else update_files(original)
+    if (job / IDLE_PATCH).exists():
+        files = idle_update_files(original)
+    elif (job / REACHABILITY).exists():
+        files = g28_update_files(original)
+    else:
+        files = update_files(original)
     for new, path in files.items():
         old = job / ("old-" + new)
         replacement = job / new
@@ -763,8 +815,13 @@ def update_native(job, recover=False):
         saved = verify_frontend(pid, settings, updating=True)
         config_hash = digest(CONFIG)
         prepare_update(job, original)
-        require(idle_state(development=True) == (before, settings, identity), "Native state changed")
+        require(idle_state(development=True) == (before, settings, identity)
+                and digest(CONFIG) == config_hash, "Native state or printer.cfg changed")
+        atomic(job / "pre-update-state.json",
+               json.dumps([before, settings, identity, saved, config_hash]).encode(), 0o600)
         atomic(marker, attempt.encode(), 0o600)
+    before, before_settings, identity, saved, config_hash = json.loads(
+        (job / "pre-update-state.json").read_text())
     stop_native(original)
     replace_update(job, original, reverse=recover)
     if recover:
@@ -773,14 +830,13 @@ def update_native(job, recover=False):
     atomic(gate, b"ready\n", 0o600)
     pid = start(checks.NEW_SRC, checks.NEW_PY, native_update=True)
     config, settings, actual = idle_state(fresh=True, development=True)
-    if not recover:
-        require(config == before and actual == identity, "Native configuration or MCU identity changed")
+    require(config == before and settings == before_settings and actual == identity,
+            "Native configuration, parsed settings or MCU identity changed")
     if recover:
         print("PASS: restored native service is stationary and ready", flush=True)
     observed = verify_frontend(pid, settings, updating=True)
-    if not recover:
-        require(observed == saved and digest(CONFIG) == config_hash, "Saved calibration or config changed")
-        print("PASS: saved references, repeatability, limits and printer.cfg unchanged", flush=True)
+    require(observed == saved and digest(CONFIG) == config_hash, "Saved calibration or config changed")
+    print("PASS: saved references, repeatability, limits, G28 policy and printer.cfg unchanged", flush=True)
     check_installed(original)
     print("PASS: prior native installation restored" if recover else
           "PASS: native reliability update applied, rollback hashes verified, stationary and ready", flush=True)
@@ -798,15 +854,16 @@ def submit(mode, attempt, payload):
     job.mkdir(mode=0o750)
     os.chown(job, 0, account.pw_gid)
     job.chmod(0o750)
-    manifest = G28_MANIFEST if mode == "update" else MANIFEST
+    manifests = (IDLE_MANIFEST, G28_MANIFEST) if mode == "update" else (MANIFEST,)
+    allowed_files = set().union(*manifests)
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r|*") as archive:
         seen = set()
         for member in archive:
-            require(member.name in manifest and member.name not in seen and member.isfile()
+            require(member.name in allowed_files and member.name not in seen and member.isfile()
                     and 0 < member.size <= 1024 * 1024, "Invalid installer bundle")
             seen.add(member.name)
             atomic(job / member.name, archive.extractfile(member).read(), 0o640, (0, account.pw_gid))
-        require(seen == set(manifest), "Installer bundle is incomplete")
+        require(any(seen == set(manifest) for manifest in manifests), "Installer bundle is incomplete")
     print("Submission: reviewed bundle stored", flush=True)
     worker = job / "artsy_native_install.py"
     command = f"/usr/bin/python3 -I -B {worker}"

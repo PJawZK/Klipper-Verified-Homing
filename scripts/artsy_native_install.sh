@@ -49,18 +49,12 @@ d23e00c09e3bb83505cddb80f786358b7e170942a3c3204de8433ff400583c3f  verified_homin
 HASHES
     extension=()
     if [[ $mode == update ]]; then
-        extension=(native-g28-legacy.patch native-motion-speeds-legacy.patch
-                   artsy-verified-g28-legacy.patch verified_homing_reachability.py)
-        for name in "${extension[@]}"; do
-            directory=patches
-            if [[ $name == *.py ]]; then directory=extras; fi
-            curl -fsSLo "$name" "$reviewed/$directory/$name"
-        done
+        extension=(native-rejected-idle-legacy.patch verified_homing_reachability.py)
+        curl -fsSLo "${extension[0]}" "$reviewed/patches/${extension[0]}"
+        curl -fsSLo "${extension[1]}" "$reviewed/extras/${extension[1]}"
         sha256sum -c <<'HASHES'
-c8dadd563719c06d0604cb17b1bce2df846962ac581beb30583bae262fafbc63  native-g28-legacy.patch
-98d093ac165988fa0adf6ab61bef85a3f911786740a426bf0e95e015affba887  native-motion-speeds-legacy.patch
-f9c6fdac9d7ce34c71a32f39d605d103660a077acd6ed5976ea97e1eb3f8dd16  artsy-verified-g28-legacy.patch
 3d75e422209b735c26f3b35a0e139f2c43f99c87aef6f64b8faef51a7ddcddab  verified_homing_reachability.py
+711e8e198700ecf124ad4f0d060b1bb6f07b3c4008b88383767c07d5c95d214b  native-rejected-idle-legacy.patch
 HASHES
     fi
     tar -czf payload.tar.gz artsy_native_install.py artsy_stationary_trial.py \
