@@ -47,6 +47,7 @@ elif $phase4a; then
 else
     read -r -p 'Type OBSERVE for read-only checks, START STATIONARY TRIAL to authorize, or COLLECT for a prior result: ' action
 fi
+attempt=
 case "$action" in
   OBSERVE)
     printf 'Phase 3C read-only Artsy observation\nUTC: %s\n' "$(date -u +%FT%TZ)" >"$report"
@@ -77,19 +78,33 @@ case "$action" in
     chmod 600 "$report"
     attempt=$(od -An -N16 -tx1 /dev/urandom | tr -d " \n")
     [[ $attempt =~ ^[0-9a-f]{32}$ ]]
+    printf 'Attempt: %s\n' "$attempt" >>"$report"
     mode=submit
     if $phase4a; then
       mode=submit-phase4a
       if $development; then mode=submit-session; fi
-      python3 -I - "$worker" "$2" "$3" "$4" >"$work/worker.py" <<'PYTHON'
+      python3 -I - "$worker" "$2" "$3" "$4" "${KVH_ARTSY_ACCEPT_Y:-0}" >"$work/worker.py" <<'PYTHON'
 import base64
+import json
+import os
 from pathlib import Path
 import sys
-worker, *files = map(Path, sys.argv[1:])
+worker, *files = map(Path, sys.argv[1:-1])
+acceptance = sys.argv[-1]
+assert acceptance in {"0", "1"}
 payload = {name: base64.b64encode(path.read_bytes()).decode("ascii")
            for name, path in zip(("observer.py", "verified_homing.py", "legacy.patch"), files)}
 source = worker.read_text()
 assert source.count("PHASE4A_PAYLOAD = None") == 1
+if acceptance == "1":
+    assert source.count("LIVE_Y_ACCEPTANCE = False") == 1
+    source = source.replace("LIVE_Y_ACCEPTANCE = False", "LIVE_Y_ACCEPTANCE = True", 1)
+proposal_path = os.environ.get("KVH_ARTSY_X_PROPOSAL")
+if proposal_path:
+    assert acceptance == "1"
+    proposal = json.loads(Path(proposal_path).read_text())
+    assert source.count("LIVE_X_PROPOSAL = None") == 1
+    source = source.replace("LIVE_X_PROPOSAL = None", "LIVE_X_PROPOSAL = " + repr(proposal), 1)
 print(source.replace("PHASE4A_PAYLOAD = None", "PHASE4A_PAYLOAD = " + repr(payload), 1))
 PYTHON
       worker="$work/worker.py"
@@ -107,8 +122,7 @@ PYTHON
         printf '%s\n' 'Supervisor submitted. Stay beside Artsy and observe it until rollback completes.'
       fi
     else
-      printf '%s\n' 'SSH submission unconfirmed. Checking for the server-side result without resubmitting.'
-      printf '%s\n' 'SSH submission unconfirmed.' >>"$report"
+      printf '%s\n' 'SSH submission unconfirmed. Checking for the server-side result without resubmitting.' | tee -a "$report"
     fi
     ;;
   COLLECT)
@@ -116,6 +130,8 @@ PYTHON
       printf '%s (retrieved result)\n' "$label" >"$report"
     fi
     chmod 600 "$report"
+    attempt=$(sed -n 's/^Attempt: //p' "$report" | head -n 1)
+    [[ -z $attempt || $attempt =~ ^[0-9a-f]{32}$ ]] || exit 2
     ;;
   *) exit 1 ;;
 esac
@@ -128,18 +144,24 @@ elif $phase4a; then
 else
     collect+='test ! -f "$r/phase4a" || exit 3; '
 fi
-if [[ $action == 'START STATIONARY TRIAL' || $action == 'START Y ENDPOINT' || $action == 'DEVELOPMENT SESSION' ]]; then
+if [[ -n $attempt ]]; then
     collect+="test \"\$(cat \"\$r/attempt\" 2>/dev/null)\" = '$attempt' || exit 3; "
 fi
 collect+='test -r "$r/result" || exit 3; cat "$r/report"; printf "\nSupervisor result: "; cat "$r/result"'
 for ((poll=0; poll<38; poll++)); do
     options=(-o BatchMode=yes)
-    if [[ $action == COLLECT && $poll -eq 0 ]]; then
-        options=()
+    # When the control socket was lost, allow password authentication on the
+    # first read-only collection connection. Never send the submission again.
+    if (( poll == 0 )) && { $development || [[ $action == COLLECT ]]; }; then
+        options=(-o BatchMode=no)
     fi
     if ssh "${ssh_args[@]}" "${options[@]}" -T -- "$target" "$collect" >"$work/result" 2>/dev/null; then
         # The supervisor result replaces any earlier pending copy.
-        { printf '%s private report\nRetrieved UTC: %s\n' "$label" "$(date -u +%FT%TZ)"; cat "$work/result"; } >"$report"
+        {
+            printf '%s private report\nRetrieved UTC: %s\n' "$label" "$(date -u +%FT%TZ)"
+            if [[ -n $attempt ]]; then printf 'Attempt: %s\n' "$attempt"; fi
+            cat "$work/result"
+        } >"$report"
         if ! $development && [[ $(tail -n 1 -- "$work/result") == 'Supervisor result: pass' ]]; then
             if $phase4a; then
                 read -r -p 'Did you observe the intended Y+ contact and stop, with no unexpected motion, heating or actuation? Type OBSERVED, or enter anything else: ' observed

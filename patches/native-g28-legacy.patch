@@ -1,0 +1,56 @@
+--- a/klippy/extras/homing.py
++++ b/klippy/extras/homing.py
+@@ -296,6 +296,25 @@
+     def set_homed_position(self, pos):
+         self.toolhead.set_position(self._fill_coord(pos))
+     def home_rails(self, rails, forcepos, movepos):
++        # Only the native G28 leaf supplies a command. Probe and other
++        # internal rail operations keep their usual path.
++        gcmd = getattr(self, "verified_g28_command", None)
++        if gcmd is not None:
++            extra = self.printer.lookup_object("verified_homing", None)
++            if extra is not None:
++                axes = [axis for axis in range(3) if forcepos[axis] is not None]
++                if extra.handles_g28(rails, axes):
++                    self.verified_g28_failed = True
++                    extra.home_g28_axis(gcmd, axes[0])
++                    # Reset the G-code origin only for the published axis.
++                    selected = self.get_axes()
++                    self.set_axes(axes)
++                    try:
++                        self.printer.lookup_object("gcode_move")._handle_home_rails_end(self, rails)
++                    finally:
++                        self.set_axes(selected)
++                    self.verified_g28_failed = False
++                    return
+         # Notify of upcoming homing operation
+         self.printer.send_event("homing:home_rails_begin", self, rails)
+         # Alter kinematics class to think printer is at forcepos
+@@ -350,6 +369,7 @@
+ class PrinterHoming:
+     def __init__(self, config):
+         self.printer = config.get_printer()
++        self.supports_verified_g28 = True
+         # Register g-code commands
+         gcode = self.printer.lookup_object('gcode')
+         gcode.register_command('G28', self.cmd_G28)
+@@ -386,12 +406,19 @@
+                 axes.append(pos)
+         if not axes:
+             axes = [0, 1, 2]
++        extra = self.printer.lookup_object("verified_homing", None)
++        if extra is not None:
++            axes = extra.order_g28_axes(axes)
+         homing_state = Homing(self.printer)
+         homing_state.set_axes(axes)
++        homing_state.verified_g28_command = gcmd
++        homing_state.verified_g28_failed = False
+         kin = self.printer.lookup_object('toolhead').get_kinematics()
+         try:
+             kin.home(homing_state)
+         except self.printer.command_error:
++            if homing_state.verified_g28_failed:
++                raise
+             if self.printer.is_shutdown():
+                 raise self.printer.command_error(
+                     "Homing failed due to printer shutdown")

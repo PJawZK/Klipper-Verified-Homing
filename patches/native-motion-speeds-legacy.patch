@@ -1,0 +1,28 @@
+--- a/klippy/toolhead.py
++++ b/klippy/toolhead.py
+@@ -237,6 +237,10 @@
+     def check_move(self, pos, speed):
+         self.check_position(pos)
+         self.check_position(self.toolhead.commanded_pos)
+-        if not 0. < speed <= self.speed:
++        limit = self.speed
++        if getattr(self, "native_pair", False) and self.seek_count:
++            info = self.rail.get_homing_info()
++            limit = info.second_homing_speed if self.released else info.retract_speed
++        if not 0. < speed <= min(limit, self.toolhead.max_velocity):
+             raise self.toolhead.printer.command_error(
+                 "Speed outside private homing reference")
+@@ -245,4 +249,5 @@
+ class ToolHead:
++    supports_verified_phase_speeds = True
+     def __init__(self, config):
+         self.printer = config.get_printer()
+         self.reactor = self.printer.get_reactor()
+@@ -596,6 +601,7 @@
+         self._verified_y_traverse = None
+         ref = HomingReference(self, axis, (lo, hi))
+         ref.verification_pair = verification_pair
++        ref.native_pair = native_pair
+         ref.observation_direction = verification_direction
+         ref.observation_only = live_observation
+         if live_observation:

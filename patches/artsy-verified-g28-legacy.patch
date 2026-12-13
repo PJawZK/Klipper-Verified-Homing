@@ -1,0 +1,24 @@
+--- a/klippy/extras/homing_override.py
++++ b/klippy/extras/homing_override.py
+@@ -46,14 +46,19 @@
++        policy = self.printer.lookup_object("verified_homing_reachability", None)
++        before_override = getattr(policy, "before_override", None)
++        verified = bool(before_override and before_override(gcmd))
+         # Calculate forced position (if configured)
+         toolhead = self.printer.lookup_object('toolhead')
+         pos = toolhead.get_position()
+         homing_axes = []
+         for axis, loc in enumerate(self.start_pos):
+-            if loc is not None:
++            if loc is not None and not verified:
+                 pos[axis] = loc
+                 homing_axes.append(axis)
+-        toolhead.set_position(pos, homing_axes=homing_axes)
++        if not verified:
++            toolhead.set_position(pos, homing_axes=homing_axes)
+         # Perform homing
+         context = self.template.create_template_context()
++        context['verified_xy'] = verified
+         context['params'] = gcmd.get_command_parameters()
+         context['rawparams'] = gcmd.get_raw_command_parameters()
+         try:

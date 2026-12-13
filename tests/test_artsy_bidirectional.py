@@ -36,11 +36,13 @@ class PairTest(unittest.TestCase):
         common = dict(leg_confirmed=True, outcome="trigger", mcu_stop=[("mcu", 1, None)],
                       counter_provenance_before=self.epoch,
                       counter_provenance_after=self.epoch)
-        self.first = dict(common, start=counters(0), trigger=counters(8000),
+        self.first = dict(common, direction=1, start=counters(0), trigger=counters(8000),
                           halt=counters(8001), commanded_overrun_xy=[0., .0125])
         self.release = dict(start=counters(8001), end=counters(7601), commanded_xy=[0., -5.])
-        self.second = dict(common, start=counters(7601), trigger=counters(-11080),
+        self.second = dict(common, direction=-1, start=counters(7601), trigger=counters(-11080),
                            halt=counters(-11080), commanded_overrun_xy=[0., 0.])
+        self.final_release = dict(start=counters(-11080), end=counters(-10680),
+                                  commanded_xy=[0., 5.])
         self.report = {}
         self.token = object()
         self.calls = []
@@ -63,16 +65,28 @@ class PairTest(unittest.TestCase):
                 report["pair_start_verified"] = True
             report.update(self.first if report["direction"] > 0 else self.second)
         self.seek = stack.enter_context(patch.object(observer, "observe", side_effect=seek))
-        self.backoff = stack.enter_context(patch.object(observer, "_release_pair", return_value=self.release))
+        self.backoff = stack.enter_context(patch.object(observer, "_release_pair", side_effect=[self.release, self.final_release]))
 
     def run_pair(self):
         observer.observe_pair(self.printer, self.token, self.report, 119.25, 238.5)
+
+    def test_failed_final_release_cannot_report_successful_pair_or_rollback(self):
+        self.fixture()
+        self.backoff.side_effect = [self.release, ValueError("final stop unconfirmed")]
+        with self.assertRaisesRegex(ValueError, "final stop unconfirmed"):
+            self.run_pair()
+        self.assertEqual(self.report["stage"], "final_release")
+        self.assertFalse(self.report["safe_to_rollback"])
+        self.assertNotIn("outcome", self.report)
+        self.toolhead.finish_homing_reference.assert_called_once_with(self.ref)
 
     def test_pair_retains_reference_and_measures_trigger_to_trigger_not_total_travel(self):
         self.fixture()
         self.run_pair()
         self.assertEqual(self.calls, [1, -1])
-        self.backoff.assert_called_once()
+        self.assertEqual(self.backoff.call_count, 2)
+        self.assertEqual([call.args[2]["direction"] for call in self.backoff.call_args_list], [1, -1])
+        self.assertEqual(self.report["final_release"], self.final_release)
         self.toolhead.begin_homing_reference.assert_called_once_with(
             1, (-243.5, 119.25), observation=self.token,
             observation_direction=1, observation_pair=True)

@@ -4,7 +4,7 @@ import logging
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(1, str(Path(__file__).resolve().parents[2]))
 from offline.verified_homing import Capture, Release, VerificationError, verify_axis
@@ -135,7 +135,12 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
     with patch.dict(printer.get_start_args(), {"apiserver": "unused-fixture-socket"}):
         expect_error(printer, "Unsupported private homing reference",
                      lambda: toolhead.begin_homing_reference(axis, (-50, 250)))
-    gcode.run_script_from_command("G28 X\nG28 Y")
+    if scenario.startswith("artsy-accept-live-xyz"):
+        override = printer.lookup_object("homing_override")
+        with patch.object(override, "in_script", True):
+            gcode.run_script_from_command("G28 X\nG28 Y")
+    else:
+        gcode.run_script_from_command("G28 X\nG28 Y")
     assert toolhead.get_status(now())["homed_axes"] == "xy"
     fixture = NativeFixture(toolhead, axis, scenario, readiness)
     gcode.run_script_from_command("SET_TMC_CURRENT STEPPER=stepper_x CURRENT=0.7")
@@ -163,8 +168,17 @@ def check_private_reference(printer, axis_name, scenario, readiness=False):
     if scenario in ("artsy-observer-wrapper", "artsy-observer-no-trigger", "artsy-development-session"):
         check_artsy_observer_wrapper(printer, toolhead, gcode, scenario)
         return
-    if scenario == "artsy-bidirectional-session":
-        check_artsy_bidirectional_wrapper(printer, toolhead, gcode)
+    if scenario in ("artsy-bidirectional-session", "artsy-adaptive-session",
+                    "artsy-accept-auto", "artsy-accept-double", "artsy-reject-double",
+                    "artsy-accept-callback-failure", "artsy-accept-live-admission",
+                    "artsy-accept-live-traverse", "artsy-accept-command-xy",
+                    "artsy-accept-live-normal-command", "artsy-accept-live-first-x",
+                    "artsy-accept-live-first-x-miss", "artsy-accept-live-x-pair",
+                    "artsy-accept-live-x-pair-miss", "artsy-accept-live-x-pair-first-miss", "artsy-accept-live-x-pair-adaptive", "artsy-verify-xy-clear",
+                    "artsy-verify-xy-corridor", "artsy-verify-xy-short-span",
+                    "artsy-verify-xy-print-handoff", "artsy-accept-live-xy",
+                    "artsy-accept-live-xyz", "artsy-accept-live-xyz-miss"):
+        check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario)
         return
     if scenario == "active-sd":
         def check_sd(command):
@@ -511,7 +525,7 @@ def check_artsy_observer_wrapper(printer, toolhead, gcode, scenario):
     finish(printer, gcode)
 
 
-def check_artsy_bidirectional_wrapper(printer, toolhead, gcode):
+def check_artsy_bidirectional_wrapper(printer, toolhead, gcode, scenario):
     """Run actual reverse and paired observer moves on native file output.
 
     Only live admission and UART replies are simulated. The native private
@@ -552,6 +566,7 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode):
         assert toolhead.get_position() == origin
         assert "y" not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
 
+    actual_mutex = gcode.get_mutex()
     with ExitStack() as stack:
         stack.enter_context(patch.object(observer, "_is_live_host", return_value=True))
         stack.enter_context(patch.object(toolhead, "begin_homing_reference", side_effect=begin))
@@ -568,6 +583,463 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode):
                 driver.mcu_tmc, "write_homing_register",
                 side_effect=lambda name, value, deadline, mask=0:
                 "readback_verified" if mask else "write_acknowledged"))
+        if scenario.startswith("artsy-verify-xy-"):
+            stack.enter_context(patch.object(toolhead, "begin_homing_reference", native_begin))
+            stack.enter_context(patch.object(toolhead, "finish_homing_reference", native_finish))
+            stack.enter_context(patch.object(gcode, "get_mutex", return_value=actual_mutex))
+            stack.enter_context(patch.object(gcode, "is_fileinput", False))
+            assert actual_mutex.test()
+            printer._artsy_y_observation = None
+            y_policy = observer.adaptive_policy(printer, 12.5, 1., learned=240.)
+            short = scenario.endswith("short-span")
+            handoff = scenario.endswith("print-handoff")
+            x_policy = observer.adaptive_policy(
+                printer, 18. if handoff else 13., 1.,
+                learned=273.425 if short or handoff else 280., axis=0)
+            observer.install_fixture_y_verification(printer, y_policy, x_policy=x_policy)
+            corridor = scenario.endswith("corridor")
+            native_drip = toolhead.drip_move
+            seeks = []
+
+            def trigger(target, *args, **kwargs):
+                ref = kwargs["homing_ref"]
+                axis = ref.axis
+                assert "xy"[axis] not in toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
+                pos = toolhead.get_position(homing_ref=ref)
+                direction = 1 if target[axis] > pos[axis] else -1
+                seeks.append((axis, direction))
+                if axis == 0 and not corridor:
+                    assert pos[1] == observer.ARTSY_Y_PARK
+                if axis == 1 and corridor:
+                    assert pos[0] > -14.
+                target = list(target)
+                shortfall = 11. if axis == 1 and direction < 0 else 10.
+                if handoff and axis == 0 and direction > 0:
+                    shortfall = 16.575
+                target[axis] -= direction * shortfall
+                return native_drip(target, *args, **kwargs)
+
+            with patch.object(toolhead, "drip_move", side_effect=trigger):
+                expect_error(printer, "Establish a clear-X", lambda: gcode.run_script_from_command(
+                    "KVH_VERIFY_XY START=unknown"))
+                if short:
+                    expect_error(printer, "exceeds the verified contacts", lambda: gcode.run_script_from_command(
+                        "KVH_VERIFY_XY START=clear"))
+                else:
+                    start = "corridor" if corridor else "clear"
+                    gcode.run_script_from_command(f"KVH_VERIFY_XY START={start}")
+            expected = ([(0, 1), (0, -1), (1, 1), (1, -1)] if corridor
+                        else [(1, 1), (1, -1), (0, -1), (0, 1)])
+            assert seeks == ([] if short else expected)
+            if not short:
+                assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "xy"
+                gcode.run_script_from_command("G1 X100 Y100 F600")
+                toolhead.wait_moves()
+                assert toolhead.get_position()[:2] == [100., 100.]
+                if handoff:
+                    expect_error(printer, "Must home axis first",
+                                 lambda: gcode.run_script_from_command("G1 Z10 F240"))
+                    gcode.run_script_from_command("G28 Z")
+                    assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "xyz"
+                    gcode.run_script_from_command("G1 Z10 F240")
+                    output = []
+                    gcode.register_output_handler(output.append)
+                    gcode.run_script_from_command("PROBE")
+                    assert any("probe at" in line.lower() or "probe: at" in line.lower()
+                               for line in output), output
+                    assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "xyz"
+            gcode.run_script_from_command("M112")
+            finish(printer, gcode)
+            return
+        if scenario.startswith(("artsy-accept-", "artsy-reject-")):
+            # Exercise the real isolated admission path, without spoofing a live host.
+            stack.enter_context(patch.object(toolhead, "begin_homing_reference", native_begin))
+            stack.enter_context(patch.object(toolhead, "finish_homing_reference", native_finish))
+            stack.enter_context(patch.object(observer, "_is_live_host", return_value=False))
+            printer._artsy_y_observation = None
+            z_handoff = scenario.startswith("artsy-accept-live-xyz")
+            direct_x_accept = scenario == "artsy-accept-live-xy" or z_handoff
+            x_pair = direct_x_accept or scenario.startswith("artsy-accept-live-x-pair")
+            adaptive_x = scenario.endswith("-adaptive")
+            first_x = x_pair or scenario.startswith("artsy-accept-live-first-x")
+            normal_trial = scenario == "artsy-accept-live-normal-command" or first_x
+            traverse = scenario == "artsy-accept-live-traverse" or normal_trial
+            xmode = scenario == "artsy-accept-command-xy"
+            if not (traverse or xmode):
+                toolhead.set_position(origin, homing_axes=(0,))
+            policy = observer.adaptive_policy(printer, 12.5, 1., learned=240.)
+            commit_failure = scenario == "artsy-accept-callback-failure"
+            double = scenario in ("artsy-accept-double", "artsy-reject-double", "artsy-accept-live-admission",
+                                  "artsy-accept-command-xy", "artsy-accept-live-normal-command")
+            live = normal_trial or scenario in ("artsy-accept-live-admission", "artsy-accept-live-traverse")
+            if live:
+                webhooks = printer.lookup_object("webhooks")
+                with patch.object(webhooks, "register_endpoint") as register:
+                    observer.install(printer, development=True, acceptance_key="reviewed-key",
+                                     x_acceptance=direct_x_accept)
+                endpoints = {call.args[0]: call.args[1] for call in register.call_args_list}
+                endpoint = endpoints[observer.ENDPOINT_VERIFY_Y]
+                if z_handoff:
+                    z_endpoint = endpoints[observer.ENDPOINT_Z_HANDOFF]
+                    z_request = Mock()
+                    z_request.get_str.return_value = "reviewed-key"
+                    expect_error(printer, "requires a fresh verified XY", lambda: z_endpoint(z_request))
+                    cold_endpoint = endpoints[observer.ENDPOINT_COLD_START]
+                    cold_request = Mock()
+                    cold_request.get_str.return_value = "reviewed-key"
+                    expect_error(printer, "requires a fresh verified XYZ", lambda: cold_endpoint(cold_request))
+                if first_x:
+                    x_endpoint = endpoints[observer.ENDPOINT_X_ACCEPT if direct_x_accept else observer.ENDPOINT_X_FIRST]
+                    x_request = Mock()
+                    x_params = {"key": "reviewed-key", "budget": 120.}
+                    if x_pair:
+                        x_params["opposite_budget"] = 270.
+                    if adaptive_x:
+                        x_params.update(budget=290., opposite_budget=290., extension=6.5, commissioning=True)
+                    x_request.get.side_effect = lambda name, default, **kwargs: x_params.get(name, default)
+                    x_request.get_str.side_effect = x_params.__getitem__
+                    x_request.get_dict.side_effect = x_params.__getitem__
+                    x_request.get_float.side_effect = x_params.__getitem__
+                    expect_error(printer, "requires a verified Y corridor park", lambda: x_endpoint(x_request))
+                stack.enter_context(patch.object(observer, "_is_live_host", return_value=True))
+
+                def live_begin(*args, **kwargs):
+                    # Only admission sees a live MCU. Steps use native file output.
+                    with patch.object(toolhead.mcu, "is_fileoutput", return_value=False):
+                        return native_begin(*args, **kwargs)
+
+                stack.enter_context(patch.object(toolhead, "begin_homing_reference", side_effect=live_begin))
+                request = Mock()
+                params = dict(key="wrong", profile=observer.adaptive_profile(printer, policy),
+                              extension=12.5, tolerance=1., learned=240., count=2 if double else 1)
+                if traverse:
+                    params["target_y"] = 118.5 if normal_trial else 233.5
+                if normal_trial:
+                    params["normal_gcode"] = True
+                for accessor in ("get_str", "get_dict", "get_float", "get_int"):
+                    getattr(request, accessor).side_effect = params.get
+                request.get.side_effect = lambda name, default, **kwargs: params.get(name, default)
+                expect_error(printer, "unavailable", lambda: endpoint(request))
+                params["key"] = "reviewed-key"
+                if normal_trial:
+                    assert actual_mutex.test()
+                    stack.enter_context(patch.object(gcode, "is_fileinput", False))
+                    expect_error(printer, "blocks ordinary commands",
+                                 lambda: gcode.run_script_from_command("KVH_VERIFY_Y"))
+                if traverse and not normal_trial:
+                    params["target_y"] = policy.high
+                    expect_error(printer, "inside the Y working range", lambda: endpoint(request))
+                    params["target_y"] = 233.5
+                # File output does not advance the real MCU idle timer.
+                idle = printer.lookup_object("idle_timeout")
+                stack.enter_context(patch.object(idle, "get_status",
+                                                 side_effect=[{"state": "Printing"}, {"state": "Ready"}]))
+            else:
+                observer.install_fixture_y_verification(printer, policy, double_check=double,
+                                                        experimental_x=xmode)
+                if xmode:
+                    assert actual_mutex.test()
+                    stack.enter_context(patch.object(gcode, "is_fileinput", False))
+                    stack.enter_context(patch.object(gcode, "get_mutex", return_value=actual_mutex))
+                    expect_error(printer, "requires verified Y",
+                                 lambda: gcode.run_script_from_command("KVH_OBSERVE_X EXTENSION=10"))
+            native_drip = toolhead.drip_move
+            calls = []
+            published = []
+
+            def trigger(target, *args, **kwargs):
+                now = printer.get_reactor().monotonic()
+                assert "y" not in toolhead.get_status(now)["homed_axes"]
+                assert toolhead.get_position() == origin
+                target = list(target)
+                shortfall = (10., 11., 10., 13. if scenario == "artsy-reject-double" else 11.)[len(calls)]
+                target[1] += -shortfall if len(calls) % 2 == 0 else shortfall
+                calls.append(target[1])
+                return native_drip(target, *args, **kwargs)
+
+            def check_private(*args):
+                now = printer.get_reactor().monotonic()
+                ref = toolhead._homing_reference
+                if z_handoff and ref is None:
+                    return
+                if (xmode or first_x) and ref.axis == 0:
+                    assert toolhead.get_position()[1] == 118.5
+                    assert toolhead.get_status(now)["homed_axes"] == "y"
+                else:
+                    assert toolhead.get_position() == origin
+                    assert "y" not in toolhead.get_status(now)["homed_axes"]
+
+            def publication():
+                published.append(toolhead.get_position()[1])
+                if commit_failure:
+                    raise printer.command_error("Fixture publication failure")
+
+
+            printer.register_event_handler("homing:homing_move_begin", check_private)
+            printer.register_event_handler("homing:homing_move_end", check_private)
+            printer.register_event_handler("toolhead:set_position", publication)
+            with patch.object(toolhead, "drip_move", side_effect=trigger):
+                if scenario == "artsy-reject-double":
+                    expect_error(printer, "does not match", lambda: gcode.run_script_from_command("KVH_VERIFY_Y"))
+                elif live:
+                    endpoint(request)
+                    assert request.send.call_args.args[0]["reference_accepted"]
+                elif commit_failure:
+                    expect_error(printer, "publication failure",
+                                 lambda: gcode.run_script_from_command("KVH_VERIFY_Y"))
+                else:
+                    gcode.run_script_from_command("TEST_VERIFY_Y" if xmode else "KVH_VERIFY_Y")
+            assert len(calls) == (4 if double else 2)
+            axes = toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"]
+            if commit_failure:
+                assert printer.is_shutdown() and "y" not in axes and published == [3.5]
+                assert toolhead.get_position() == origin
+            elif scenario == "artsy-reject-double":
+                assert "x" in axes and "y" not in axes and not published
+                assert toolhead.get_position() == origin
+            else:
+                assert axes == ("y" if traverse or xmode else "xy")
+                assert published == [3.5], published
+                position = toolhead.get_position()
+                expected_y = 118.5 if normal_trial else 233.5 if traverse else 3.5
+                assert position[1] == expected_y
+                if traverse:
+                    report = request.send.call_args.args[0]["traverse"]
+                    assert report["commanded_xy"] == [0., expected_y - 3.5]
+                    if normal_trial:
+                        assert request.send.call_args.args[0]["normal_gcode"] is True
+                    assert report["speed"] == 20.
+                    expect_error(printer, "unavailable",
+                                 lambda: toolhead.move_verified_y(printer._artsy_y_verification, 234., 20.))
+                if live:
+                    expect_error(printer, "blocks ordinary commands",
+                                 lambda: gcode.run_script_from_command("G1 Y4.5 F600"))
+                    expect_error(printer, "unavailable", lambda: endpoint(request))
+                    expect_error(printer, "blocks motion", lambda: toolhead.move(position, 10.))
+                else:
+                    gcode.run_script_from_command("G1 Y4.5 F600")
+                    toolhead.wait_moves()
+                    assert toolhead.get_position()[1] == 4.5
+            if first_x:
+                if direct_x_accept:
+                    x_policy = observer.adaptive_policy(printer, 19., 1., learned=273.425, axis=0)
+                    x_params.update(extension=19., tolerance=1., learned=273.425, x_max=237.,
+                                    profile=observer.adaptive_profile(printer, x_policy, axis=0))
+                park = toolhead.get_position()
+                miss = scenario.endswith("-miss") and not z_handoff
+                first_miss = scenario.endswith("-first-miss")
+                endstop, _ = toolhead.get_kinematics().rails[0].get_endstops()[0]
+                native_wait = endstop.home_wait
+
+                x_legs = []
+
+                def x_drip(target, *args, **kwargs):
+                    assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "y"
+                    assert target[1] == park[1]
+                    x_legs.append(target[0])
+                    second = len(x_legs) == 2
+                    if not miss or (x_pair and not second and not first_miss):
+                        target = list(target)
+                        target[0] += (-16.575 if direct_x_accept else -10.) if second else 10.
+                    return native_drip(target, *args, **kwargs)
+
+                def x_wait(*args, **kwargs):
+                    when = native_wait(*args, **kwargs)
+                    return 0. if miss and (first_miss or not x_pair or len(x_legs) == 2) else when
+
+                with (patch.object(toolhead, "drip_move", side_effect=x_drip) as seek,
+                      patch.object(endstop, "home_wait", side_effect=x_wait),
+                      patch.object(printer, "send_event", wraps=printer.send_event) as event):
+                    x_endpoint(x_request)
+                assert seek.call_count == (2 if x_pair and not first_miss else 1)
+                result = x_request.send.call_args.args[0]
+                expected = "pair_observed" if x_pair else "trigger"
+                assert result["outcome"] == ("no_trigger" if miss else expected), result
+                assert result["x_untrusted"] is not direct_x_accept
+                assert result["y_retained"] and result["safe_to_rollback"], result
+                if direct_x_accept:
+                    assert result["homed_axes"] == "xy" and result["reference_accepted"]
+                    assert abs(result["accepted_x"] - 234.425) < 1.e-9
+                if z_handoff:
+                    override = printer.lookup_object("homing_override")
+                    prior = toolhead.get_position()
+                    with patch.object(override.template, "render", return_value="G91\nG28 X"):
+                        expect_error(printer, "differs from the reviewed lift",
+                                     lambda: observer.home_z_after_xy(printer, result))
+                    assert toolhead.get_position() == prior
+                    expect_error(printer, "blocks ordinary commands",
+                                 lambda: gcode.run_script_from_command("G28 Z"))
+                    z_endstop = toolhead.get_kinematics().rails[2].get_endstops()[0][0]
+                    if scenario.endswith("-miss"):
+                        with patch.object(z_endstop, "home_wait", return_value=0.):
+                            expect_error(printer, "No trigger", lambda: z_endpoint(z_request))
+                        assert printer.is_shutdown()
+                        assert not z_request.send.called
+                    else:
+                        from greenlet import greenlet
+
+                        def check_probe_scope(*args):
+                            def check_other_greenlet():
+                                expect_error(printer, "blocks ordinary commands",
+                                             lambda: toolhead.check_homing_command("G28"))
+                                expect_error(printer, "blocks motion", toolhead.check_homing_reference)
+                                toolhead.check_homing_command("M112")
+
+                            greenlet(check_other_greenlet).switch()
+
+                        printer.register_event_handler("homing:home_rails_begin", check_probe_scope)
+                        with patch.object(z_endstop, "home_wait", wraps=z_endstop.home_wait) as wait:
+                            z_endpoint(z_request)
+                        assert wait.call_count == 2
+                        xyz = z_request.send.call_args.args[0]
+                        assert xyz["safe_to_rollback"] and xyz["homed_axes"] == "xyz"
+                        assert xyz["position"][:2] == [91.24, 118.5]
+                        assert xyz["probe_xy"] == [118.5, 118.5]
+                        macro = printer.lookup_object("gcode_macro START_PRINT")
+                        mesh = printer.lookup_object("bed_mesh")
+                        with patch.object(macro.template, "render", return_value="G28\nM190 S60"):
+                            expect_error(printer, "outside the reviewed cold branch",
+                                         lambda: observer.check_cold_start(printer, xyz["position"]))
+                        assert mesh.get_mesh() is None
+                        expect_error(printer, "blocks ordinary commands",
+                                     lambda: gcode.run_script_from_command("START_PRINT"))
+                        with patch.object(toolhead, "move", side_effect=AssertionError("Cold start moved")):
+                            cold_endpoint(cold_request)
+                        assert cold_request.send.call_args.args[0] == {
+                            "cold_start_pass": True, "position": xyz["position"],
+                            "homed_axes": "xyz", "mesh": "default"}
+                        expect_error(printer, "requires a fresh verified XYZ", lambda: cold_endpoint(cold_request))
+                    assert printer._kvh_trial_z_dispatch is None
+                    expect_error(printer, "requires a fresh verified XY", lambda: z_endpoint(z_request))
+                if first_miss:
+                    assert "release" not in result and len(result["legs"]) == 1
+                elif x_pair:
+                    assert result["release"]["commanded_xy"] == [5., 0.]
+                    assert result["legs"][1]["budget"] <= (285. if adaptive_x or direct_x_accept else 270.)
+                    if adaptive_x:
+                        assert result["search_extension"] == 6.5
+                        assert result["legs"][0]["trigger_distance"] == 280.
+                    if miss:
+                        assert "final_release" not in result
+                    else:
+                        assert result["trigger_to_trigger_xy"] == [273.425 if direct_x_accept else 280. if adaptive_x else 265., 0.]
+                        assert result["final_release"]["commanded_xy"] == [-5., 0.]
+                else:
+                    assert result["commanded_halt_xy"] == [-120. if miss else -110., 0.]
+                assert any(call.args[0] == "toolhead:set_position" for call in event.call_args_list) is direct_x_accept
+                if adaptive_x:
+                    x_legs.clear()
+                    with (patch.object(toolhead, "drip_move", side_effect=x_drip),
+                          patch.object(endstop, "home_wait", side_effect=x_wait)):
+                        x_endpoint(x_request)
+                    repeat = x_request.send.call_args.args[0]
+                    assert repeat["outcome"] == "pair_observed" and repeat["y_retained"]
+                    assert repeat["legs"][0]["start"] == result["final_release"]["end"]
+                else:
+                    expect_error(printer, "requires a verified Y corridor park", lambda: x_endpoint(x_request))
+
+            if xmode:
+                expect_error(printer, "inside the Y59", lambda: gcode.run_script_from_command(
+                    "KVH_OBSERVE_X EXTENSION=10"))
+                gcode.run_script_from_command("G1 Y118.5 F600")
+                toolhead.wait_moves()
+                parked = toolhead.get_position()
+                assert parked[1] == 118.5
+                x_seeks = []
+
+                def x_trigger(target, *args, **kwargs):
+                    assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "y"
+                    assert toolhead.get_position() == parked and target[1] == parked[1]
+                    target = list(target)
+                    target[0] += 15. if not x_seeks else -8.
+                    x_seeks.append(target[0])
+                    return native_drip(target, *args, **kwargs)
+
+                with patch.object(toolhead, "drip_move", side_effect=x_trigger):
+                    gcode.run_script_from_command("KVH_OBSERVE_X EXTENSION=10")
+                assert len(x_seeks) == 2 and x_seeks[0] < parked[0] < x_seeks[1]
+                assert toolhead.get_status(printer.get_reactor().monotonic())["homed_axes"] == "y"
+                assert toolhead.get_position() == parked
+            if not printer.is_shutdown():
+                gcode.run_script_from_command("M112")
+            if live:
+                del printer._artsy_y_observation
+            finish(printer, gcode)
+            return
+        if scenario == "artsy-adaptive-session":
+            policy = observer.adaptive_policy(printer, 12.5, 1.)
+            profile = observer.adaptive_profile(printer, policy)
+            assert profile["ceiling"] == 251.
+            first_budget, second_budget = profile["first_budget"], profile["opposite_cap"]
+            assert (first_budget, second_budget) == (251., 251.)
+            native_drip = toolhead.drip_move
+
+            def make_observation(first_shortfall, second_shortfall, *, miss_second=False):
+                shortfalls = iter((first_shortfall, second_shortfall))
+
+                def inject_trigger(target, *args, **kwargs):
+                    # Fake where an endpoint reports hit. Native file-output
+                    # still generates steps, captures counters and runs cleanup.
+                    target = list(target)
+                    start = toolhead.get_position(homing_ref=kwargs["homing_ref"])[1]
+                    shortfall = next(shortfalls)
+                    target[1] += -shortfall if target[1] > start else shortfall
+                    return native_drip(target, *args, **kwargs)
+
+                report = {}
+                endstop, _ = toolhead.get_kinematics().rails[1].get_endstops()[0]
+                native_home_wait = endstop.home_wait
+                legs = iter((False, miss_second))
+
+                def inject_home_wait(*args):
+                    result = native_home_wait(*args)
+                    return 0. if next(legs) else result
+
+                with (patch.object(toolhead, "drip_move", side_effect=inject_trigger),
+                      patch.object(endstop, "home_wait", side_effect=inject_home_wait)):
+                    observer.observe_pair(printer, token, report, first_budget, second_budget,
+                                          adaptive=policy)
+                verify_closed(report)
+                return report
+
+            report = make_observation(10., 4.)
+            assert report["outcome"] == "pair_observed" and report["limit_coincident"] is False
+            assert report["inward_from_first_trigger"] == 5.
+            assert report["calculated_opposite_allowance"] == 246.
+            assert report["commanded_span"] == 247.
+            assert report["commanded_halt_span"] <= policy.ceiling
+            assert report["final_release"]["start"] == report["legs"][1]["halt"]
+            assert report["final_release"]["commanded_xy"] == [0., 5.]
+            suspect = make_observation(.05, 0.)
+            assert suspect["outcome"] == "suspect_trigger" and len(suspect["legs"]) == 1
+            near = suspect["legs"][0]
+            assert abs(near["trigger_margin"] - .05) < 1.e-9
+            assert near["limit_guard"] >= .25
+            near_opposite = make_observation(10., .05)
+            assert near_opposite["outcome"] == "pair_observed" and near_opposite["limit_coincident"]
+            assert "final_release" not in near_opposite
+            missed = make_observation(10., 0., miss_second=True)
+            assert missed["outcome"] == "no_trigger" and missed["stage"] == "second"
+            assert missed["commanded_halt_span"] == policy.ceiling
+            assert "final_release" not in missed
+            endstop, _ = toolhead.get_kinematics().rails[1].get_endstops()[0]
+            home_wait = endstop.home_wait
+
+            def no_hit(*args):
+                home_wait(*args)
+                return 0.
+
+            missing = {}
+            with patch.object(endstop, "home_wait", side_effect=no_hit):
+                observer.observe_pair(printer, token, missing, first_budget, second_budget,
+                                      adaptive=policy)
+            assert missing["outcome"] == "no_trigger" and len(missing["legs"]) == 1
+            verify_closed(missing)
+            del printer._artsy_y_observation
+            gcode.run_script_from_command("M112")
+            finish(printer, gcode)
+            return
+
         negative = {"direction": -1, "uart": []}
         observer.observe(printer, token, negative, 80.)
         verify_closed(negative)
@@ -591,6 +1063,8 @@ def check_artsy_bidirectional_wrapper(printer, toolhead, gcode):
         assert first["commanded_halt_xy"] == [0., 119.25], first
         assert second["commanded_halt_xy"] == [0., -233.5], second
         assert pair["release"]["commanded_xy"] == [0., -5.]
+        assert pair["final_release"]["start"] == second["halt"]
+        assert pair["final_release"]["commanded_xy"] == [0., 5.]
         assert abs(pair["commanded_span"] - 238.5) < 1.e-9, pair
         assert abs(pair["span_error"]) < 1.e-9
         assert all(leg["current_before"] == leg["current_after"] for leg in pair["legs"])
