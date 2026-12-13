@@ -41,3 +41,8 @@ Primary goal is autonomous bidirectional verified homing without manual repositi
 
 ## Validation / tooling
 Run EpicWolf bootstrap, guard, Node tests and Python unittest discovery; modern CI additionally builds Linux MCU dictionary and runs native file-output fixtures with pristine and patched source. See .github/workflows/modern-klipper.yml. Do not claim physical validation from file output. This handoff is documentation-only; no new tests locally executed in handoff session, no invented EpicWolf session metadata. Existing detailed acceptance and timing docs remain historical sources.
+
+## Modern TMC checkpoint — 2026-12-13
+- 8dae9a1 adds bounded serial acknowledgement, one-shot query, UART admission, IFCNT and masked readback; 813f980 adds TMC2209 virtual-pin partial preparation and independent restoration callbacks; 8d0d14a adds eight fault-injection tests; 862c11d wires modern CI.
+- Validation pending: no local bootstrap, guard, Node or Python tests executed in connector-only session. Check exact CI run and fix failures before accepting the port. No hardware authorization or deployment.
+- Remaining: integrate bounded temporary run/hold current changes with exact prior raw register and requested hold state restoration; test partial current preparation, unequal run/hold and shared deadline. Modern MCU endstop cleanup still uses native unbounded acknowledgement; do not claim a globally bounded unwind. Native verified motion remains gated.
