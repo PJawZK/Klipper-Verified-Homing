@@ -1,0 +1,330 @@
+--- a/klippy/extras/homing.py
++++ b/klippy/extras/homing.py
+@@ -50,32 +50,77 @@
+             toolhead = printer.lookup_object('toolhead')
+         self.toolhead = toolhead
+         self.stepper_positions = []
+-    def get_mcu_endstops(self):
+-        return [es for es, name in self.endstops]
+-    def _calc_endstop_rate(self, mcu_endstop, movepos, speed):
+-        startpos = self.toolhead.get_position()
+-        axes_d = [mp - sp for mp, sp in zip(movepos, startpos)]
+-        move_d = math.sqrt(sum([d*d for d in axes_d[:3]]))
+-        move_t = move_d / speed
+-        max_steps = max([(abs(s.calc_position_from_coord(startpos)
+-                              - s.calc_position_from_coord(movepos))
+-                          / s.get_step_dist())
+-                         for s in mcu_endstop.get_steppers()])
+-        if max_steps <= 0.:
+-            return .001
+-        return move_t / max_steps
+-    def calc_toolhead_pos(self, kin_spos, offsets):
+-        kin_spos = dict(kin_spos)
+-        kin = self.toolhead.get_kinematics()
+-        for stepper in kin.get_steppers():
+-            sname = stepper.get_name()
+-            kin_spos[sname] += offsets.get(sname, 0) * stepper.get_step_dist()
+-        thpos = self.toolhead.get_position()
+-        cpos = kin.calc_position(kin_spos)
+-        return [cp if cp is not None else tp
+-                for cp, tp in zip(cpos, thpos[:3])] + thpos[3:]
+-    def homing_move(self, movepos, speed, probe_pos=False,
+-                    triggered=True, check_triggered=True):
++        self._driver_cleanups = []
++        self._preparation_deadline = None
++        self._cleanup_deadline = None
++        self.driver_cleanup_results = []
++    def get_mcu_endstops(self):
++        return [es for es, name in self.endstops]
++    def _calc_endstop_rate(self, mcu_endstop, movepos, speed):
++        startpos = self.toolhead.get_position()
++        axes_d = [mp - sp for mp, sp in zip(movepos, startpos)]
++        move_d = math.sqrt(sum([d*d for d in axes_d[:3]]))
++        move_t = move_d / speed
++        max_steps = max([(abs(s.calc_position_from_coord(startpos)
++                              - s.calc_position_from_coord(movepos))
++                          / s.get_step_dist())
++                         for s in mcu_endstop.get_steppers()])
++        if max_steps <= 0.:
++            return .001
++        return move_t / max_steps
++    def calc_toolhead_pos(self, kin_spos, offsets):
++        kin_spos = dict(kin_spos)
++        kin = self.toolhead.get_kinematics()
++        for stepper in kin.get_steppers():
++            sname = stepper.get_name()
++            kin_spos[sname] += offsets.get(sname, 0) * stepper.get_step_dist()
++        thpos = self.toolhead.get_position()
++        cpos = kin.calc_position(kin_spos)
++        return [cp if cp is not None else tp
++                for cp, tp in zip(cpos, thpos[:3])] + thpos[3:]
++    def add_driver_cleanup(self, callback):
++        self._driver_cleanups.append(callback)
++    def preparation_deadline(self):
++        if self._preparation_deadline is None:
++            self._preparation_deadline = self.printer.get_reactor().monotonic() + 5.
++        return self._preparation_deadline
++    def cleanup_deadline(self):
++        if self._cleanup_deadline is None:
++            self._cleanup_deadline = self.printer.get_reactor().monotonic() + 5.
++        return self._cleanup_deadline
++    def homing_move(self, movepos, speed, probe_pos=False,
++                    triggered=True, check_triggered=True):
++        primary = None
++        try:
++            return self._homing_move(movepos, speed, probe_pos,
++                                     triggered, check_triggered)
++        except Exception as exc:
++            primary = exc
++            raise
++        finally:
++            failures = []
++            if primary is not None:
++                for endstop, name in self.endstops:
++                    if not hasattr(endstop, "home_cancel"):
++                        continue
++                    try:
++                        endstop.home_cancel()
++                    except Exception as exc:
++                        failures.append(exc)
++            for callback in reversed(self._driver_cleanups):
++                try:
++                    callback()
++                except Exception as exc:
++                    failures.append(exc)
++            self._driver_cleanups.clear()
++            if failures:
++                for exc in failures:
++                    logging.error("Homing secondary cleanup failure: %s", exc)
++                self.printer.invoke_shutdown("Homing cleanup unconfirmed")
++                if primary is None:
++                    raise failures[0]
++    def _homing_move(self, movepos, speed, probe_pos=False,
++                     triggered=True, check_triggered=True):
+         # Notify start of homing/probing move
+         self.printer.send_event("homing:homing_move_begin", self)
+         # Note start location
+--- a/klippy/extras/tmc.py
++++ b/klippy/extras/tmc.py
+@@ -568,83 +568,133 @@
+ 
+ # Helper class for "sensorless homing"
+ class TMCVirtualPinHelper:
+-    def __init__(self, config, mcu_tmc):
+-        self.printer = config.get_printer()
+-        self.mcu_tmc = mcu_tmc
+-        self.fields = mcu_tmc.get_fields()
+-        if self.fields.lookup_register('diag0_stall') is not None:
+-            if config.get('diag0_pin', None) is not None:
+-                self.diag_pin = config.get('diag0_pin')
+-                self.diag_pin_field = 'diag0_stall'
+-            else:
+-                self.diag_pin = config.get('diag1_pin', None)
+-                self.diag_pin_field = 'diag1_stall'
+-        else:
+-            self.diag_pin = config.get('diag_pin', None)
+-            self.diag_pin_field = None
+-        self.mcu_endstop = None
+-        self._dirty_regs = collections.OrderedDict()
+-        self._prev_state = collections.OrderedDict()
+-        # Register virtual_endstop pin
+-        name_parts = config.get_name().split()
+-        ppins = self.printer.lookup_object("pins")
+-        ppins.register_chip("%s_%s" % (name_parts[0], name_parts[-1]), self)
+-    def setup_pin(self, pin_type, pin_params):
+-        # Validate pin
+-        ppins = self.printer.lookup_object('pins')
+-        if pin_type != 'endstop' or pin_params['pin'] != 'virtual_endstop':
+-            raise ppins.error("tmc virtual endstop only useful as endstop")
+-        if pin_params['invert'] or pin_params['pullup']:
+-            raise ppins.error("Can not pullup/invert tmc virtual pin")
+-        if self.diag_pin is None:
+-            raise ppins.error("tmc virtual endstop requires diag pin config")
+-        # Setup for sensorless homing
+-        self.printer.register_event_handler("homing:homing_move_begin",
+-                                            self.handle_homing_move_begin)
+-        self.printer.register_event_handler("homing:homing_move_end",
+-                                            self.handle_homing_move_end)
+-        self.mcu_endstop = ppins.setup_pin('endstop', self.diag_pin)
+-        return self.mcu_endstop
+-    def _set_field(self, field_name, value):
+-        self._prev_state[field_name] = self.fields.get_field(field_name)
+-        reg_name = self.fields.lookup_register(field_name)
+-        self._dirty_regs[reg_name] = self.fields.set_field(field_name, value)
+-    def _send_fields(self):
+-        for reg, val in self._dirty_regs.items():
+-            self.mcu_tmc.set_register(reg, val)
+-        self._dirty_regs.clear()
+-    def handle_homing_move_begin(self, hmove):
+-        if self.mcu_endstop not in hmove.get_mcu_endstops():
+-            return
+-        sg4_thrs = 0
+-        if self.fields.lookup_register("sg4_thrs", None) is not None:
+-            sg4_thrs = self.fields.get_field("sg4_thrs")
+-        # Enable/disable stealthchop
+-        reg = self.fields.lookup_register("en_pwm_mode", None)
+-        if reg is None:
+-            # On "stallguard4" drivers, "stealthchop" must be enabled
+-            self._set_field("tpwmthrs", 0)
+-            self._set_field("en_spreadcycle", 0)
+-        elif sg4_thrs:
+-            # TMC2240 using SG4, "stealthchop" must be enabled
+-            self._set_field("en_pwm_mode", 1)
+-            self._set_field("tpwmthrs", 0)
+-            self._set_field(self.diag_pin_field, 1)
+-        else:
+-            # On earlier drivers, "stealthchop" must be disabled
+-            self._set_field("en_pwm_mode", 0)
+-            self._set_field(self.diag_pin_field, 1)
+-        # Enable tcoolthrs (if not already)
+-        if self.fields.get_field("tcoolthrs") == 0:
+-            self._set_field("tcoolthrs", 0xfffff)
+-        # Disable thigh
+-        reg = self.fields.lookup_register("thigh", None)
+-        if reg is not None:
+-            self._set_field("thigh", 0)
+-        self._send_fields()
+-    def handle_homing_move_end(self, hmove):
+-        if self.mcu_endstop not in hmove.get_mcu_endstops():
+-            return
++    def __init__(self, config, mcu_tmc, bounded_uart=False):
++        self.bounded_uart = bounded_uart
++        self.printer = config.get_printer()
++        self.mcu_tmc = mcu_tmc
++        self.fields = mcu_tmc.get_fields()
++        if self.fields.lookup_register('diag0_stall') is not None:
++            if config.get('diag0_pin', None) is not None:
++                self.diag_pin = config.get('diag0_pin')
++                self.diag_pin_field = 'diag0_stall'
++            else:
++                self.diag_pin = config.get('diag1_pin', None)
++                self.diag_pin_field = 'diag1_stall'
++        else:
++            self.diag_pin = config.get('diag_pin', None)
++            self.diag_pin_field = None
++        self.mcu_endstop = None
++        self._dirty_regs = collections.OrderedDict()
++        self._prev_state = collections.OrderedDict()
++        # Register virtual_endstop pin
++        name_parts = config.get_name().split()
++        ppins = self.printer.lookup_object("pins")
++        ppins.register_chip("%s_%s" % (name_parts[0], name_parts[-1]), self)
++    def setup_pin(self, pin_type, pin_params):
++        # Validate pin
++        ppins = self.printer.lookup_object('pins')
++        if pin_type != 'endstop' or pin_params['pin'] != 'virtual_endstop':
++            raise ppins.error("tmc virtual endstop only useful as endstop")
++        if pin_params['invert'] or pin_params['pullup']:
++            raise ppins.error("Can not pullup/invert tmc virtual pin")
++        if self.diag_pin is None:
++            raise ppins.error("tmc virtual endstop requires diag pin config")
++        # Setup for sensorless homing
++        self.printer.register_event_handler("homing:homing_move_begin",
++                                            self.handle_homing_move_begin)
++        self.printer.register_event_handler("homing:homing_move_end",
++                                            self.handle_homing_move_end)
++        self.mcu_endstop = ppins.setup_pin('endstop', self.diag_pin)
++        return self.mcu_endstop
++    def _set_field(self, field_name, value):
++        self._prev_state[field_name] = self.fields.get_field(field_name)
++        reg_name = self.fields.lookup_register(field_name)
++        self._dirty_regs[reg_name] = self.fields.set_field(field_name, value)
++    def _bounded_prepare(self, hmove):
++        if self._prev_state or self._dirty_regs:
++            raise self.printer.command_error("Previous TMC restoration incomplete")
++        deadline = hmove.preparation_deadline()
++        attempted = set()
++        masks = {}
++        def restore():
++            failures = []
++            registers = collections.OrderedDict()
++            for field, value in self._prev_state.items():
++                reg = self.fields.lookup_register(field)
++                registers[reg] = self.fields.set_field(field, value)
++            for reg, value in registers.items():
++                if reg not in attempted:
++                    continue
++                try:
++                    outcome = self.mcu_tmc.write_homing_register(
++                        reg, value, hmove.cleanup_deadline(), masks.get(reg, 0))
++                    hmove.driver_cleanup_results.append(("restore", reg, outcome))
++                except Exception as exc:
++                    failures.append(exc)
++                    hmove.driver_cleanup_results.append(("restore", reg, "unconfirmed"))
++                    logging.exception("TMC restore failed: %s", reg)
++            if getattr(self.mcu_tmc.mcu_uart, "homing_unconfirmed", False):
++                failures.append(self.printer.command_error("TMC UART quarantined"))
++            if failures:
++                raise failures[0]
++            self._prev_state.clear()
++            self._dirty_regs.clear()
++        hmove.add_driver_cleanup(restore)
++        actual = self.mcu_tmc.read_homing_register("GCONF", deadline)
++        if actual is not None:
++            self.fields.registers["GCONF"] = actual
++        return deadline, attempted, masks
++    def _send_fields(self):
++        for reg, val in self._dirty_regs.items():
++            self.mcu_tmc.set_register(reg, val)
++        self._dirty_regs.clear()
++    def handle_homing_move_begin(self, hmove):
++        if self.mcu_endstop not in hmove.get_mcu_endstops():
++            return
++        bounded = self._bounded_prepare(hmove) if self.bounded_uart else None
++        sg4_thrs = 0
++        if self.fields.lookup_register("sg4_thrs", None) is not None:
++            sg4_thrs = self.fields.get_field("sg4_thrs")
++        # Enable/disable stealthchop
++        reg = self.fields.lookup_register("en_pwm_mode", None)
++        if reg is None:
++            # On "stallguard4" drivers, "stealthchop" must be enabled
++            self._set_field("tpwmthrs", 0)
++            self._set_field("en_spreadcycle", 0)
++        elif sg4_thrs:
++            # TMC2240 using SG4, "stealthchop" must be enabled
++            self._set_field("en_pwm_mode", 1)
++            self._set_field("tpwmthrs", 0)
++            self._set_field(self.diag_pin_field, 1)
++        else:
++            # On earlier drivers, "stealthchop" must be disabled
++            self._set_field("en_pwm_mode", 0)
++            self._set_field(self.diag_pin_field, 1)
++        # Enable tcoolthrs (if not already)
++        if self.fields.get_field("tcoolthrs") == 0:
++            self._set_field("tcoolthrs", 0xfffff)
++        # Disable thigh
++        reg = self.fields.lookup_register("thigh", None)
++        if reg is not None:
++            self._set_field("thigh", 0)
++        if bounded is None:
++            self._send_fields()
++        else:
++            deadline, attempted, masks = bounded
++            for field in self._prev_state:
++                reg = self.fields.lookup_register(field)
++                if reg == "GCONF":
++                    masks[reg] = masks.get(reg, 0) | self.fields.all_fields[reg][field]
++            for reg, value in self._dirty_regs.items():
++                attempted.add(reg)
++                outcome = self.mcu_tmc.write_homing_register(
++                    reg, value, deadline, masks.get(reg, 0))
++                hmove.driver_cleanup_results.append(("prepare", reg, outcome))
++    def handle_homing_move_end(self, hmove):
++        if self.mcu_endstop not in hmove.get_mcu_endstops():
++            return
++        if self.bounded_uart:
++            return  # The homing transaction owns cleanup, including partial begin.
+         # Restore previous state
+         for field, val in list(self._prev_state.items()):
+             self._set_field(field, val)
+--- a/klippy/extras/tmc2209.py
++++ b/klippy/extras/tmc2209.py
+@@ -64,7 +64,7 @@
+         self.fields.set_field("pdn_disable", True)
+         self.fields.set_field("senddelay", 2) # Avoid tx errors on shared uart
+         # Allow virtual pins to be created
+-        tmc.TMCVirtualPinHelper(config, self.mcu_tmc)
++        tmc.TMCVirtualPinHelper(config, self.mcu_tmc, bounded_uart=True)
+         # Register commands
+         current_helper = tmc2130.TMCCurrentHelper(config, self.mcu_tmc)
+         cmdhelper = tmc.TMCCommandHelper(config, self.mcu_tmc, current_helper)
