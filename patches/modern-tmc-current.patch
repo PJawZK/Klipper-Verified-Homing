@@ -1,0 +1,68 @@
+--- a/klippy/extras/tmc2130.py
++++ b/klippy/extras/tmc2130.py
+@@ -167,6 +167,57 @@
+         run_current = self._calc_current_from_bits(irun, vsense)
+         hold_current = self._calc_current_from_bits(ihold, vsense)
+         return run_current, hold_current, self.req_hold_current, MAX_CURRENT
++    def prepare_homing_current(self, hmove, run_current, hold_current):
++        # Only UART drivers with the bounded transaction API are supported.
++        uart = self.mcu_tmc
++        if not hasattr(uart, "write_homing_register"):
++            raise self.printer.command_error("Bounded homing current unsupported")
++        if not (0. < run_current <= MAX_CURRENT
++                and 0. < hold_current <= MAX_CURRENT):
++            raise self.printer.command_error("Invalid homing current")
++        deadline = hmove.preparation_deadline()
++        fields = self.fields
++        cached = fields.registers
++        # IHOLD_IRUN is write-only on TMC2209. Preserve the native cache,
++        # not rounded amperage values. CHOPCONF can be read back.
++        original = {reg: cached[reg] for reg in ("CHOPCONF", "IHOLD_IRUN")}
++        actual = uart.read_homing_register("CHOPCONF", deadline)
++        if actual is not None:
++            original["CHOPCONF"] = actual
++        req_hold = self.req_hold_current
++        mask = fields.all_fields["CHOPCONF"]["vsense"]
++        attempted = []
++        def restore():
++            failures = []
++            cached.update(original)
++            self.req_hold_current = req_hold
++            for reg in reversed(attempted):
++                try:
++                    result = uart.write_homing_register(
++                        reg, original[reg], hmove.cleanup_deadline(),
++                        mask if reg == "CHOPCONF" else 0)
++                    hmove.driver_cleanup_results.append(("current_restore", reg, result))
++                except Exception as exc:
++                    failures.append(exc)
++                    hmove.driver_cleanup_results.append(
++                        ("current_restore", reg, "unconfirmed"))
++                    logging.exception("TMC current restoration failed: %s", reg)
++            if failures:
++                raise failures[0]
++        hmove.add_driver_cleanup(restore)
++        cached.update(original)
++        vsense, irun, ihold = self._calc_current(run_current, hold_current)
++        fields.set_field("vsense", vsense)
++        fields.set_field("ihold", ihold)
++        fields.set_field("irun", irun)
++        self.req_hold_current = hold_current
++        for reg in ("CHOPCONF", "IHOLD_IRUN"):
++            if cached[reg] == original[reg]:
++                continue
++            attempted.append(reg)
++            result = uart.write_homing_register(
++                reg, cached[reg], deadline, mask if reg == "CHOPCONF" else 0)
++            hmove.driver_cleanup_results.append(("current_prepare", reg, result))
+     def set_current(self, run_current, hold_current, print_time):
+         self.req_hold_current = hold_current
+         vsense, irun, ihold = self._calc_current(run_current, hold_current)
+--- a/klippy/extras/tmc2209.py
++++ b/klippy/extras/tmc2209.py
+@@ -69,4 +69,5 @@
+         current_helper = tmc2130.TMCCurrentHelper(config, self.mcu_tmc)
++        self.prepare_homing_current = current_helper.prepare_homing_current
+         cmdhelper = tmc.TMCCommandHelper(config, self.mcu_tmc, current_helper)
+         cmdhelper.setup_register_dump(ReadRegisters)
+         self.get_phase_offset = cmdhelper.get_phase_offset
