@@ -92,15 +92,16 @@ jobs:
           done
       - name: Apply and test modern TMC UART and restoration
         run: |
-          for patch in modern-tmc-uart modern-tmc-restoration modern-tmc-current modern-bounded-cleanup; do
+          for patch in modern-tmc-uart modern-tmc-restoration modern-tmc-current modern-bounded-cleanup modern-transaction-opt-in; do
             git -C klipper-modern apply --check "$GITHUB_WORKSPACE/patches/$patch.patch"
             git -C klipper-modern apply "$GITHUB_WORKSPACE/patches/$patch.patch"
           done
           python -B tests/native/test_modern_tmc.py klipper-modern -v
           python -B tests/native/test_modern_transport.py klipper-modern -v
           dictionary="$RUNNER_TEMP/kvh-mcu/klipper.dict"
+          timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary"
           timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary" --expect-cleanup
           timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary" --expect-cleanup --fail-restore
           for mode in disabled preview; do
-            timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary" --native-kvh "$mode" --expect-cleanup
+            timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary" --native-kvh "$mode"
           done
