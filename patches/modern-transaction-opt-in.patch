@@ -1,0 +1,357 @@
+--- a/klippy/extras/homing.py
++++ b/klippy/extras/homing.py
+@@ -43,124 +43,129 @@
+ 
+ # Implementation of homing/probing moves
+ class HomingMove:
+-    def __init__(self, printer, endstops, toolhead=None):
+-        self.printer = printer
+-        self.endstops = [es for es in endstops if es[0].get_steppers()]
+-        if toolhead is None:
+-            toolhead = printer.lookup_object('toolhead')
+-        self.toolhead = toolhead
+-        self.stepper_positions = []
+-        self._driver_cleanups = []
+-        self._attempted_endstops = []
+-        self._preparation_deadline = None
+-        self._cleanup_deadline = None
+-        self.driver_cleanup_results = []
+-    def get_mcu_endstops(self):
+-        return [es for es, name in self.endstops]
+-    def _calc_endstop_rate(self, mcu_endstop, movepos, speed):
+-        startpos = self.toolhead.get_position()
+-        axes_d = [mp - sp for mp, sp in zip(movepos, startpos)]
+-        move_d = math.sqrt(sum([d*d for d in axes_d[:3]]))
+-        move_t = move_d / speed
+-        max_steps = max([(abs(s.calc_position_from_coord(startpos)
+-                              - s.calc_position_from_coord(movepos))
+-                          / s.get_step_dist())
+-                         for s in mcu_endstop.get_steppers()])
+-        if max_steps <= 0.:
+-            return .001
+-        return move_t / max_steps
+-    def calc_toolhead_pos(self, kin_spos, offsets):
+-        kin_spos = dict(kin_spos)
+-        kin = self.toolhead.get_kinematics()
+-        for stepper in kin.get_steppers():
+-            sname = stepper.get_name()
+-            kin_spos[sname] += offsets.get(sname, 0) * stepper.get_step_dist()
+-        thpos = self.toolhead.get_position()
+-        cpos = kin.calc_position(kin_spos)
+-        return [cp if cp is not None else tp
+-                for cp, tp in zip(cpos, thpos[:3])] + thpos[3:]
+-    def add_driver_cleanup(self, callback):
+-        self._driver_cleanups.append(callback)
+-    def preparation_deadline(self):
+-        if self._preparation_deadline is None:
+-            self._preparation_deadline = self.printer.get_reactor().monotonic() + 5.
+-        return self._preparation_deadline
+-    def cleanup_deadline(self):
+-        if self._cleanup_deadline is None:
+-            self._cleanup_deadline = self.printer.get_reactor().monotonic() + 5.
+-        return self._cleanup_deadline
+-    def endstop_cleanup_deadline(self, remaining=1):
+-        now = self.printer.get_reactor().monotonic()
+-        limit = self.cleanup_deadline() - 2.5
+-        return now + max(0., limit - now) / remaining
+-    def homing_move(self, movepos, speed, probe_pos=False,
+-                    triggered=True, check_triggered=True):
+-        primary = None
+-        try:
+-            return self._homing_move(movepos, speed, probe_pos,
+-                                     triggered, check_triggered)
+-        except Exception as exc:
+-            primary = exc
+-            raise
+-        finally:
+-            failures = []
+-            if primary is not None:
+-                for index, endstop in enumerate(reversed(self._attempted_endstops)):
+-                    if not hasattr(endstop, "home_cancel"):
+-                        continue
+-                    try:
+-                        endstop.home_cancel(self.endstop_cleanup_deadline(
+-                            len(self._attempted_endstops) - index))
+-                    except Exception as exc:
+-                        failures.append(exc)
+-            for callback in reversed(self._driver_cleanups):
+-                try:
+-                    callback()
+-                except Exception as exc:
+-                    failures.append(exc)
+-            self._driver_cleanups.clear()
+-            if failures:
+-                for exc in failures:
+-                    logging.error("Homing secondary cleanup failure: %s", exc)
+-                self.printer.invoke_shutdown("Homing cleanup unconfirmed")
+-                if primary is None:
+-                    raise failures[0]
+-    def _homing_move(self, movepos, speed, probe_pos=False,
+-                     triggered=True, check_triggered=True):
+-        # Notify start of homing/probing move
+-        self.printer.send_event("homing:homing_move_begin", self)
+-        # Note start location
+-        self.toolhead.flush_step_generation()
+-        kin = self.toolhead.get_kinematics()
+-        kin_spos = {s.get_name(): s.get_commanded_position()
+-                    for s in kin.get_steppers()}
+-        self.stepper_positions = [ StepperPosition(s, name)
+-                                   for es, name in self.endstops
+-                                   for s in es.get_steppers() ]
+-        # Start endstop checking
+-        print_time = self.toolhead.get_last_move_time()
+-        endstop_triggers = []
+-        for mcu_endstop, name in self.endstops:
+-            rest_time = self._calc_endstop_rate(mcu_endstop, movepos, speed)
+-            self._attempted_endstops.append(mcu_endstop)
+-            wait = mcu_endstop.home_start(print_time, ENDSTOP_SAMPLE_TIME,
+-                                          ENDSTOP_SAMPLE_COUNT, rest_time,
+-                                          triggered=triggered)
+-            endstop_triggers.append(wait)
+-        all_endstop_trigger = multi_complete(self.printer, endstop_triggers)
+-        self.toolhead.dwell(HOMING_START_DELAY)
+-        # Issue move
+-        error = None
+-        try:
+-            self.toolhead.drip_move(movepos, speed, all_endstop_trigger)
+-        except self.printer.command_error as e:
+-            error = "Error during homing move: %s" % (str(e),)
+-        # Wait for endstops to trigger
+-        trigger_times = {}
+-        move_end_print_time = self.toolhead.get_last_move_time()
+-        for index, (mcu_endstop, name) in enumerate(self.endstops):
+-            try:
+-                if hasattr(mcu_endstop, 'home_wait_bounded'):
++    def __init__(self, printer, endstops, toolhead=None, verified=False):
++        self.printer = printer
++        self.endstops = [es for es in endstops if es[0].get_steppers()]
++        if toolhead is None:
++            toolhead = printer.lookup_object('toolhead')
++        self.toolhead = toolhead
++        self.stepper_positions = []
++        self.verified_transaction = verified
++        self._driver_cleanups = []
++        self._attempted_endstops = []
++        self._preparation_deadline = None
++        self._cleanup_deadline = None
++        self.driver_cleanup_results = []
++    def get_mcu_endstops(self):
++        return [es for es, name in self.endstops]
++    def _calc_endstop_rate(self, mcu_endstop, movepos, speed):
++        startpos = self.toolhead.get_position()
++        axes_d = [mp - sp for mp, sp in zip(movepos, startpos)]
++        move_d = math.sqrt(sum([d*d for d in axes_d[:3]]))
++        move_t = move_d / speed
++        max_steps = max([(abs(s.calc_position_from_coord(startpos)
++                              - s.calc_position_from_coord(movepos))
++                          / s.get_step_dist())
++                         for s in mcu_endstop.get_steppers()])
++        if max_steps <= 0.:
++            return .001
++        return move_t / max_steps
++    def calc_toolhead_pos(self, kin_spos, offsets):
++        kin_spos = dict(kin_spos)
++        kin = self.toolhead.get_kinematics()
++        for stepper in kin.get_steppers():
++            sname = stepper.get_name()
++            kin_spos[sname] += offsets.get(sname, 0) * stepper.get_step_dist()
++        thpos = self.toolhead.get_position()
++        cpos = kin.calc_position(kin_spos)
++        return [cp if cp is not None else tp
++                for cp, tp in zip(cpos, thpos[:3])] + thpos[3:]
++    def add_driver_cleanup(self, callback):
++        self._driver_cleanups.append(callback)
++    def preparation_deadline(self):
++        if self._preparation_deadline is None:
++            self._preparation_deadline = self.printer.get_reactor().monotonic() + 5.
++        return self._preparation_deadline
++    def cleanup_deadline(self):
++        if self._cleanup_deadline is None:
++            self._cleanup_deadline = self.printer.get_reactor().monotonic() + 5.
++        return self._cleanup_deadline
++    def endstop_cleanup_deadline(self, remaining=1):
++        now = self.printer.get_reactor().monotonic()
++        limit = self.cleanup_deadline() - 2.5
++        return now + max(0., limit - now) / remaining
++    def homing_move(self, movepos, speed, probe_pos=False,
++                    triggered=True, check_triggered=True):
++        if not self.verified_transaction:
++            return self._homing_move(movepos, speed, probe_pos,
++                                     triggered, check_triggered)
++        primary = None
++        try:
++            return self._homing_move(movepos, speed, probe_pos,
++                                     triggered, check_triggered)
++        except Exception as exc:
++            primary = exc
++            raise
++        finally:
++            failures = []
++            if primary is not None:
++                for index, endstop in enumerate(reversed(self._attempted_endstops)):
++                    if not hasattr(endstop, "home_cancel"):
++                        continue
++                    try:
++                        endstop.home_cancel(self.endstop_cleanup_deadline(
++                            len(self._attempted_endstops) - index))
++                    except Exception as exc:
++                        failures.append(exc)
++            for callback in reversed(self._driver_cleanups):
++                try:
++                    callback()
++                except Exception as exc:
++                    failures.append(exc)
++            self._driver_cleanups.clear()
++            if failures:
++                for exc in failures:
++                    logging.error("Homing secondary cleanup failure: %s", exc)
++                self.printer.invoke_shutdown("Homing cleanup unconfirmed")
++                if primary is None:
++                    raise failures[0]
++    def _homing_move(self, movepos, speed, probe_pos=False,
++                     triggered=True, check_triggered=True):
++        # Notify start of homing/probing move
++        self.printer.send_event("homing:homing_move_begin", self)
++        # Note start location
++        self.toolhead.flush_step_generation()
++        kin = self.toolhead.get_kinematics()
++        kin_spos = {s.get_name(): s.get_commanded_position()
++                    for s in kin.get_steppers()}
++        self.stepper_positions = [ StepperPosition(s, name)
++                                   for es, name in self.endstops
++                                   for s in es.get_steppers() ]
++        # Start endstop checking
++        print_time = self.toolhead.get_last_move_time()
++        endstop_triggers = []
++        for mcu_endstop, name in self.endstops:
++            rest_time = self._calc_endstop_rate(mcu_endstop, movepos, speed)
++            self._attempted_endstops.append(mcu_endstop)
++            wait = mcu_endstop.home_start(print_time, ENDSTOP_SAMPLE_TIME,
++                                          ENDSTOP_SAMPLE_COUNT, rest_time,
++                                          triggered=triggered)
++            endstop_triggers.append(wait)
++        all_endstop_trigger = multi_complete(self.printer, endstop_triggers)
++        self.toolhead.dwell(HOMING_START_DELAY)
++        # Issue move
++        error = None
++        try:
++            self.toolhead.drip_move(movepos, speed, all_endstop_trigger)
++        except self.printer.command_error as e:
++            error = "Error during homing move: %s" % (str(e),)
++        # Wait for endstops to trigger
++        trigger_times = {}
++        move_end_print_time = self.toolhead.get_last_move_time()
++        for index, (mcu_endstop, name) in enumerate(self.endstops):
++            try:
++                if (self.verified_transaction
++                        and hasattr(mcu_endstop, 'home_wait_bounded')):
+                     mcu_endstop._kvh_cleanup_deadline = self.endstop_cleanup_deadline(
+                         len(self.endstops) - index)
+                 trigger_time = mcu_endstop.home_wait(move_end_print_time)
+--- a/klippy/extras/tmc.py
++++ b/klippy/extras/tmc.py
+@@ -651,49 +651,50 @@
+     def handle_homing_move_begin(self, hmove):
+         if self.mcu_endstop not in hmove.get_mcu_endstops():
+             return
+-        bounded = self._bounded_prepare(hmove) if self.bounded_uart else None
+-        sg4_thrs = 0
+-        if self.fields.lookup_register("sg4_thrs", None) is not None:
+-            sg4_thrs = self.fields.get_field("sg4_thrs")
+-        # Enable/disable stealthchop
+-        reg = self.fields.lookup_register("en_pwm_mode", None)
+-        if reg is None:
+-            # On "stallguard4" drivers, "stealthchop" must be enabled
+-            self._set_field("tpwmthrs", 0)
+-            self._set_field("en_spreadcycle", 0)
+-        elif sg4_thrs:
+-            # TMC2240 using SG4, "stealthchop" must be enabled
+-            self._set_field("en_pwm_mode", 1)
+-            self._set_field("tpwmthrs", 0)
+-            self._set_field(self.diag_pin_field, 1)
+-        else:
+-            # On earlier drivers, "stealthchop" must be disabled
+-            self._set_field("en_pwm_mode", 0)
+-            self._set_field(self.diag_pin_field, 1)
+-        # Enable tcoolthrs (if not already)
+-        if self.fields.get_field("tcoolthrs") == 0:
+-            self._set_field("tcoolthrs", 0xfffff)
+-        # Disable thigh
+-        reg = self.fields.lookup_register("thigh", None)
+-        if reg is not None:
+-            self._set_field("thigh", 0)
+-        if bounded is None:
+-            self._send_fields()
+-        else:
+-            deadline, attempted, masks = bounded
+-            for field in self._prev_state:
+-                reg = self.fields.lookup_register(field)
+-                if reg == "GCONF":
+-                    masks[reg] = masks.get(reg, 0) | self.fields.all_fields[reg][field]
+-            for reg, value in self._dirty_regs.items():
+-                attempted.add(reg)
+-                outcome = self.mcu_tmc.write_homing_register(
+-                    reg, value, deadline, masks.get(reg, 0))
+-                hmove.driver_cleanup_results.append(("prepare", reg, outcome))
+-    def handle_homing_move_end(self, hmove):
+-        if self.mcu_endstop not in hmove.get_mcu_endstops():
+-            return
+-        if self.bounded_uart:
++        bounded = (self._bounded_prepare(hmove) if self.bounded_uart
++                   and getattr(hmove, 'verified_transaction', False) else None)
++        sg4_thrs = 0
++        if self.fields.lookup_register("sg4_thrs", None) is not None:
++            sg4_thrs = self.fields.get_field("sg4_thrs")
++        # Enable/disable stealthchop
++        reg = self.fields.lookup_register("en_pwm_mode", None)
++        if reg is None:
++            # On "stallguard4" drivers, "stealthchop" must be enabled
++            self._set_field("tpwmthrs", 0)
++            self._set_field("en_spreadcycle", 0)
++        elif sg4_thrs:
++            # TMC2240 using SG4, "stealthchop" must be enabled
++            self._set_field("en_pwm_mode", 1)
++            self._set_field("tpwmthrs", 0)
++            self._set_field(self.diag_pin_field, 1)
++        else:
++            # On earlier drivers, "stealthchop" must be disabled
++            self._set_field("en_pwm_mode", 0)
++            self._set_field(self.diag_pin_field, 1)
++        # Enable tcoolthrs (if not already)
++        if self.fields.get_field("tcoolthrs") == 0:
++            self._set_field("tcoolthrs", 0xfffff)
++        # Disable thigh
++        reg = self.fields.lookup_register("thigh", None)
++        if reg is not None:
++            self._set_field("thigh", 0)
++        if bounded is None:
++            self._send_fields()
++        else:
++            deadline, attempted, masks = bounded
++            for field in self._prev_state:
++                reg = self.fields.lookup_register(field)
++                if reg == "GCONF":
++                    masks[reg] = masks.get(reg, 0) | self.fields.all_fields[reg][field]
++            for reg, value in self._dirty_regs.items():
++                attempted.add(reg)
++                outcome = self.mcu_tmc.write_homing_register(
++                    reg, value, deadline, masks.get(reg, 0))
++                hmove.driver_cleanup_results.append(("prepare", reg, outcome))
++    def handle_homing_move_end(self, hmove):
++        if self.mcu_endstop not in hmove.get_mcu_endstops():
++            return
++        if self.bounded_uart and getattr(hmove, 'verified_transaction', False):
+             return  # The homing transaction owns cleanup, including partial begin.
+         # Restore previous state
+         for field, val in list(self._prev_state.items()):
+--- a/klippy/extras/tmc2130.py
++++ b/klippy/extras/tmc2130.py
+@@ -168,6 +168,8 @@
+         hold_current = self._calc_current_from_bits(ihold, vsense)
+         return run_current, hold_current, self.req_hold_current, MAX_CURRENT
+     def prepare_homing_current(self, hmove, run_current, hold_current):
++        if not getattr(hmove, 'verified_transaction', False):
++            raise self.printer.command_error("Verified homing transaction required")
+         # Only UART drivers with the bounded transaction API are supported.
+         uart = self.mcu_tmc
+         if not hasattr(uart, "write_homing_register"):
