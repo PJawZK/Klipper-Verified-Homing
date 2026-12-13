@@ -568,6 +568,53 @@ class ManifestTest(unittest.TestCase):
             flush=True)
 
 
+class HbbProfileTest(unittest.TestCase):
+    def test_native_gate_only_ignores_audited_led_colors(self):
+        # Reviewed Artsy button profile with the user's updated HBB colors.
+        profile = {'gcode_button key1': {'pin': 'HBB: gpio25',
+                               'press_gcode': '\nSET_LED LED=HBB_LED RED=0 GREEN=1 BLUE=0 INDEX=1 TRANSMIT=1',
+                               'release_gcode': '\n'
+                                                'M112\n'
+                                                'SET_LED LED=HBB_LED RED=1 GREEN=0 BLUE=0 INDEX=1 TRANSMIT=1'},
+         'gcode_button key2': {'pin': 'HBB: gpio26',
+                               'press_gcode': '\nSET_LED LED=HBB_LED RED=0 GREEN=0.5 BLUE=0.5 INDEX=2',
+                               'release_gcode': '\n'
+                                                'RECOVER_FIRMWARE_RESTART\n'
+                                                'SET_LED LED=HBB_LED RED=0.5 GREEN=0 BLUE=0.5 INDEX=2\n'
+                                                'debounce: 50'},
+         'gcode_button key3': {'pin': 'HBB: gpio27',
+                               'press_gcode': '\nSET_LED LED=HBB_LED RED=0.5 GREEN=0.5 BLUE=0.5 INDEX=3',
+                               'release_gcode': '\nG28 Z\nSET_LED LED=HBB_LED RED=0 GREEN=0 BLUE=0.5 INDEX=3'},
+         'gcode_button key4': {'pin': 'HBB: gpio19',
+                               'press_gcode': '\nSET_LED LED=HBB_LED RED=0.5 GREEN=0 BLUE=0.5 INDEX=4',
+                               'release_gcode': '\nG28\nSET_LED LED=HBB_LED RED=0 GREEN=1 BLUE=0.5 INDEX=4'},
+         'gcode_button key5': {'pin': 'HBB: gpio18',
+                               'press_gcode': '\nSET_LED LED=HBB_LED RED=0.5 GREEN=1 BLUE=0.5 INDEX=5',
+                               'release_gcode': '\nM84\nSET_LED LED=HBB_LED RED=1 GREEN=0.5 BLUE=0.5 INDEX=5'},
+         'gcode_button key6': {'pin': 'HBB: gpio13',
+                               'press_gcode': '',
+                               'release_gcode': '\nM104 S220\nSET_LED LED=HBB_LED RED=0 GREEN=1 BLUE=0 INDEX=6'},
+         'gcode_button key7': {'pin': 'HBB: gpio12',
+                               'press_gcode': '',
+                               'release_gcode': '\nM140 S40\nSET_LED LED=HBB_LED RED=0 GREEN=1 BLUE=0 INDEX=7'}}
+        self.assertFalse(trial.audited_hbb(profile))
+        self.assertTrue(trial.audited_hbb(profile, allow_led_colors=True))
+        for button, option, old, new in (
+                ("key1", "release_gcode", "M112", "M84"),
+                ("key2", "release_gcode", "RECOVER_FIRMWARE_RESTART", "G28"),
+                ("key2", "release_gcode", "debounce: 50", "debounce: 10"),
+                ("key3", "pin", "gpio27", "gpio28"),
+                ("key4", "release_gcode", "INDEX=4", "INDEX=7"),
+                ("key5", "press_gcode", "LED=HBB_LED", "LED=other"),
+                ("key5", "press_gcode", "BLUE=0.5", "BLUE=0.5 TRANSMIT=1"),
+                ("key7", "release_gcode", "M140 S40", "M140 S90")):
+            with self.subTest(button=button, option=option, new=new):
+                changed = json.loads(json.dumps(profile))
+                key = "gcode_button " + button
+                changed[key][option] = changed[key][option].replace(old, new)
+                self.assertFalse(trial.audited_hbb(changed, allow_led_colors=True))
+
+
 class StatusGatesTest(unittest.TestCase):
     def setUp(self):
         mock_profile = patch.object(trial, "audited_hbb", return_value=True)

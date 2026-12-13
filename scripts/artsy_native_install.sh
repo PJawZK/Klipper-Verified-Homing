@@ -40,7 +40,7 @@ else
     curl -fsSLo kvh_pair_engine.py "$reviewed/scripts/artsy_phase4a_observer.py"
     curl -fsSLo verified_homing.py "$reviewed/offline/verified_homing.py"
     sha256sum -c <<'HASHES'
-f72c71834d64657583bf306717f0835c4d5b92947370dce8093a2e8d0ef95212  artsy_stationary_trial.py
+c15940987117cc1ac22df15f63be18173f3670e391b46a0eebacf0d3427d76a0  artsy_stationary_trial.py
 171fba6a0e8e36065ab19e46006545c25087246815a5227081c2d0cbe9205fea  artsy-phase4a-legacy.patch
 75c5d6f1efcf429ce9f6befa479c680628fefba5e3797092182b7430f23aa530  native-verified-homing-legacy.patch
 060e4fd2b61dbb92e7897eed1c79f95380f7030d66bdbd2baf186b9e1a50d8be  extra.py

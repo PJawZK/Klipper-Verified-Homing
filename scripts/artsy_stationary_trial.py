@@ -397,11 +397,13 @@ COUNTERS = ("bytes_invalid", "bytes_retransmit", "ready_bytes", "upcoming_bytes"
 # Manufacturer HBB V1.0 is active-low. These exact Artsy inputs omit inversion
 # and put actions on logical release, so a physically idle key reports PRESSED.
 HBB_PROFILE = "039bc02c1fdc7057c386b755a9f86afc60684f72db6b332b0806acce2781c6f9"
+HBB_COLOR_INDEPENDENT_PROFILE = "4ab5d6d3ac9a1281d31df6a031fd8d8bd07dd3445cf93abab52b056508f0d98c"
+
 EBB36 = "mcu EBB36"
 ORIG_LOG = HOME / "printer_data/logs/klippy.log"
 
 
-def audited_hbb(config):
+def audited_hbb(config, *, allow_led_colors=False):
     if not isinstance(config, dict):
         return False
     sections = {key: value for key, value in config.items() if key.startswith("gcode_button ")}
@@ -413,7 +415,20 @@ def audited_hbb(config):
             return False
         profile[key] = {name: [line.strip() for line in value.splitlines() if line.strip()]
                         for name, value in options.items()}
-    return hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest() == HBB_PROFILE
+    fingerprint = hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+    if fingerprint == HBB_PROFILE or not allow_led_colors:
+        return fingerprint == HBB_PROFILE
+    # Match the audited command, retaining LED name, index, line order,
+    # and every other callback. Only native updates tolerate color edits.
+    channel = r"(?:0(?:\.\d+)?|1(?:\.0+)?)"
+    colors = re.compile(rf"^(SET_LED LED=HBB_LED )RED={channel} GREEN={channel} "
+                        rf"BLUE={channel}( INDEX=[2-5])$")
+    for options in profile.values():
+        for name, lines in options.items():
+            if name in ("press_gcode", "release_gcode"):
+                options[name] = [colors.sub(r"\g<1>RGB\2", line) for line in lines]
+    return (hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).hexdigest()
+            == HBB_COLOR_INDEPENDENT_PROFILE)
 
 
 class TelemetryPending(TrialError):
@@ -444,7 +459,7 @@ def snapshot(api, candidate=False, historical_ebb=False, *, fresh_rollback=False
         target = field(name, "target")
         if type(target) not in (int, float) or target != 0:
             issues.append(f"{name}: heater target is not confirmed zero")
-    if not audited_hbb(field("configfile", "config")):
+    if not audited_hbb(field("configfile", "config"), allow_led_colors=expected_currents is not None):
         issues.append("Effective HBB pins or callback templates differ from the audited profile")
     result["buttons"] = {name: known(field(name, "state"), {"PRESSED", "RELEASED"})
                          for name in BUTTONS}
