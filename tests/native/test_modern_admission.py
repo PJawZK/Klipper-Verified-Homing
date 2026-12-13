@@ -15,7 +15,12 @@ class AdmissionTests(unittest.TestCase):
         t.printer.command_error = ValueError
         t.printer.get_start_args.return_value = {}
         t.printer.is_shutdown.return_value = False
-        t.printer.lookup_object.return_value = None
+        self.enable = Mock()
+        self.enable.get_enable_provenance.return_value = (0, True)
+        tracker = Mock()
+        tracker.lookup_enable.return_value = self.enable
+        t.printer.lookup_object.side_effect = lambda name, *args: (
+            tracker if name == 'stepper_enable' else None)
         t.mcu = Mock()
         t.mcu.is_fileoutput.return_value = True
         t.kin = CoreXYKinematics.__new__(CoreXYKinematics)
@@ -62,6 +67,7 @@ class AdmissionTests(unittest.TestCase):
     def test_pending_print_denied(self):
         sd = Mock()
         sd.current_file = object()
+        self.th.printer.lookup_object.side_effect = None
         self.th.printer.lookup_object.return_value = sd
         with self.assertRaisesRegex(ValueError, "print pending"):
             self.begin()
@@ -106,6 +112,38 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(status["live_position"], (100., 100., 10., 0.))
         self.assertIsNone(status["live_velocity"])
         self.assertTrue(status["private_reference"])
+
+
+    def test_disabled_motor_denies_admission(self):
+        self.enable.get_enable_provenance.return_value = (0, False)
+        with self.assertRaisesRegex(ValueError, "requires enabled motors"):
+            self.begin()
+        self.assertIsNone(self.th._homing_reference)
+
+    def test_disable_and_reenable_invalidates_reference(self):
+        ref = self.begin()
+        self.enable.get_enable_provenance.return_value = (1, True)
+        with self.assertRaisesRegex(ValueError, "enable continuity changed"):
+            self.th.check_reference_provenance(ref)
+
+    def test_native_disable_epoch_survives_reenable(self):
+        from extras.stepper_enable import EnableTracking
+        line = EnableTracking(self.motor, Mock())
+        line.motor_enable(1.)
+        initial = line.get_enable_provenance()
+        line.motor_disable(2.)
+        line.motor_enable(3.)
+        self.assertEqual(line.get_enable_provenance(), (initial[0] + 1, True))
+
+    def test_disable_callback_failure_invalidates_epoch(self):
+        from extras.stepper_enable import EnableTracking
+        line = EnableTracking(self.motor, Mock())
+        line.motor_enable(1.)
+        initial = line.get_enable_provenance()
+        line.register_state_callback(Mock(side_effect=RuntimeError("callback")))
+        with self.assertRaisesRegex(RuntimeError, "callback"):
+            line.motor_disable(2.)
+        self.assertNotEqual(line.get_enable_provenance(), initial)
 
 
 if __name__ == "__main__":
