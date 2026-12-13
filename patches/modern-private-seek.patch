@@ -1,6 +1,6 @@
 --- a/klippy/toolhead.py
 +++ b/klippy/toolhead.py
-@@ -202,407 +202,488 @@
+@@ -202,407 +202,489 @@
          self.axis = axis
          self.busy = False
          self.failed = False
@@ -693,6 +693,7 @@
 +    def private_reference_move(self, ref, newpos, speed, _phase=None):
 +        # Only the explicit reference owner can enter the native move path.
 +        # No public homed state or coordinate event is changed here.
++        self.check_reference_provenance(ref)
 +        if ref.seek_count and _phase != 'release':
 +            raise self.printer.command_error("Private seek sequence active")
 +        self._check_private_move(ref, newpos, speed, _phase)
