@@ -631,7 +631,9 @@ def check_host(printer, bdsensor, expect_cleanup, fail_restore):
         return send(name, value, *args, **kwargs)
 
     before_events = list(events)
-    failure = "fixture unavailable UART restoration" if fail_restore else "fixture partial UART setup"
+    modern_cleanup = modern and hasattr(helper.mcu_tmc, "write_homing_register")
+    failure = ("fixture unavailable UART restoration" if fail_restore and not modern_cleanup
+               else "fixture partial UART setup")
     with patch.object(helper.mcu_tmc, "set_register", side_effect=fail_partial):
         error = expect_error(printer, failure, lambda: home(90))
     assert events == before_events
@@ -639,8 +641,11 @@ def check_host(printer, bdsensor, expect_cleanup, fail_restore):
         assert len(calls) == 2 and dict(helper.fields.registers) != baseline
     elif fail_restore:
         assert printer.is_shutdown() and len(calls) >= 4
-        original = error.__context__
-        assert "fixture partial UART setup" in str(original), repr(original)
+        if modern_cleanup:
+            assert "fixture partial UART setup" in str(error)
+        else:
+            original = error.__context__
+            assert "fixture partial UART setup" in str(original), repr(original)
     else:
         assert len(calls) >= 4
         assert_driver_restored()
