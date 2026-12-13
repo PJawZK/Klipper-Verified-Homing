@@ -77,5 +77,36 @@ class AdmissionTests(unittest.TestCase):
             self.th.check_homing_reference()
 
 
+    def test_direct_motion_and_sd_resume_blocked(self):
+        from extras.force_move import ForceMove
+        from extras.virtual_sdcard import VirtualSD
+        from extras.manual_stepper import ManualStepper
+        self.begin()
+        for cls, method, args in (
+                (ForceMove, "manual_move", (self.motor, 1., 5.)),
+                (VirtualSD, "do_resume", ()),
+                (ManualStepper, "do_move", (1., 5., 0.)),
+                (ManualStepper, "do_homing_move", (1., 5., 0., True, True, True))):
+            obj = cls.__new__(cls)
+            obj.printer = Mock()
+            obj.printer.lookup_object.return_value = self.th
+            with self.assertRaisesRegex(ValueError, "blocks motion"):
+                getattr(obj, method)(*args)
+
+    def test_motion_report_ignores_private_coordinates(self):
+        from extras.motion_report import PrinterMotionReport
+        self.begin()
+        self.th.Coord = tuple
+        self.th.commanded_pos[0] = 125.
+        report = PrinterMotionReport.__new__(PrinterMotionReport)
+        report.printer = Mock()
+        report.printer.lookup_object.return_value = self.th
+        report.last_status = {"live_position": (125., 100., 10., 0.)}
+        status = report.get_status(0.)
+        self.assertEqual(status["live_position"], (100., 100., 10., 0.))
+        self.assertIsNone(status["live_velocity"])
+        self.assertTrue(status["private_reference"])
+
+
 if __name__ == "__main__":
     unittest.main()
