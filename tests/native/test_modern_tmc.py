@@ -75,7 +75,7 @@ class CleanupTests(unittest.TestCase):
         printer = Mock()
         endstop = Mock()
         endstop.get_steppers.return_value = [Mock()]
-        move = homing.HomingMove(printer, [(endstop, "x")], Mock())
+        move = homing.HomingMove(printer, [(endstop, "x")], Mock(), verified=True)
         first, second = Mock(), Mock(side_effect=RuntimeError("restore"))
         move.add_driver_cleanup(first)
         move.add_driver_cleanup(second)
@@ -91,12 +91,22 @@ class CleanupTests(unittest.TestCase):
 
     def test_restore_failure_after_success(self):
         printer = Mock()
-        move = homing.HomingMove(printer, [], Mock())
+        move = homing.HomingMove(printer, [], Mock(), verified=True)
         move._homing_move = Mock(return_value=[0., 0., 0., 0.])
         move.add_driver_cleanup(Mock(side_effect=RuntimeError("restore")))
         with self.assertRaisesRegex(RuntimeError, "restore"):
             move.homing_move([0., 0., 0., 0.], 10.)
         printer.invoke_shutdown.assert_called_once()
+
+
+    def test_stock_move_does_not_run_verified_cleanup(self):
+        printer = Mock()
+        move = homing.HomingMove(printer, [], Mock())
+        callback = Mock()
+        move.add_driver_cleanup(callback)
+        move._homing_move = Mock(return_value=[0., 0., 0., 0.])
+        move.homing_move([0., 0., 0., 0.], 10.)
+        callback.assert_not_called()
 
 
 class CurrentTests(unittest.TestCase):
@@ -116,7 +126,7 @@ class CurrentTests(unittest.TestCase):
             c.fields.set_field(field, value)
         self.original = dict(c.fields.registers)
         self.current = c.get_current()
-        self.move = homing.HomingMove(c.printer, [], Mock())
+        self.move = homing.HomingMove(c.printer, [], Mock(), verified=True)
         self.move.preparation_deadline = Mock(return_value=1.)
         self.move.cleanup_deadline = Mock(return_value=2.)
 
