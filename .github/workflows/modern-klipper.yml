@@ -92,7 +92,7 @@ jobs:
           done
       - name: Apply and test modern TMC UART and restoration
         run: |
-          for patch in modern-tmc-uart modern-tmc-restoration modern-tmc-current; do
+          for patch in modern-tmc-uart modern-tmc-restoration modern-tmc-current modern-bounded-cleanup; do
             git -C klipper-modern apply --check "$GITHUB_WORKSPACE/patches/$patch.patch"
             git -C klipper-modern apply "$GITHUB_WORKSPACE/patches/$patch.patch"
           done
