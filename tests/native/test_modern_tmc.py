@@ -79,12 +79,14 @@ class CleanupTests(unittest.TestCase):
         first, second = Mock(), Mock(side_effect=RuntimeError("restore"))
         move.add_driver_cleanup(first)
         move.add_driver_cleanup(second)
+        move._attempted_endstops.append(endstop)
+        printer.get_reactor().monotonic.return_value = 0.
         move._homing_move = Mock(side_effect=ValueError("prepare"))
         with self.assertRaisesRegex(ValueError, "prepare"):
             move.homing_move([0., 0., 0., 0.], 10.)
         first.assert_called_once()
         second.assert_called_once()
-        endstop.home_cancel.assert_called_once()
+        endstop.home_cancel.assert_called_once_with(2.5)
         printer.invoke_shutdown.assert_called_once()
 
     def test_restore_failure_after_success(self):
