@@ -489,7 +489,7 @@
          cmds = [preface_cmd._cmd.encode(preface_data), self._cmd.encode(data)]
 --- a/klippy/extras/tmc_uart.py
 +++ b/klippy/extras/tmc_uart.py
-@@ -170,97 +170,153 @@
+@@ -170,97 +170,154 @@
          if data != encoded_data:
              return None
          return val
@@ -712,6 +712,7 @@
 +                raise
 +    def write_homing_register(self, reg_name, value, deadline, mask=0):
 +        if self.printer.get_start_args().get("debugoutput") is not None:
++            self.set_register(reg_name, value)
 +            return "file_output"
 +        self._await_homing_bus(deadline)
 +        with self.mutex:
