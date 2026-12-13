@@ -97,5 +97,46 @@ class ModernTransportTests(unittest.TestCase):
         sync._steppers[0].note_homing_end.assert_not_called()
 
 
+    @unittest.skipUnless(hasattr(mcu.CommandWrapper, 'send_wait_ack_bounded'),
+                         'bounded cleanup patch not installed')
+    def test_bounded_cancel_reserves_participant_and_readback_time(self):
+        endstop = self.endstop()
+        reactor = endstop._mcu.get_printer().get_reactor()
+        now = [0.]
+        reactor.monotonic.side_effect = lambda: now[0]
+        def lost_ack(data, deadline):
+            now[0] = deadline
+            raise TimeoutError("disable")
+        endstop._home_cmd.send_wait_ack_bounded.side_effect = lost_ack
+        endstop._query_cmd.send_bounded.return_value = {"homing": 0}
+        with self.assertRaisesRegex(TimeoutError, "disable"):
+            endstop.home_cancel(3.)
+        endstop._home_cmd.send_wait_ack_bounded.assert_called_once_with(
+            [1, 0, 0, 0, 0, 0, 0, 0], 1.)
+        for sync in self.syncs:
+            sync.stop.assert_called_once()
+            self.assertLessEqual(sync.stop.call_args.args[0], 2.)
+        endstop._query_cmd.send_bounded.assert_called_once_with([1], 3.)
+        self.assertEqual(endstop._home_state, "unconfirmed")
+
+    @unittest.skipUnless(hasattr(mcu.CommandWrapper, 'send_wait_ack_bounded'),
+                         'bounded cleanup patch not installed')
+    def test_bounded_dispatch_continues_after_timeout(self):
+        self.dispatch.start(10.)
+        reactor = self.dispatch._mcu.get_printer().get_reactor()
+        now = [0.]
+        reactor.monotonic.side_effect = lambda: now[0]
+        def timeout(deadline):
+            now[0] = deadline
+            raise TimeoutError("participant")
+        self.syncs[0].stop.side_effect = timeout
+        with self.assertRaises(TimeoutError):
+            self.dispatch.stop(3.)
+        self.syncs[0].stop.assert_called_once_with(1.)
+        self.syncs[1].stop.assert_called_once_with(2.)
+        self.syncs[2].stop.assert_called_once_with(3.)
+        self.assertTrue(self.dispatch._stop_unconfirmed)
+
+
 if __name__ == "__main__":
     unittest.main()
