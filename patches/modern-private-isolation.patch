@@ -1,0 +1,192 @@
+--- a/klippy/gcode.py
++++ b/klippy/gcode.py
+@@ -220,6 +220,11 @@
+             # Invoke handler for command
+             handler = self.gcode_handlers.get(cmd, self.cmd_default)
+             try:
++                if self.is_printer_ready and cmd not in (
++                        '', 'M112', 'M115', 'STATUS', 'RESTART', 'FIRMWARE_RESTART'):
++                    toolhead = self.printer.lookup_object('toolhead', None)
++                    if toolhead is not None:
++                        toolhead.check_homing_reference()
+                 handler(gcmd)
+             except self.error as e:
+                 self._respond_error(str(e))
+--- a/klippy/extras/force_move.py
++++ b/klippy/extras/force_move.py
+@@ -73,49 +73,53 @@
+         stepper_enable = self.printer.lookup_object('stepper_enable')
+         stepper_enable.set_motors_enable([stepper_name], False)
+     def manual_move(self, stepper, dist, speed, accel=0.):
+-        toolhead = self.printer.lookup_object('toolhead')
+-        toolhead.flush_step_generation()
+-        prev_sk = stepper.set_stepper_kinematics(self.stepper_kinematics)
+-        prev_trapq = stepper.set_trapq(self.trapq)
+-        stepper.set_position((0., 0., 0.))
+-        axis_r, accel_t, cruise_t, cruise_v = calc_move_time(dist, speed, accel)
+-        print_time = toolhead.get_last_move_time()
+-        self.trapq_append(self.trapq, print_time, accel_t, cruise_t, accel_t,
+-                          0., 0., 0., axis_r, 0., 0., 0., cruise_v, accel)
+-        print_time = print_time + accel_t + cruise_t + accel_t
+-        self.motion_queuing.note_mcu_movequeue_activity(print_time)
+-        toolhead.dwell(accel_t + cruise_t + accel_t)
+-        toolhead.flush_step_generation()
+-        stepper.set_trapq(prev_trapq)
+-        stepper.set_stepper_kinematics(prev_sk)
+-        self.motion_queuing.wipe_trapq(self.trapq)
+-    cmd_STEPPER_BUZZ_help = "Oscillate a given stepper to help id it"
+-    def cmd_STEPPER_BUZZ(self, gcmd):
+-        stepper = self.lookup_stepper(gcmd.get('STEPPER'))
+-        logging.info("Stepper buzz %s", stepper.get_name())
+-        did_enable = self._force_enable(stepper)
+-        toolhead = self.printer.lookup_object('toolhead')
+-        dist, speed = BUZZ_DISTANCE, BUZZ_VELOCITY
+-        if stepper.units_in_radians():
+-            dist, speed = BUZZ_RADIANS_DISTANCE, BUZZ_RADIANS_VELOCITY
+-        for i in range(10):
+-            self.manual_move(stepper, dist, speed)
+-            toolhead.dwell(.050)
+-            self.manual_move(stepper, -dist, speed)
+-            toolhead.dwell(.450)
+-        self._restore_enable(stepper, did_enable)
+-    cmd_FORCE_MOVE_help = "Manually move a stepper; invalidates kinematics"
+-    def cmd_FORCE_MOVE(self, gcmd):
+-        stepper = self.lookup_stepper(gcmd.get('STEPPER'))
+-        distance = gcmd.get_float('DISTANCE')
+-        speed = gcmd.get_float('VELOCITY', above=0.)
+-        accel = gcmd.get_float('ACCEL', 0., minval=0.)
+-        logging.info("FORCE_MOVE %s distance=%.3f velocity=%.3f accel=%.3f",
+-                     stepper.get_name(), distance, speed, accel)
+-        self._force_enable(stepper)
+-        self.manual_move(stepper, distance, speed, accel)
+-    cmd_SET_KINEMATIC_POSITION_help = "Force a low-level kinematic position"
+-    def cmd_SET_KINEMATIC_POSITION(self, gcmd):
++        self.printer.lookup_object('toolhead').check_homing_reference()
++        toolhead = self.printer.lookup_object('toolhead')
++        toolhead.flush_step_generation()
++        prev_sk = stepper.set_stepper_kinematics(self.stepper_kinematics)
++        prev_trapq = stepper.set_trapq(self.trapq)
++        stepper.set_position((0., 0., 0.))
++        axis_r, accel_t, cruise_t, cruise_v = calc_move_time(dist, speed, accel)
++        print_time = toolhead.get_last_move_time()
++        self.trapq_append(self.trapq, print_time, accel_t, cruise_t, accel_t,
++                          0., 0., 0., axis_r, 0., 0., 0., cruise_v, accel)
++        print_time = print_time + accel_t + cruise_t + accel_t
++        self.motion_queuing.note_mcu_movequeue_activity(print_time)
++        toolhead.dwell(accel_t + cruise_t + accel_t)
++        toolhead.flush_step_generation()
++        stepper.set_trapq(prev_trapq)
++        stepper.set_stepper_kinematics(prev_sk)
++        self.motion_queuing.wipe_trapq(self.trapq)
++    cmd_STEPPER_BUZZ_help = "Oscillate a given stepper to help id it"
++    def cmd_STEPPER_BUZZ(self, gcmd):
++        self.printer.lookup_object('toolhead').check_homing_reference()
++        stepper = self.lookup_stepper(gcmd.get('STEPPER'))
++        logging.info("Stepper buzz %s", stepper.get_name())
++        did_enable = self._force_enable(stepper)
++        toolhead = self.printer.lookup_object('toolhead')
++        dist, speed = BUZZ_DISTANCE, BUZZ_VELOCITY
++        if stepper.units_in_radians():
++            dist, speed = BUZZ_RADIANS_DISTANCE, BUZZ_RADIANS_VELOCITY
++        for i in range(10):
++            self.manual_move(stepper, dist, speed)
++            toolhead.dwell(.050)
++            self.manual_move(stepper, -dist, speed)
++            toolhead.dwell(.450)
++        self._restore_enable(stepper, did_enable)
++    cmd_FORCE_MOVE_help = "Manually move a stepper; invalidates kinematics"
++    def cmd_FORCE_MOVE(self, gcmd):
++        self.printer.lookup_object('toolhead').check_homing_reference()
++        stepper = self.lookup_stepper(gcmd.get('STEPPER'))
++        distance = gcmd.get_float('DISTANCE')
++        speed = gcmd.get_float('VELOCITY', above=0.)
++        accel = gcmd.get_float('ACCEL', 0., minval=0.)
++        logging.info("FORCE_MOVE %s distance=%.3f velocity=%.3f accel=%.3f",
++                     stepper.get_name(), distance, speed, accel)
++        self._force_enable(stepper)
++        self.manual_move(stepper, distance, speed, accel)
++    cmd_SET_KINEMATIC_POSITION_help = "Force a low-level kinematic position"
++    def cmd_SET_KINEMATIC_POSITION(self, gcmd):
++        self.printer.lookup_object('toolhead').check_homing_reference()
+         toolhead = self.printer.lookup_object('toolhead')
+         toolhead.get_last_move_time()
+         curpos = toolhead.get_position()
+--- a/klippy/extras/virtual_sdcard.py
++++ b/klippy/extras/virtual_sdcard.py
+@@ -126,6 +126,7 @@
+             while self.work_timer is not None and not self.cmd_from_sd:
+                 self.reactor.pause(self.reactor.monotonic() + .001)
+     def do_resume(self):
++        self.printer.lookup_object('toolhead').check_homing_reference()
+         if self.work_timer is not None:
+             raise self.gcode.error("SD busy")
+         self.must_pause_work = False
+--- a/klippy/extras/motion_report.py
++++ b/klippy/extras/motion_report.py
+@@ -233,6 +233,14 @@
+             self._dump_shutdown(dsteppers, step_gen_time, 1.0)
+     # Status reporting
+     def get_status(self, eventtime):
++        toolhead = self.printer.lookup_object('toolhead')
++        ref = toolhead._homing_reference
++        if ref is not None or toolhead._homing_reference_rejected:
++            status = dict(self.last_status)
++            status.update(live_position=toolhead.Coord(toolhead.get_position()),
++                          live_velocity=None, live_extruder_velocity=None,
++                          private_reference=True)
++            return status
+         if eventtime < self.next_status_time or not self.dtrapqs:
+             return self.last_status
+         self.next_status_time = eventtime + STATUS_REFRESH_TIME
+--- a/klippy/extras/manual_stepper.py
++++ b/klippy/extras/manual_stepper.py
+@@ -72,26 +72,29 @@
+         self.commanded_pos = movepos
+         return movetime + accel_t + cruise_t + accel_t
+     def do_move(self, movepos, speed, accel, sync=True):
+-        self.sync_print_time()
+-        self.next_cmd_time = self._submit_move(self.next_cmd_time, movepos,
+-                                               speed, accel)
+-        self.motion_queuing.note_mcu_movequeue_activity(self.next_cmd_time)
+-        if sync:
+-            self.sync_print_time()
+-    def do_homing_move(self, movepos, speed, accel,
+-                       probe_pos, triggered, check_trigger):
+-        if not self.can_home:
+-            raise self.printer.command_error(
+-                "No endstop for this manual stepper")
+-        self.homing_accel = accel
+-        pos = [movepos, 0., 0., 0.]
+-        endstops = self.rail.get_endstops()
+-        phoming = self.printer.lookup_object('homing')
+-        phoming.manual_home(self, endstops, pos, speed,
+-                            probe_pos, triggered, check_trigger)
+-        self.sync_print_time()
+-    cmd_MANUAL_STEPPER_help = "Command a manually configured stepper"
+-    def cmd_MANUAL_STEPPER(self, gcmd):
++        self.printer.lookup_object('toolhead').check_homing_reference()
++        self.sync_print_time()
++        self.next_cmd_time = self._submit_move(self.next_cmd_time, movepos,
++                                               speed, accel)
++        self.motion_queuing.note_mcu_movequeue_activity(self.next_cmd_time)
++        if sync:
++            self.sync_print_time()
++    def do_homing_move(self, movepos, speed, accel,
++                       probe_pos, triggered, check_trigger):
++        self.printer.lookup_object('toolhead').check_homing_reference()
++        if not self.can_home:
++            raise self.printer.command_error(
++                "No endstop for this manual stepper")
++        self.homing_accel = accel
++        pos = [movepos, 0., 0., 0.]
++        endstops = self.rail.get_endstops()
++        phoming = self.printer.lookup_object('homing')
++        phoming.manual_home(self, endstops, pos, speed,
++                            probe_pos, triggered, check_trigger)
++        self.sync_print_time()
++    cmd_MANUAL_STEPPER_help = "Command a manually configured stepper"
++    def cmd_MANUAL_STEPPER(self, gcmd):
++        self.printer.lookup_object('toolhead').check_homing_reference()
+         if gcmd.get('GCODE_AXIS', None) is not None:
+             return self.command_with_gcode_axis(gcmd)
+         if self.axis_gcode_id is not None:
