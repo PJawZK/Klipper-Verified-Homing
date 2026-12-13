@@ -80,7 +80,7 @@
 +        finally:
 +            failures = []
 +            if primary is not None:
-+                for endstop, name in self.endstops:
++                for endstop, name in reversed(self.endstops):
 +                    if not hasattr(endstop, "home_cancel"):
 +                        continue
 +                    try:
