@@ -1,12 +1,15 @@
 # STATUS — Klipper Verified Homing
 
-_Updated 2026-12-12_
+_Updated 2026-12-13_
 
 ## 🚀 Next quest
 
-Validate the rejected-reference idle lifecycle fix before autonomous restricted travel recovery.
+Modern branch: port bounded TMC UART admission and driver restoration against pinned Klipper v0.14.0. Transport patch is CI-validated. Read docs/DEVELOPMENT_HANDOFF_2026-12-13.md before work.
 
 ## Context
+- Modern code checkpoint f401253; both CI jobs passed in run 49128605041, including patched transport and stock/disabled/preview host reruns. Modern runtime is not deployable yet.
+- Artsy b4a5a95 stationary and post-rejection idle lifecycle physically accepted; all motors off, axes unhomed, heaters zero, no recurring errors. Restricted Y observations 104.4125/108.2125 mm are not approved calibration. Legacy branch 193888b has tested offline restricted model only; native calibration and recovery remain pending.
+- Generic installer must not inherit Artsy HBB or fixed hardware requirements. Read-only modern checker exists; actual install lifecycle pending. Full cross-branch history and next gates in docs/DEVELOPMENT_HANDOFF_2026-12-13.md.
 - Owner confirmed individual and combined G28 XYZ, parking and current restoration on 4e102f3. Restricted Y measured 104.4125 mm and was rejected. Idle timeout failures and stationary stepper_x OTPW are recorded in docs/ARTSY_NATIVE_ACCEPTANCE.md.
 - Optional reachability, parks and ordering now share symmetric X/Y rules. Independent phase speeds and receipt-backed Artsy update are prepared for off-device review.
 - Native G28 reuses parsed homing motion and exposes stock, unrestricted and policy admission. Artsy has an attended provider and proposed wrapper migration. Hardware acceptance remains pending.
