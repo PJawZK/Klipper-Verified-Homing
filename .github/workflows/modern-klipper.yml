@@ -99,7 +99,8 @@ jobs:
           python -B tests/native/test_modern_tmc.py klipper-modern -v
           python -B tests/native/test_modern_transport.py klipper-modern -v
           dictionary="$RUNNER_TEMP/kvh-mcu/klipper.dict"
-          timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary"
+          timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary" --expect-cleanup
+          timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary" --expect-cleanup --fail-restore
           for mode in disabled preview; do
             timeout 90 python -B tests/native/run_host.py klipper-modern "$dictionary" --native-kvh "$mode"
           done
